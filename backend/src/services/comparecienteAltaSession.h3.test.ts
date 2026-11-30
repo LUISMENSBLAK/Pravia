@@ -151,4 +151,21 @@ describe('H3-F-001 · alta asistida canónica', () => {
     expect(fixture.db.cargaTemporalDocumento.update).toHaveBeenCalledWith({ where: { id: 'local' }, data: { estado: 'PROCESADO' } });
     expect(fixture.db.compareciente.create).not.toHaveBeenCalled();
   });
+
+  it('no envía un original alterado y sale de EN_EXTRACCION sin borrar el borrador', async () => {
+    fixture.getSession().borrador_json = { telefono: 'QA' };
+    fixture.db.cargaTemporalDocumento.findMany.mockResolvedValueOnce([{ id: 'bad', nombre_original: 'qa.pdf', mime_type: 'application/pdf',
+      tipo_documento: 'CSF', storage_key_temporal: 'private/qa', sha256: 'a'.repeat(64) }]);
+    network.downloadFile.mockResolvedValue(Buffer.from('original sintético alterado'));
+    await expect(ComparecienteAltaSessionService.extraerDatosConIA(ids.session, [], undefined, 'changed')).rejects.toThrow('Ningún documento');
+    expect(network.extract).not.toHaveBeenCalled();
+    expect(fixture.getSession()).toMatchObject({ estatus: 'FALLIDO', borrador_json: { telefono: 'QA' } });
+  });
+
+  it('comprueba la notaría activa antes de tocar la sesión o descargar', async () => {
+    fixture.getSession().organization_id = '00000000-0000-4000-8000-000000009010';
+    await expect(ComparecienteAltaSessionService.extraerDatosConIA(ids.session, [], undefined, 'cross')).rejects.toMatchObject({ code: 'DOCUMENT_SOURCE_SCOPE' });
+    expect(network.downloadFile).not.toHaveBeenCalled();
+    expect(fixture.db.comparecienteAltaSession.update).not.toHaveBeenCalled();
+  });
 });

@@ -34,6 +34,7 @@ function fixture(inputs: RequirementInput[]) {
   }));
 
   const tx: any = {
+    $executeRaw: vi.fn().mockResolvedValue(1),
     documento: { create: vi.fn().mockImplementation(({ data }) => {
       document = {
         id: 'document-1', organization_id: organizationId, storage_key: data.storage_key,
@@ -135,6 +136,17 @@ describe('H2 post-upload Compareciente evidence synchronization', () => {
     await canonicalUpload(state.prisma);
     expect(state.evidence.map((item) => item.requirement_id)).toEqual(['q1', 'q2']);
     expect(state.tx.documento.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechaza los mismos bytes antes de crear la ficha documental y sin vincular requisitos', async () => {
+    const state = fixture([{ id: 'q1' }]);
+    state.tx.comparecienteDocumento.findFirst.mockResolvedValueOnce({ id: 'existing-document-link' });
+    await expect(canonicalUpload(state.prisma)).rejects.toThrow('ya está vinculado');
+    expect(state.tx.comparecienteDocumento.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({
+      compareciente_id: comparecienteId, organization_id: organizationId, documento: { checksum_sha256: '29d1283686193dc1461a7deac4f53d9bc5402a28b95d854f69e94986756fd0a9' },
+    }) }));
+    expect(state.tx.documento.create).not.toHaveBeenCalled();
+    expect(state.evidence).toHaveLength(0);
   });
 
   it('does not cross Compareciente, tenant, or unauthorized expediente scope', async () => {

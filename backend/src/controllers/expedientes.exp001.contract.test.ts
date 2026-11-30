@@ -26,6 +26,8 @@ const quote = (overrides: Record<string, unknown> = {}) => ({
   estado: 'ACEPTADA', prospecto_id: 'prospect-1', expediente: null, total_cliente: 150_000,
   updated_at: new Date('2026-08-20T12:00:00Z'),
   prospecto: { id: 'prospect-1', nombre: 'Cliente', tipo_acto: 'Compraventa', email: null, telefono: null },
+  solicitante_formal: { nombre_busqueda: 'Cliente canónico' },
+  actos: [{ tipo_acto: { nombre: 'Compraventa' } }],
   notaria: null, creada_por: { id: 'user-1', nombre: 'Andrea', apellido: 'Ruiz' },
   versiones: [{ id: 'version-1', version: 1, aprobada: true }],
   pagos: [{ id: 'payment-1', categoria_ingreso: 'ANTICIPO_NOTARIA', estatus: 'VALIDADO', monto: 30_000 }],
@@ -61,7 +63,8 @@ describe('EXP-001 contrato de nacimiento de expediente', () => {
     await getEligibleCotizacionesForExpediente(req, res);
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({
       total: 1,
-      data: [expect.objectContaining({ id: 'quote-1', conversion: expect.objectContaining({ eligible: true }) })],
+      data: [expect.objectContaining({ id: 'quote-1', cliente: 'Cliente canónico', actos: ['Compraventa'],
+        conversion: expect.objectContaining({ eligible: true }) })],
     }));
   });
 

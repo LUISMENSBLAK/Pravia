@@ -6,7 +6,7 @@ export type PrefacturaSnapshot = {
   generated_at: string;
   template?: { source: string; sha256: string; mode: 'PREFACTURA'; version_id?: string | null };
   logo?: { source: 'ENTITY' | 'ORGANIZATION'; sha256: string; document_id: string | null };
-  emitter: { name: string; rfc: string; regimen: string; postal_code: string };
+  emitter: { name: string; rfc: string; regimen: string; postal_code: string; address?: string | null; phone?: string | null };
   receiver: { name: string; rfc: string; regimen: string; postal_code: string; uso_cfdi: string };
   currency: string;
   exchange_rate: string | null;
@@ -105,6 +105,8 @@ export async function renderPrefacturaPdf(snapshot: PrefacturaSnapshot): Promise
   field('RFC', snapshot.emitter.rfc);
   field('Régimen fiscal', snapshot.emitter.regimen);
   field('CP fiscal', snapshot.emitter.postal_code);
+  if (snapshot.emitter.address) field('Domicilio', snapshot.emitter.address);
+  if (snapshot.emitter.phone) field('Teléfono', snapshot.emitter.phone);
   heading('RECEPTOR');
   field('Nombre / razón social', snapshot.receiver.name);
   field('RFC', snapshot.receiver.rfc);

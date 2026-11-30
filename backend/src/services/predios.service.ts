@@ -7,6 +7,7 @@ import { downloadFile } from './supabase.service';
 import { extraerPredioDesdeDocumento } from './openaiDocument.service';
 import { orderPropertyCandidates, propertyDocumentKind, propertyDocumentRules, propertyIdentityMismatch, propertyTargetFrom } from '../domain/propertyDocumentPolicy';
 import { PlatformDomainError } from '../platform/platform.errors';
+import { assertDocumentarySourceScope, DocumentarySourceError, verifyDocumentaryBytes } from '../domain/documentarySource';
 
 type Actor = NonNullable<Request['user']>;
 type Db = PrismaClient | Prisma.TransactionClient;
@@ -274,10 +275,12 @@ export class PrediosService {
     const links = current.documentos.filter((item) => ids.includes(item.documento_id) && item.estatus === 'ACTIVO' && item.vigencia === 'VIGENTE');
     if (links.length !== ids.length || !(await Promise.all(ids.map((id) => canAccessDocumento(actor, id)))).every(Boolean)) throw new PredioError(403, 'PREDIO_AI_SOURCE_DENIED', 'Selecciona únicamente documentos vigentes, autorizados y vinculados a este inmueble.');
     try {
-      const attempted = await Promise.allSettled(links.map(async (link) => ({
-        link,
-        result: await extraerPredioDesdeDocumento(
-          { buffer: await downloadFile(link.documento.storage_key), mimeType: link.documento.mime_type, tipoDocumento: link.tipo_vinculo, documentoId: link.documento_id, nombreOriginal: link.documento.nombre_original },
+      const attempted = await Promise.allSettled(links.map(async (link) => {
+        assertDocumentarySourceScope(actor.organizationId, link.documento.organization_id);
+        const buffer = await downloadFile(link.documento.storage_key);
+        verifyDocumentaryBytes(buffer, { sha256: link.documento.checksum_sha256, sizeBytes: link.documento.size_bytes });
+        return { link, result: await extraerPredioDesdeDocumento(
+          { buffer, mimeType: link.documento.mime_type, tipoDocumento: link.tipo_vinculo, documentoId: link.documento_id, nombreOriginal: link.documento.nombre_original },
           {
             actor: { userId: actor.id, organizationId: actor.organizationId, membershipId: actor.membershipId,
               role: actor.rol, permissions: actor.permissions, scope: actor.scope, sessionId: actor.sessionId },
@@ -285,14 +288,15 @@ export class PrediosService {
             traceId: `${idempotencyKey}:document:${link.documento_id}`,
             propertyTarget: propertyTargetFrom(current as unknown as Record<string, unknown>),
           },
-        ),
-      })));
+        ) };
+      }));
       const succeeded = attempted.filter((entry): entry is PromiseFulfilledResult<{ link: typeof links[number]; result: Awaited<ReturnType<typeof extraerPredioDesdeDocumento>> }> => entry.status === 'fulfilled').map((entry) => entry.value);
-      const extractionErrors = attempted.flatMap((entry, index) => entry.status === 'rejected' ? [{ documento_id: links[index].documento_id, nombre: links[index].documento.nombre_original, error: entry.reason instanceof Error ? entry.reason.message : 'No fue posible procesar el documento.' }] : []);
+      const extractionErrors = attempted.flatMap((entry, index) => entry.status === 'rejected' ? [{ documento_id: links[index].documento_id, nombre: links[index].documento.nombre_original, ...(entry.reason instanceof DocumentarySourceError ? { code: entry.reason.code } : {}), error: entry.reason instanceof Error ? entry.reason.message : 'No fue posible procesar el documento.' }] : []);
       if (!succeeded.length) {
         // A configuration, balance or provider gate is not a corrupt document.
         const gatewayFailure = attempted.find((entry) => entry.status === 'rejected' && entry.reason instanceof PlatformDomainError);
         if (gatewayFailure?.status === 'rejected') throw gatewayFailure.reason;
+        if (extractionErrors.some(error => error.code === 'DOCUMENT_INTEGRITY_MISMATCH')) throw new PredioError(409, 'DOCUMENT_INTEGRITY_MISMATCH', 'No se pudo comprobar la integridad de los originales. Los datos del predio no cambiaron.');
         throw new PredioError(422, 'PREDIO_AI_NO_READABLE_SOURCE', 'No fue posible interpretar ninguno de los documentos seleccionados. Revisa el formato y la disponibilidad de los archivos y vuelve a intentar.');
       }
       const results = succeeded.map((entry) => entry.result);

@@ -56,12 +56,15 @@ export function buildComparableProposal(rows: ComparableRow[]) {
     // Historical comparables are a commercial aid for professional fees only.
     // Taxes, duties and VAT require their deterministic/versioned source.
     if (row.categoria !== PresupuestoConceptoCategoria.HONORARIOS) continue;
-    const key = `${row.categoria}\u0000${row.concepto.trim().toLocaleUpperCase('es-MX')}`;
+    const label = row.concepto.trim().normalize('NFD').replace(/\p{M}/gu, '').replace(/\s+/g, ' ').toLocaleUpperCase('es-MX');
+    const key = `${row.categoria}\u0000${/^HONORARIOS(?: NOTARIALES)?$/.test(label) ? 'HONORARIOS NOTARIALES' : label}`;
     groups.set(key, [...(groups.get(key) || []), row]);
   }
   return [...groups.values()].map((group) => {
-    const amounts = group.map((row) => row.importe);
     const quoteIds = [...new Set(group.map((row) => row.cotizacion_id))];
+    // One vote per comparable, even if its source contains aliases of the
+    // same concept. The authorized tariff layer still takes precedence.
+    const amounts = quoteIds.map(id => median(group.filter(row => row.cotizacion_id === id).map(row => row.importe)));
     const middle = median(amounts).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
     const sorted = [...amounts].sort((a, b) => a.comparedTo(b));
     return {

@@ -79,6 +79,13 @@ router.post(
   requirePermission("documentos.write"),
   ComplianceController.h6GenerateProduct,
 );
+router.get(
+  "/avisos/:obligationId/productos/:productId/archivo",
+  requirePermission("compliance.read"),
+  requirePermission("compliance.sensitive.read"),
+  requirePermission("documentos.read"),
+  ComplianceController.h6ReadProduct,
+);
 router.post(
   "/avisos/:obligationId/presentaciones",
   requirePermission("compliance.notice.confirm"),

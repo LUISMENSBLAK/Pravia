@@ -12,7 +12,8 @@ import { analizarProyectoNotarialConOpenAI, planLiteralProjectPatchesWithOpenAI,
 import { applyDirectedDocxPatches as applyDocxPatches } from './projectDocxPatch.service';
 import { highlightProjectReviewBuffer, highlightProjectReviewText } from './projectDocxHighlight.service';
 import { buildProjectionReviewReport, normalizeProjectionObservations } from './projectReviewReport.service';
-import { INSUFFICIENT_LEGAL_FOUNDATION, knowledgeService } from './knowledge.service';
+import { INSUFFICIENT_LEGAL_FOUNDATION } from './knowledge.service';
+import { retrieveProjectLegalEvidence } from './projectLegalEvidence.service';
 
 type Actor = NonNullable<Express.Request['user']>;
 const DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
@@ -1158,10 +1159,10 @@ export class ProjectGenerationService {
     // A second, independent model pass is mandatory before publishing the draft.
     // It consumes the generated DOCX, the unchanged template and complete source
     // files, not just the planner's conclusions. Failure leaves no new version.
-    const legalEvidence = await knowledgeService.retrieve({ id: actor.id, organizationId: actor.organizationId }, {
-      query: `${expediente.actos.map((item) => item.tipo_acto.nombre).join(' ')} ${expediente.descripcion || ''} proyecto escritura notarial`,
-      legal_date: new Date().toISOString().slice(0, 10), limit: 8,
-    }).catch(() => ({ status: 'INSUFFICIENT_FOUNDATION', message: INSUFFICIENT_LEGAL_FOUNDATION, evidence: [], internal_reasoning: null }));
+    const legalEvidence = await retrieveProjectLegalEvidence({ id: actor.id, organizationId: actor.organizationId },
+      expediente.actos.length ? expediente.actos : [{ tipo_acto_id: actId, tipo_acto: targetAct }],
+      expediente.descripcion, new Date().toISOString().slice(0, 10),
+    ).catch(() => ({ status: 'INSUFFICIENT_FOUNDATION', message: INSUFFICIENT_LEGAL_FOUNDATION, evidence: [], internal_reasoning: null }));
     const legalReview = await analizarProyectoNotarialConOpenAI(
       { buffer: rendered.buffer, mimeType: DOCX, tipoDocumento: 'PROYECTO_ESCRITURA', documentoId: 'BORRADOR_EN_REVISION', nombreOriginal: 'Proyecto_en_revision.docx' },
       reviewSources, { hechos_canonicos: documentContext.values, uso_del_machote: templateUse, observaciones_generacion: generationObservations, biblioteca_juridica: legalEvidence, indicaciones: instructions },

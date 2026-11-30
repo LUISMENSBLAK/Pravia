@@ -7,14 +7,38 @@ const moneyFields = {
   predialAmount: { column: 'importe_predial', label: 'El importe del impuesto predial' },
 } as const;
 export type QuotePropertyRecord = { valor_operacion?: unknown; valor_catastral?: unknown; valor_avaluo?: unknown; cuenta_predial?: string | null; importe_predial?: unknown };
+const simulationFields = ['valor_operacion', 'valor_catastral', 'valor_avaluo'] as const;
+export type QuotePropertySimulation = Partial<Record<(typeof simulationFields)[number], string>>;
+
+export function readQuotePropertySimulation(raw: unknown): QuotePropertySimulation {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const row = raw as Record<string, unknown>;
+  return Object.fromEntries(simulationFields.flatMap((key) => {
+    const value = row[key];
+    return typeof value === 'string' && /^\d{1,14}\.\d{2}$/.test(value) ? [[key, value]] : [];
+  }));
+}
+
+export function mergeQuotePropertySimulation(previous: unknown, raw: unknown): QuotePropertySimulation {
+  if (raw === null) return {};
+  const data = parseQuotePropertyValues(raw);
+  if (data.cuenta_predial !== undefined || data.importe_predial !== undefined) throw new BudgetValidationError('QUOTE_PROPERTY_FIELDS_DENIED', 'La simulación sólo permite operación, catastro y avalúo.');
+  const next = readQuotePropertySimulation(previous);
+  for (const field of simulationFields) {
+    if (data[field] === null) delete next[field];
+    else if (data[field] !== undefined) next[field] = data[field];
+  }
+  return next;
+}
 /** Linked masters are authoritative for current documents; saved document versions
- * stay immutable. Missing master values remain missing, never use stale manual values. */
-export function effectiveQuotePropertyValues(record: QuotePropertyRecord & { predio_principal?: QuotePropertyRecord | null }): QuotePropertyRecord {
+ * stay immutable. Only explicit quote-only simulations can override these values. */
+export function effectiveQuotePropertyValues(record: QuotePropertyRecord & { predio_principal?: QuotePropertyRecord | null; valores_simulacion_predio?: unknown }, applySimulation = true): QuotePropertyRecord {
   if (!record.predio_principal) return record;
   return { ...record, valor_operacion: record.predio_principal.valor_operacion ?? null,
     valor_catastral: record.predio_principal.valor_catastral ?? null,
     valor_avaluo: record.predio_principal.valor_avaluo ?? null,
-    cuenta_predial: record.predio_principal.cuenta_predial ?? null };
+    cuenta_predial: record.predio_principal.cuenta_predial ?? null,
+    ...(applySimulation ? readQuotePropertySimulation(record.valores_simulacion_predio) : {}) };
 }
 export function quotePropertyValuesPayload(record: QuotePropertyRecord) {
   return { operationValue: record.valor_operacion == null ? null : String(record.valor_operacion),

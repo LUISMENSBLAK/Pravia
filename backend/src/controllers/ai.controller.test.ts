@@ -35,6 +35,7 @@ vi.mock('../services/assistantActions.service', () => ({
 }));
 
 import { AIController } from './ai.controller';
+import { AssistantChatError } from '../services/assistantChat.service';
 
 const response = () => {
   const res: any = {};
@@ -50,7 +51,7 @@ describe('confirmación humana de PRAVIA IA', () => {
     mocks.sendAssistantMessage.mockReset();
     mocks.preferenceFind.mockReset().mockResolvedValue({ timezone: 'America/Bahia_Banderas' });
     mocks.conversation.ensureActive.mockReset().mockResolvedValue({ id: 'conversation-1' });
-    mocks.conversation.addUserMessage.mockReset().mockResolvedValue({ message: { id: 'message-user', created_at: new Date() }, duplicate: false });
+    mocks.conversation.addUserMessage.mockReset().mockImplementation(async (_user, _conversation, { content }) => ({ message: { id: 'message-user', content, created_at: new Date() }, duplicate: false }));
     mocks.conversation.linkAttachmentsToMessage.mockReset().mockResolvedValue([]);
     mocks.conversation.contextualAttachmentIds.mockReset().mockImplementation(async (_user, _conversation, _message, ids) => ids || []);
     mocks.conversation.history.mockReset().mockResolvedValue({ messages: [{ role: 'assistant', content: 'Respuesta persistida' }], summary: 'Resumen anterior' });
@@ -84,7 +85,7 @@ describe('confirmación humana de PRAVIA IA', () => {
   });
 
   it('un retry idempotente reutiliza la respuesta persistida sin nueva llamada ni usage duplicado', async () => {
-    mocks.conversation.addUserMessage.mockResolvedValue({ message: { id: 'message-user' }, duplicate: true });
+    mocks.conversation.addUserMessage.mockResolvedValue({ message: { id: 'message-user', content: 'Pendientes' }, duplicate: true });
     mocks.assistantMessageFind.mockResolvedValue({ id: 'message-assistant-existing', content: 'Respuesta ya calculada', sources: [{ label: 'Expedientes' }] });
     const req: any = { user: { id: 'user-1', organizationId: 'org-a' }, correlationId: 'corr-retry', body: {
       message: 'Pendientes', conversationId: 'conversation-1', clientMessageId: 'client-message-1', attachmentIds: ['attachment-1'],
@@ -95,6 +96,24 @@ describe('confirmación humana de PRAVIA IA', () => {
     expect(mocks.sendAssistantMessage).not.toHaveBeenCalled();
     expect(mocks.attachmentContext).not.toHaveBeenCalled();
     expect(mocks.recordAIUsages).not.toHaveBeenCalled();
+  });
+
+  it('rehace un intento recuperable en el mismo turno sin perder el historial persistido', async () => {
+    vi.stubEnv('AUTH_JWT_SECRET', 'fixture-retry-secret');
+    try {
+      const req: any = { user: { id: 'user-1' }, correlationId: 'retry', body: { message: 'Pendientes', conversationId: 'conversation-1', clientMessageId: 'same-id' } };
+      mocks.sendAssistantMessage.mockRejectedValueOnce(new AssistantChatError('Respuesta incompleta', 'AI_PROVIDER_INCOMPLETE'));
+      const first = response();
+      await AIController.message(req, first);
+      const token = first.json.mock.calls[0][0].retryAttemptId;
+      expect(typeof token).toBe('string');
+      mocks.conversation.addUserMessage.mockResolvedValue({ message: { id: 'message-user', content: 'Pendientes' }, duplicate: true });
+      mocks.sendAssistantMessage.mockResolvedValueOnce({ status: 'success', message: 'Consulta recuperada' });
+      const second = response();
+      await AIController.message({ ...req, body: { ...req.body, attemptId: token } }, second);
+      expect(mocks.sendAssistantMessage).toHaveBeenLastCalledWith(expect.objectContaining({ messageId: 'message-user', providerAttempt: 'retry-1', historySummary: 'Resumen anterior' }), req.user, 'retry');
+      expect(second.json).toHaveBeenCalledWith(expect.objectContaining({ conversationId: 'conversation-1', message: 'Consulta recuperada' }));
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it('ejecuta la acción preparada mediante su confirmación persistida', async () => {

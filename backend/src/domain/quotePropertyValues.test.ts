@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { effectiveQuotePropertyValues, parseQuotePropertyValues, quotePropertyValuesPayload } from './quotePropertyValues';
+import { effectiveQuotePropertyValues, mergeQuotePropertySimulation, parseQuotePropertyValues, quotePropertyValuesPayload } from './quotePropertyValues';
 
 describe('Cotización · cuatro datos inmobiliarios opcionales separados', () => {
   it('preserva omisiones, permite borrar y distingue cero explícito de información ausente', () => {
@@ -32,4 +32,13 @@ describe('Cotización · cuatro datos inmobiliarios opcionales separados', () =>
     expect(effectiveQuotePropertyValues(source)).toMatchObject({ valor_operacion: '0', valor_catastral: null, valor_avaluo: null, importe_predial: '12' });
     expect(source.valor_operacion).toBe('999');
   });
+});
+it('separa los importes de simulación del predio y del expediente y permite volver a referencia', () => {
+  const master = { valor_operacion: '2000000.00', valor_catastral: '2000000.00' };
+  const simulation = mergeQuotePropertySimulation(null, { operationValue: '2500000', cadastralValue: '2200000' });
+  const quote = { predio_principal: master, valores_simulacion_predio: simulation };
+  expect(effectiveQuotePropertyValues(quote)).toMatchObject({ valor_operacion: '2500000.00', valor_catastral: '2200000.00' });
+  expect(effectiveQuotePropertyValues(quote, false)).toMatchObject(master);
+  expect(mergeQuotePropertySimulation(simulation, { operationValue: null, appraisalValue: '0' })).toEqual({ valor_catastral: '2200000.00', valor_avaluo: '0.00' });
+  expect(() => mergeQuotePropertySimulation(simulation, { propertyTaxAccount: '001' })).toThrow();
 });

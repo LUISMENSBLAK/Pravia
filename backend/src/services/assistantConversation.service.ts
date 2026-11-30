@@ -6,6 +6,7 @@ import prisma from '../config/prisma';
 import { canAccessDocumento, canAttachDocumento } from './objectAccess.service';
 import { deleteFile, downloadFile, getSignedUrl, uploadFile } from './supabase.service';
 import { canonicalUploadedDocumentMime } from './documentUploadValidation';
+import { assertDocumentarySourceScope, verifyDocumentaryBytes } from '../domain/documentarySource';
 
 type AuthUser = NonNullable<Request['user']>;
 
@@ -499,8 +500,8 @@ export const assistantConversationService = {
   async attachmentForOwner(user: AuthUser, conversationId: string, attachmentId: string) {
     await ownedConversation(user, conversationId);
     const attachment = await prisma.assistantAttachment.findFirst({
-      where: { id: attachmentId, conversation_id: conversationId, archived_at: null },
-      include: { documento: { select: { storage_key: true } } },
+      where: { id: attachmentId, organization_id: user.organizationId, conversation_id: conversationId, archived_at: null },
+      include: { documento: { select: { storage_key: true, organization_id: true, size_bytes: true, checksum_sha256: true } } },
     });
     if (!attachment) throw new AssistantConversationError('Adjunto no encontrado.', 'ASSISTANT_ATTACHMENT_NOT_FOUND', 404);
     if (attachment.source === 'TEMPORARY_UPLOAD' && attachment.expires_at && attachment.expires_at <= new Date()) {
@@ -522,9 +523,15 @@ export const assistantConversationService = {
 
   async attachmentBuffer(user: AuthUser, conversationId: string, attachmentId: string) {
     const attachment = await this.attachmentForOwner(user, conversationId, attachmentId);
-    const key = attachment.source === 'OFFICIAL_DOCUMENT' ? attachment.documento?.storage_key : attachment.storage_key;
+    const official = attachment.source === 'OFFICIAL_DOCUMENT';
+    assertDocumentarySourceScope(user.organizationId, attachment.documento?.organization_id);
+    const key = official ? attachment.documento?.storage_key : attachment.storage_key;
     if (!key) throw new AssistantConversationError('El archivo no está disponible.', 'ASSISTANT_ATTACHMENT_FILE_UNAVAILABLE', 410);
-    return { attachment, buffer: await downloadFile(key) };
+    const buffer = await downloadFile(key);
+    // For linked originals attachment.sha256 is an identity key, not an integrity checksum.
+    const evidence = verifyDocumentaryBytes(buffer, { sha256: official ? attachment.documento?.checksum_sha256 : attachment.sha256,
+      sizeBytes: official ? attachment.documento?.size_bytes : attachment.size_bytes });
+    return { attachment, buffer, evidence };
   },
 
   async promoteAttachment(user: AuthUser, conversationId: string, attachmentId: string, input: {
@@ -633,15 +640,18 @@ export const assistantConversationService = {
     const ids = [...new Set((Array.isArray(rawIds) ? rawIds : []).map((value) => String(value)).filter(Boolean))].slice(0, 6);
     if (!ids.length) return [];
     await ownedConversation(user, conversationId);
-    const available = await prisma.assistantAttachment.findMany({
-      where: { id: { in: ids }, conversation_id: conversationId, message_id: null, status: 'AVAILABLE', archived_at: null,
-        OR: [{ source: 'OFFICIAL_DOCUMENT' }, { expires_at: null }, { expires_at: { gt: new Date() } }],
-      },
-      select: attachmentSelect,
+    return prisma.$transaction(async tx => {
+      const eligible = { id: { in: ids }, conversation_id: conversationId, archived_at: null,
+        OR: [{ source: 'OFFICIAL_DOCUMENT' as const }, { expires_at: null }, { expires_at: { gt: new Date() } }] };
+      const candidates = await tx.assistantAttachment.findMany({ where: { ...eligible,
+        AND: [{ OR: [{ message_id: null, status: 'AVAILABLE' }, { message_id: messageId, status: 'LINKED' }] }],
+      }, select: { id: true } });
+      if (candidates.length !== ids.length) throw new AssistantConversationError('Uno o más adjuntos no están disponibles para esta conversación.', 'ASSISTANT_ATTACHMENT_INVALID', 409);
+      await tx.assistantAttachment.updateMany({ where: { ...eligible, message_id: null, status: 'AVAILABLE' }, data: { message_id: messageId, status: 'LINKED' } });
+      const linked = await tx.assistantAttachment.findMany({ where: { ...eligible, message_id: messageId, status: 'LINKED' }, select: attachmentSelect });
+      if (linked.length !== ids.length) throw new AssistantConversationError('Uno o más adjuntos no están disponibles para esta conversación.', 'ASSISTANT_ATTACHMENT_INVALID', 409);
+      return linked;
     });
-    if (available.length !== ids.length) throw new AssistantConversationError('Uno o más adjuntos no están disponibles para esta conversación.', 'ASSISTANT_ATTACHMENT_INVALID', 409);
-    await prisma.assistantAttachment.updateMany({ where: { id: { in: ids }, conversation_id: conversationId }, data: { message_id: messageId, status: 'LINKED' } });
-    return available;
   },
 
   async archiveAttachment(user: AuthUser, conversationId: string, attachmentId: string) {

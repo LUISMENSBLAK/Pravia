@@ -71,7 +71,12 @@ export class CfdiSandboxStampService {
       try { payload = cfdiSandboxPayload(row, row.entidadFiscal, fiscalLocalDate()); }
       catch (error) { throw new FinanceFiscalError(422, 'CFDI_DRAFT_INCOMPLETE', error instanceof Error ? error.message : 'Completa el borrador.'); }
       validateUseCfdi(row.uso_cfdi || '', row.receptor_regimen || '', row.receptor_rfc);
-      validateFacturamaPayload({ version: '4.0', tipo: 'I', total: row.total.toFixed(2), emisorRfc: row.emisor_rfc, receptorRfc: row.receptor_rfc, metodoPago: row.metodo_pago as 'PUE' | 'PPD' }, payload);
+      try {
+        validateFacturamaPayload({ version: '4.0', tipo: 'I', total: row.total.toFixed(2), emisorRfc: row.emisor_rfc, receptorRfc: row.receptor_rfc, metodoPago: row.metodo_pago as 'PUE' | 'PPD' }, payload, this.provider.sandboxIssuerRfcs);
+      } catch (error) {
+        if (error instanceof FacturamaSandboxError) throw new FinanceFiscalError(error.status, error.code, error.message);
+        throw error;
+      }
       const next: Intent = { status: 'IN_FLIGHT', attempt: randomUUID(), lease: randomUUID(), payload, sha256: sandboxSnapshotHash(payload), started_at: new Date().toISOString() };
       await tx.documentoCfdi.update({ where: { id }, data: { estado: 'TIMBRANDO_SANDBOX', provider: this.provider.id, draft_payload: json({ ...saved, sandbox_stamp: next }) } });
       await this.audit(tx, actor, id, 'REQUEST_SANDBOX_CFDI', { attempt: next.attempt, payload_sha256: next.sha256, folio: payload.Folio }, correlationId);

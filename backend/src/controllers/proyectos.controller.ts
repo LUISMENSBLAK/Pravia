@@ -17,7 +17,8 @@ import { ComplianceH6Service } from '../services/complianceH6.service';
 import { configurationCatalogV4Service } from '../services/configurationCatalogV4.service';
 import { isDefaultProjectSource, ProjectGenerationError, projectGenerationService, reviewProjectAgainstTemplate, verifyLiteralProjectTemplateIntegrity } from '../services/projectGeneration.service';
 import { projectInstructionService } from '../services/projectInstruction.service';
-import { INSUFFICIENT_LEGAL_FOUNDATION, knowledgeService } from '../services/knowledge.service';
+import { INSUFFICIENT_LEGAL_FOUNDATION } from '../services/knowledge.service';
+import { retrieveProjectLegalEvidence } from '../services/projectLegalEvidence.service';
 import { PlatformDomainError } from '../platform/platform.errors';
 import { buildProjectionReviewReport, normalizeProjectionObservations } from '../services/projectReviewReport.service';
 
@@ -800,10 +801,9 @@ export const analizarProyectoConIA = async (req: Request, res: Response) => {
       });
     }
 
-    const knowledgeQuery = [exp.actos.map((acto) => acto.tipo_acto.nombre).join(' '), exp.descripcion || '', 'proyecto escritura notarial'].filter(Boolean).join(' ');
-    const legalEvidence = await knowledgeService.retrieve(
+    const legalEvidence = await retrieveProjectLegalEvidence(
       { id: userId, organizationId: req.user!.organizationId },
-      { query: knowledgeQuery, legal_date: new Date().toISOString().slice(0, 10), limit: 8 },
+      exp.actos, exp.descripcion, new Date().toISOString().slice(0, 10),
     ).catch(() => ({ status: 'INSUFFICIENT_FOUNDATION', message: INSUFFICIENT_LEGAL_FOUNDATION, evidence: [], internal_reasoning: null }));
     const resultadoIA = await analizarProyectoNotarialConOpenAI(
       {

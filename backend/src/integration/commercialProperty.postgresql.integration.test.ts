@@ -12,14 +12,14 @@ import { runWithActorContext } from '../auth/actorContext';
 const target = process.env.COMMERCIAL_PROPERTY_QA_DATABASE_URL;
 if (target) {
   const url = new URL(target);
-  if (url.hostname !== '127.0.0.1' || url.port !== '55521' || url.pathname !== '/pravia_client_qa' || url.searchParams.get('schema') !== 'pravia_os') throw Error('ISOLATED_COMMERCIAL_PROPERTY_QA_REQUIRED');
+  if (url.hostname !== '127.0.0.1' || !['55521', '55533'].includes(url.port) || url.pathname !== '/pravia_client_qa' || url.searchParams.get('schema') !== 'pravia_os') throw Error('ISOLATED_COMMERCIAL_PROPERTY_QA_REQUIRED');
 }
 const db = target ? new PrismaClient({ datasources: { db: { url: target } } }) : null;
 const org = randomUUID(), otherOrg = randomUUID(), user = randomUUID(), colleague = randomUUID();
 const otherUser = randomUUID();
 const quote = randomUUID(), prospect = randomUUID(), property = randomUUID(), otherProperty = randomUUID();
 const actor = { id: user, organizationId: org, membershipId: randomUUID(), sessionId: randomUUID(), rol: 'ADMINISTRACION', scope: 'GLOBAL',
-  permissions: ['cotizaciones.read', 'cotizaciones.write', 'prospectos.read', 'prospectos.write', 'expedientes.read', 'expedientes.write'] } as NonNullable<Request['user']>;
+  permissions: ['cotizaciones.read', 'cotizaciones.write', 'prospectos.read', 'prospectos.write', 'expedientes.read', 'expedientes.write', 'comparecientes.read'] } as NonNullable<Request['user']>;
 const reader = { ...actor, id: colleague, rol: 'ABOGADO' };
 let service: CommercialPropertyService;
 const select = async (kind: 'cotizacion' | 'prospecto', id: string, predioId: string | null, override = actor) => {
@@ -87,6 +87,18 @@ describe.runIf(Boolean(target))('Predio comercial · PostgreSQL físico aislado'
   it('rechaza intento de doble fuente manual mientras hay un inmueble vinculado', async () => {
     const current = await db!.cotizacion.findUniqueOrThrow({ where: { id: quote } });
     await expect(new QuoteBudgetService(db!).save(actor, quote, { propertyValues: { appraisalValue: '999' }, expectedUpdatedAt: current.updated_at.toISOString() })).rejects.toMatchObject({ code: 'QUOTE_PROPERTY_MASTER_LINKED' });
+  });
+  it('simula importes en la cotización, conserva ficha y puede volver a los valores del predio', async () => {
+    const baseline = await db!.predio.findUniqueOrThrow({ where: { id: property } });
+    const budget = new QuoteBudgetService(db!);
+    const original = await service.read(actor, 'cotizacion', quote);
+    await budget.save(actor, quote, { propertySimulation: { operationValue: '2500000', cadastralValue: '2200000' }, expectedUpdatedAt: original.expected_updated_at.toISOString() });
+    const simulated = await service.read(actor, 'cotizacion', quote);
+    expect(simulated.values).toMatchObject({ operationValue: '2500000.00', cadastralValue: '2200000.00' });
+    expect(await db!.predio.findUniqueOrThrow({ where: { id: property } })).toEqual(baseline);
+    expect((await db!.cotizacion.findUniqueOrThrow({ where: { id: quote } })).valor_operacion?.toFixed(2)).toBe('111.11');
+    await budget.save(actor, quote, { propertySimulation: null, expectedUpdatedAt: simulated.expected_updated_at.toISOString() });
+    expect((await service.read(actor, 'cotizacion', quote)).values).toEqual(original.values);
   });
   it('requiere confirmación y revisión de ambas fichas y rechaza inyección de campos', async () => {
     const current = await service.read(actor, 'cotizacion', quote);
@@ -157,6 +169,8 @@ describe.runIf(Boolean(target))('Predio comercial · PostgreSQL físico aislado'
     await actQuote('COMENZAR_ELABORACION');
     const beforeBudget = await db!.cotizacion.findUniqueOrThrow({ where: { id: quoteId } });
     await new QuoteBudgetService(db!).save(actor, quoteId, { concepts: [{ concepto: 'Honorario sintético de prueba', categoria: 'HONORARIOS', importe: '100' }], expectedUpdatedAt: beforeBudget.updated_at.toISOString() });
+    const currentBudget = await db!.cotizacion.findUniqueOrThrow({ where: { id: quoteId } });
+    await new QuoteBudgetService(db!).save(actor, quoteId, { propertySimulation: { operationValue: '2500000' }, expectedUpdatedAt: currentBudget.updated_at.toISOString() });
     await actQuote('ENVIAR_CLIENTE', { channel: 'presencial', recipient: 'SINTÉTICO QA', evidence: 'Entrega sólo simulada en QA local', deliveryMode: 'MANUAL_CONFIRMED' });
     const applicant = await db!.compareciente.create({ data: { organization_id: org, nombre_busqueda: 'SINTÉTICO QA solicitante', creado_por_id: user } });
     const quoteAct = await db!.cotizacionActo.findFirstOrThrow({ where: { cotizacion_id: quoteId } });

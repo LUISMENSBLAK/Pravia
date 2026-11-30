@@ -38,6 +38,7 @@ export interface ConvertCotizacionInput {
   confirm?: unknown;
   effectiveAt?: unknown;
   solicitanteCaracterPorActo?: Record<string, string | null>;
+  formalApplicantId?: unknown;
 }
 
 export interface ConvertCotizacionResult {
@@ -72,7 +73,7 @@ export class CotizacionConversionService {
           pagos: true,
           transicion_actual: true,
           actos: { include: { tipo_acto: true }, orderBy: { orden: 'asc' } },
-          solicitante_formal: { select: { id: true, nombre_busqueda: true } },
+          solicitante_formal: { select: { id: true, nombre_busqueda: true, estatus: true, archived_at: true } },
         },
       });
 
@@ -81,6 +82,10 @@ export class CotizacionConversionService {
       }
 
       const canonical = Boolean(cotizacion.etapa_contractual);
+      const requestedApplicant = input.formalApplicantId;
+      if (requestedApplicant !== undefined && (!canonical || typeof requestedApplicant !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(requestedApplicant))) {
+        throw new CotizacionBusinessError('Selecciona un compareciente válido en la cotización actual.', 'COTIZACION_FORMAL_APPLICANT_INVALID', 400);
+      }
       const key = canonical ? quoteKey(input.idempotencyKey) : null;
       const hash = canonical ? quoteHash({
         cotizacionId: input.cotizacionId,
@@ -91,6 +96,7 @@ export class CotizacionConversionService {
         effectiveAt: input.effectiveAt,
         actor: input.actorUserId,
         solicitanteCaracterPorActo: input.solicitanteCaracterPorActo,
+        ...(requestedApplicant ? { formalApplicantId: requestedApplicant } : {}),
       }) : null;
       const replay = canonical && key
         ? await tx.cotizacionTransicion.findFirst({ where: {
@@ -140,10 +146,20 @@ export class CotizacionConversionService {
       if (!lawyer) throw new CotizacionBusinessError('El abogado asignado no existe o está inactivo.', 'LAWYER_INVALID');
 
       let tipoActo;
+      let applicant: { id: string; nombre_busqueda: string } | null = cotizacion.solicitante_formal;
       if (canonical) {
         if (!cotizacion.actos.length) throw new CotizacionBusinessError('La cotización no tiene actos estructurados.', 'COTIZACION_ACTS_REQUIRED', 409);
         if (cotizacion.actos.some((item) => !item.confirmed_at)) throw new CotizacionBusinessError('Confirma todos los actos al aceptar la cotización antes de convertir.', 'COTIZACION_ACTS_NOT_CONFIRMED', 409);
-        if (!cotizacion.solicitante_formal) throw new CotizacionBusinessError('La cotización no tiene solicitante formal confirmado.', 'COTIZACION_FORMAL_APPLICANT_REQUIRED', 409);
+        if (requestedApplicant && requestedApplicant !== applicant?.id) {
+          if (applicant && cotizacion.solicitante_formal?.estatus === 'ACTIVO' && !cotizacion.solicitante_formal.archived_at) {
+            throw new CotizacionBusinessError('La cotización ya tiene otro solicitante formal confirmado.', 'COTIZACION_FORMAL_APPLICANT_CONFLICT', 409);
+          }
+          if (!input.actor?.permissions.includes('comparecientes.read')) throw new CotizacionBusinessError('No tienes permiso para vincular un compareciente como cliente.', 'COTIZACION_FORMAL_APPLICANT_DENIED', 403);
+          applicant = await tx.compareciente.findFirst({ where: { id: requestedApplicant as string, organization_id: input.actorOrganizationId, archived_at: null, estatus: 'ACTIVO' }, select: { id: true, nombre_busqueda: true } });
+          if (!applicant) throw new CotizacionBusinessError('El compareciente no está disponible en la Notaría.', 'COTIZACION_FORMAL_APPLICANT_INVALID', 400);
+        } else if (!applicant || cotizacion.solicitante_formal?.archived_at || (cotizacion.solicitante_formal?.estatus && cotizacion.solicitante_formal.estatus !== 'ACTIVO')) {
+          throw new CotizacionBusinessError('Vincula un compareciente activo como cliente antes de convertir.', 'COTIZACION_FORMAL_APPLICANT_REQUIRED', 409);
+        }
         const activeActTypes = await tx.tipoActo.findMany({
           where: {
             id: { in: cotizacion.actos.map((item) => item.tipo_acto_id) },
@@ -195,6 +211,9 @@ export class CotizacionConversionService {
           cotizacion.prospecto?.tipo_acto,
         );
       }
+      if (canonical && applicant && applicant.id !== cotizacion.solicitante_formal?.id) {
+        await tx.cotizacion.update({ where: { id: cotizacion.id, organization_id: input.actorOrganizationId }, data: { solicitante_formal_id: applicant.id } });
+      }
       const approvedVersion = canonical
         ? await createQuoteOperationalSnapshotInTransaction(tx, {
           organizationId: input.actorOrganizationId,
@@ -218,20 +237,20 @@ export class CotizacionConversionService {
         );
       }
 
-      const propertyValues = effectiveQuotePropertyValues(cotizacion);
+      const propertyValues = effectiveQuotePropertyValues(cotizacion, false);
       if (cotizacion.predio_principal?.archived_at) throw new CotizacionBusinessError('El inmueble vinculado está archivado. Revísalo antes de convertir.', 'QUOTE_PROPERTY_ARCHIVED', 409);
       const expediente = await new ExpedienteOpeningService(this.prisma).openInTransaction(tx, {
         tipoActoId: tipoActo.id,
         abogadoId: lawyer.id,
         actorUserId: actor.id,
-        clienteAlias: quoteClientName(cotizacion) || 'Cliente',
-        clienteComparecienteId: cotizacion.solicitante_formal?.id || null,
+        clienteAlias: quoteClientName({ ...cotizacion, solicitante_formal: applicant }) || 'Cliente',
+        clienteComparecienteId: applicant?.id || null,
         notariaId: cotizacion.notaria_id,
         cotizacionId: cotizacion.id,
         valorOperacion: propertyValues.valor_operacion == null ? null : String(propertyValues.valor_operacion),
         folioSeries: input.folioSeries,
         comparecienteId: !canonical || input.solicitanteCaracterPorActo![cotizacion.actos.find((item) => item.tipo_acto_id === tipoActo.id)!.id]
-          ? cotizacion.solicitante_formal?.id || null : null,
+          ? applicant?.id || null : null,
         caracterId: canonical ? input.solicitanteCaracterPorActo![cotizacion.actos.find((item) => item.tipo_acto_id === tipoActo.id)!.id] : null,
         proximaAccion: 'Integrar documentación y comparecientes',
         correlationId,
@@ -269,7 +288,7 @@ export class CotizacionConversionService {
             organization_id: input.actorOrganizationId,
             expediente_id: expediente.id,
             expediente_acto_id: additionalAct.id,
-            compareciente_id: cotizacion.solicitante_formal!.id,
+            compareciente_id: applicant!.id,
             caracter_id: characterId,
             forma_comparecencia: 'PROPIO_DERECHO',
             orden_comparecencia: 1,
@@ -352,7 +371,7 @@ export class CotizacionConversionService {
           hash: hash!,
           quoteVersionId: approvedVersion.id,
           evidence: { expedienteId: expediente.id, numeroPravia, source: 'COT-001',
-            quoteActIds: cotizacion.actos.map((item) => item.id), formalApplicantId: cotizacion.solicitante_formal?.id || null },
+            quoteActIds: cotizacion.actos.map((item) => item.id), formalApplicantId: applicant?.id || null },
         });
       } else {
         await tx.cotizacion.update({

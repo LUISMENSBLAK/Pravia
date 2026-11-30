@@ -5,7 +5,7 @@ import { cotizacionObjectWhere, cotizacionReadWhere } from './objectAccess.servi
 import { normalizeOperationalText } from '../utils/operationalText';
 import { getQuotationTemplate } from './quotationTemplate.service';
 import { readQuoteTerritory } from '../domain/quoteTerritory';
-import { parseQuotePropertyValues, quotePropertyValuesPayload } from '../domain/quotePropertyValues';
+import { mergeQuotePropertySimulation, parseQuotePropertyValues, quotePropertyValuesPayload } from '../domain/quotePropertyValues';
 import { quoteClientName } from '../domain/quoteIdentity';
 
 type Actor = NonNullable<Request['user']>;
@@ -145,7 +145,7 @@ export class QuoteBudgetService {
 
   async save(actor: Actor, quoteId: string, raw: Record<string, unknown>) {
     if (!actor.permissions.includes('cotizaciones.write')) throw new QuoteBudgetError(403, 'QUOTE_BUDGET_WRITE_DENIED', 'No tienes permiso para modificar la cotización.');
-    const allowed = new Set(['concepts', 'origin', 'operationContext', 'operationTerritory', 'propertyValues', 'expectedUpdatedAt']);
+    const allowed = new Set(['concepts', 'origin', 'operationContext', 'operationTerritory', 'propertyValues', 'propertySimulation', 'expectedUpdatedAt']);
     const unexpected = Object.keys(raw).filter((key) => !allowed.has(key));
     if (unexpected.length) throw new QuoteBudgetError(400, 'QUOTE_BUDGET_FIELDS_DENIED', 'La solicitud contiene campos no permitidos.');
     const expected = typeof raw.expectedUpdatedAt === 'string' ? new Date(raw.expectedUpdatedAt) : null;
@@ -173,6 +173,18 @@ export class QuoteBudgetService {
         throw new QuoteBudgetError(409, 'QUOTE_BUDGET_FROZEN', 'La cotización aceptada o convertida conserva su presupuesto y documentos históricos.');
       }
       if (quote.updated_at.getTime() !== expected.getTime()) throw new QuoteBudgetError(409, 'QUOTE_BUDGET_STALE', 'La cotización cambió en otra sesión. Recarga antes de guardar.');
+      if (raw.propertySimulation !== undefined) {
+        if (Object.keys(raw).some((key) => !['propertySimulation', 'expectedUpdatedAt'].includes(key))) throw new QuoteBudgetError(400, 'QUOTE_PROPERTY_SIMULATION_SEPARATE', 'Guarda la simulación en una operación separada.');
+        if (['ACEPTADA', 'CONVERTIDA_EXPEDIENTE'].includes(quote.estado)) throw new QuoteBudgetError(409, 'QUOTE_BUDGET_FROZEN', 'La cotización aceptada o convertida conserva su simulación.');
+        if (!quote.predio_principal_id || !actor.permissions.includes('expedientes.read')) throw new QuoteBudgetError(409, 'QUOTE_PROPERTY_SIMULATION_UNAVAILABLE', 'Vincula un inmueble visible para simular sus valores.');
+        const next = mergeQuotePropertySimulation(quote.valores_simulacion_predio, raw.propertySimulation);
+        const updated = await tx.cotizacion.update({ where: { id: quote.id, organization_id: actor.organizationId }, data: { valores_simulacion_predio: Object.keys(next).length ? json(next) : Prisma.DbNull } });
+        await tx.auditLog.create({ data: { organization_id: actor.organizationId, user_id: actor.id, session_id: actor.sessionId,
+          accion: 'QUOTE_PROPERTY_SIMULATION_UPDATED', entidad: 'Cotizacion', entidad_id: quote.id,
+          valores_anteriores: json({ simulation: quote.valores_simulacion_predio }),
+          valores_nuevos: json({ simulation: next }), detalles: { master_modified: false, budget_changed: false, stage_changed: false } } });
+        return { presupuesto: quoteBudgetPayload(quote.conceptos), simulation: next, updated_at: updated.updated_at, stage: quote.etapa_contractual };
+      }
       let territory = readQuoteTerritory(quote.territorio_operacion);
       if (raw.operationTerritory !== undefined) {
         const value = raw.operationTerritory;

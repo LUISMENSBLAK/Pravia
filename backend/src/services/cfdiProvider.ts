@@ -27,6 +27,7 @@ export type CfdiProviderCancellationResult = {
 export interface CfdiProvider {
   readonly id: string;
   readonly configured: boolean;
+  readonly sandboxIssuerRfcs?: readonly string[];
   stamp(draft: CfdiProviderDraft): Promise<CfdiProviderStampResult>;
   cancel(uuid: string, reason: string): Promise<CfdiProviderCancellationResult>;
 }

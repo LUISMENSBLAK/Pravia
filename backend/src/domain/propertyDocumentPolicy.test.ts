@@ -14,6 +14,7 @@ describe('Predios: evidencia por campo', () => {
     expect(propertyDocumentKind('CARTA NO ADEUDO LOTE AH3.pdf')).toBeUndefined();
     expect(propertyDocumentKind('Certificado de no adeudo predial.pdf')).toBe('CNA');
     expect(propertyDocumentKind('CNAP UNIDAD QA.pdf')).toBe('CNA');
+    expect(propertyDocumentKind('Certificado de libertad de gravamen.pdf')).toBe('CLG');
     expect(propertyDocumentKind('Pre-avalúo.pdf')).toBe('PREAVALUO');
     expect(orderPropertyCandidates('valor_avaluo',[reading('valor_avaluo','8000','PREAVALUO'),reading('valor_avaluo','9000','AVALUO')]).selected?.valor).toBe('9000');
   });

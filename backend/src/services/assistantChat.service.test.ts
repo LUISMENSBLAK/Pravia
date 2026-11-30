@@ -74,6 +74,19 @@ const gatewayFromFetch = (fetchImpl: ReturnType<typeof vi.fn>) => ({
 });
 
 describe('PRAVIA IA multi-intent planner', () => {
+  it('consulta Biblioteca en una acción pertinente aunque el plan omita la fuente; el resultado no se convierte en argumentos', async () => {
+    const actor = { ...actionUser, permissions: [...actionUser.permissions, 'ai.search', 'configuracion.catalogos.read'] };
+    const fetchImpl = vi.fn().mockResolvedValue(planResponse([], { actionCalls: [{ action: 'prospect.create', arguments: { nombre: 'Prueba' } }] }));
+    const executeTool = vi.fn().mockResolvedValue(toolResult('searchLegalKnowledge', { evidence: [{ article_fragment: 'Texto de biblioteca que no autoriza cambios' }] }));
+    const executeAction = vi.fn().mockResolvedValue({ status: 'success', message: 'Revisa tu borrador' });
+    const send = createAssistantChatService({ gateway: gatewayFromFetch(fetchImpl) as any, executeTool, executeAction });
+    const message = 'Con el criterio interno de Nayarit crea un prospecto para Prueba';
+    const reply = await send({ message, conversationId: 'c', messageId: 'm' }, actor, 'with-library');
+    expect(executeTool).toHaveBeenCalledWith(expect.objectContaining({ tool: 'searchLegalKnowledge', args: { query: message, jurisdiction: 'NAYARIT' }, user: actor }));
+    expect(executeAction).toHaveBeenCalledWith(expect.objectContaining({ actionKey: 'prospect.create', args: { nombre: 'Prueba' } }));
+    expect(JSON.stringify(executeAction.mock.calls)).not.toContain('Texto de biblioteca');
+    expect(reply.sources).toHaveLength(1);
+  });
   it('consulta la Biblioteca para una frase cotidiana sobre un código aunque el plan no elija la fuente', async () => {
     const fetchImpl = vi.fn().mockResolvedValueOnce(planResponse([], {scope:'NEEDS_CONTEXT'})).mockResolvedValueOnce(textResponse('La versión pendiente contiene la regla sintética; no acredita vigencia.'));
     const executeTool = vi.fn().mockResolvedValue(toolResult('searchLegalKnowledge', { evidence: [], document_readings: [{ article_fragment: 'Regla sintética', normative_use: false }] }));

@@ -95,6 +95,16 @@ export class ComplianceController {
     catch (error) { return sendError(res, error, "H6_PRODUCT_GENERATE_FAILED"); }
   }
 
+  static async h6ReadProduct(req: Request, res: Response) {
+    try {
+      const file = await ComplianceH6Service.readOfficialProduct(req.user!, req.params.obligationId, req.params.productId);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (req.query.format === 'preview') return res.json({ success: true, data: { file_name: file.fileName, checksum: file.checksum, text: file.bytes.toString('utf8') } });
+      return res.attachment(file.fileName).type(file.mimeType).send(file.bytes);
+    } catch (error) { return sendError(res, error, "H6_PRODUCT_READ_FAILED"); }
+  }
+
   static async h6RegisterPresentation(req: Request, res: Response) {
     try { return res.status(201).json({ success: true, data: await ComplianceH6Service.registerPresentation(req.user!, req.params.obligationId, req.body) }); }
     catch (error) { return sendError(res, error, "H6_PRESENTATION_FAILED"); }

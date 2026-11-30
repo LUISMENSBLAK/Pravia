@@ -17,6 +17,7 @@ import { consolidateExtractedFields } from '../domain/documentExtraction';
 import { consolidatePartyDocuments, documentedPartyName, partyDocumentSources, proposePartyAddresses } from '../domain/partyDocumentPolicy';
 import { requireActorContext } from '../auth/actorContext';
 import { enqueueComparecienteCreatedTx } from './complianceScreening.service';
+import { assertDocumentarySourceScope, DocumentarySourceError, verifyDocumentaryBytes } from '../domain/documentarySource';
 
 const EXPIRATION_HOURS = parseInt(process.env.COMPARECIENTE_ALTA_EXPIRATION_HOURS || '24', 10);
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -227,7 +228,11 @@ export class ComparecienteAltaSessionService {
     await uploadFile(buffer, storageKey, mimeType);
 
     try {
-      const cargaTemporal = await prisma.cargaTemporalDocumento.create({
+      const cargaTemporal = await prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`party-draft-document:${sessionId}`}))`;
+        const duplicate = await tx.cargaTemporalDocumento.findFirst({ where: { alta_session_id: sessionId, sha256, estado: 'TEMPORAL' }, select: { id: true } });
+        if (duplicate) throw new Error('Este archivo ya está cargado en el borrador, aunque tenga otro nombre.');
+        return tx.cargaTemporalDocumento.create({
         data: {
           alta_session_id: sessionId,
           usuario_id: finalUsuarioId,
@@ -240,6 +245,7 @@ export class ComparecienteAltaSessionService {
           estado: 'TEMPORAL',
           expires_at: sesion.expires_at
         }
+        });
       });
       return cargaTemporal;
     } catch (dbErr: any) {
@@ -304,6 +310,8 @@ export class ComparecienteAltaSessionService {
     if (!requestKey.trim()) throw new Error('La extracción requiere una clave de idempotencia.');
     const sesion = await prisma.comparecienteAltaSession.findUnique({ where: { id: sessionId } });
     if (!sesion) throw new Error('Sesión de alta no encontrada');
+    if (actor.userId !== sesion.usuario_id) throw new Error('La sesión de alta no pertenece al usuario autenticado.');
+    assertDocumentarySourceScope(actor.organizationId, sesion.organization_id);
 
     const documentosSolicitados = Array.isArray(documentoIds) ? documentoIds : [];
 
@@ -331,6 +339,7 @@ export class ComparecienteAltaSessionService {
 
     for (const carga of cargasTemporales) {
       try {
+        assertDocumentarySourceScope(actor.organizationId, carga.organization_id);
         let buffer: Buffer | undefined;
 
         // Si se proporcionó un buffer externo y hay solo un doc, usarlo
@@ -340,13 +349,7 @@ export class ComparecienteAltaSessionService {
           buffer = await downloadFile(carga.storage_key_temporal);
         }
 
-        // Validaciones básicas: no vacío, no fallback
-        if (!buffer || buffer.length === 0) {
-          throw new Error(`El archivo "${carga.nombre_original}" está vacío.`);
-        }
-        if (buffer.toString('utf8', 0, 16).includes('DOCUMENTO_FALLBACK')) {
-          throw new Error(`El archivo "${carga.nombre_original}" contiene datos de prueba no válidos.`);
-        }
+        verifyDocumentaryBytes(buffer, { sha256: carga.sha256, sizeBytes: carga.tamano_bytes });
 
         documentosParaIA.push({
           buffer,
@@ -360,12 +363,14 @@ export class ComparecienteAltaSessionService {
         erroresCarga.push({
           documento_id: carga.id,
           nombre: carga.nombre_original,
-          error: loadErr.message
+          ...(loadErr instanceof DocumentarySourceError ? { code: loadErr.code } : {}),
+          error: loadErr instanceof DocumentarySourceError ? loadErr.message : 'No fue posible recuperar el original.'
         });
       }
     }
 
     if (documentosParaIA.length === 0) {
+      await prisma.comparecienteAltaSession.update({ where: { id: sessionId }, data: { estatus: 'FALLIDO' } });
       throw new Error(
         'No fue posible ejecutar la extracción documental con IA. ' +
         'Ningún documento pudo descargarse correctamente. Los campos permanecen sin cambios.'
@@ -376,7 +381,6 @@ export class ComparecienteAltaSessionService {
     // Si falla, el error se propaga sin fallback
     let resultadoIA: DocumentExtractionResult;
     try {
-      if (actor.userId !== sesion.usuario_id) throw new Error('La sesión de alta no pertenece al usuario autenticado.');
       const operationId = `compareciente-alta-extraction:${actor.organizationId}:${sesion.id}:${requestKey}`;
       resultadoIA = await extraerMultiplesDocumentos(documentosParaIA, {
         actor, idempotencyKey: operationId, traceId: operationId, fullProfile: true,
@@ -500,6 +504,7 @@ export class ComparecienteAltaSessionService {
       _ia_uso: resultadoIA.uso || null,
       _ia_usos: resultadoIA.usos || (resultadoIA.uso ? [resultadoIA.uso] : []),
       _ia_documentos_curp: resultadoIA.documentos_curp || [],
+      _ia_documentos_csf: resultadoIA.documentos_csf || [],
       _ia_identificadores_ine: consolidacion.proposals.nombre_completo ? {} : resultadoIA.identificadores_ine || {},
       _ia_lecturas_descartadas: resultadoIA.lecturas_descartadas || [],
     };
@@ -532,6 +537,7 @@ export class ComparecienteAltaSessionService {
       faltantes: faltantesAplicables,
       domicilios_detectados: legacyAddresses,
       documentos_curp: resultadoIA.documentos_curp || [],
+      documentos_csf: resultadoIA.documentos_csf || [],
       identificadores_ine: consolidacion.proposals.nombre_completo ? {} : resultadoIA.identificadores_ine || {},
       resultado: {
         proveedor: resultadoIA.proveedor,

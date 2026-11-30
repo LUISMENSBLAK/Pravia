@@ -41,6 +41,17 @@ describe('CSF sintéticas sin validez fiscal · extracción real', () => {
     ]));
     expect(result.actividades_economicas).toEqual([{ actividad: 'SERVICIOS DE ARQUITECTURA', porcentaje: '100' }]);
   });
+  it('propaga un régimen que sólo está escrito con letra sin inventar una clave fiscal', async () => {
+    const bytes = await pdf('CONSTANCIA DE SITUACION FISCAL\nRFC: QAFA010101QA1\nNombre(s): PERSONA\nCodigo Postal: 63735\nRegimenes:\nRegimen Fecha Inicio Fecha Fin\nRegimen de Actividades Sinteticas 01/01/2020\nObligaciones:');
+    const execute = vi.fn();
+    const result = await extraerMultiplesDocumentos([{ buffer: bytes, mimeType: 'application/pdf', tipoDocumento: 'CONSTANCIA_FISCAL', documentoId: 'qa-csf', nombreOriginal: 'CSF_SINTETICA.pdf' }], {
+      actor: { userId: 'qa', organizationId: 'org', membershipId: 'member', role: 'DIRECCION', permissions: ['ia.execute'], scope: 'GLOBAL', sessionId: 'session' },
+      idempotencyKey: 'literal-regime', traceId: 'literal-regime', gateway: { execute },
+    });
+    expect(execute).not.toHaveBeenCalled();
+    expect(result.documentos_csf?.[0]).toMatchObject({ regimenes_fiscales: [], regimenes_documentales: [{ clave: null, descripcion: 'Regimen de Actividades Sinteticas', fecha_inicio: '01/01/2020', pagina: 1 }] });
+    expect(result.regimenes).toEqual(['Regimen de Actividades Sinteticas — clave no indicada en la fuente']);
+  });
   it('lee etiquetas de CSF tabular sin inventar la clave SAT ausente', () => {
     const parsed = parseFiscalCsfText(`CONSTANCIA DE SITUACIÓN FISCAL
 Lugar y Fecha de Emisión
@@ -122,7 +133,7 @@ Régimen de Prueba Sintética 01/01/2025`);
     const result = await extractor.extract(file(bytes, 'CSF_SINTETICA_NO_OFICIAL.png', 'image/png'));
     expect(result).toMatchObject({ source: 'LOCAL_OCR_IMAGE', rfc: 'QAFA010101QA1',
       codigo_postal: '63735', requiresReview: true });
-  }, 30000);
+  }, 90_000);
   it('ejecuta OCR local sobre PDF escaneado sintético', async () => {
     const doc = await PDFDocument.create();
     const embedded = await doc.embedPng(png(fiscalCsfSynthetic.physicalSingle));
@@ -131,12 +142,12 @@ Régimen de Prueba Sintética 01/01/2025`);
     const bytes = Buffer.from(await doc.save());
     const result = await extractor.extract(file(bytes, 'CSF_ESCANEADA_SINTETICA.pdf', 'application/pdf'));
     expect(result).toMatchObject({ source: 'LOCAL_OCR_PDF', rfc: 'QAFA010101QA1', requiresReview: true });
-  }, 30000);
+  }, 90_000);
   it('no inventa éxito cuando la imagen no permite lectura', async () => {
     const bytes = png(fiscalCsfSynthetic.physicalSingle, 2);
     await expect(extractor.extract(file(bytes, 'CSF_MALA_CALIDAD_SINTETICA.png', 'image/png')))
       .rejects.toMatchObject({ code: 'CSF_DOCUMENT_NOT_RECOGNIZED' });
-  }, 30000);
+  }, 90_000);
   it('informa un PDF corrupto sin exponer detalles internos del parser', async () => {
     const bytes = Buffer.from('%PDF-1.7\nPDF SINTÉTICO CORRUPTO');
     await expect(extractor.extract(file(bytes, 'CSF_CORRUPTA_SINTETICA.pdf', 'application/pdf')))

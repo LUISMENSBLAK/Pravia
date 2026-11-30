@@ -1,5 +1,6 @@
 import type { Request } from 'express';
 import { ASSISTANT_ATTACHMENT_CONTEXT_MAX_CHARS } from '../domain/assistantDocumentContext';
+import { assistantLegalContext } from '../domain/assistantLegalContext';
 import { getOpenAIAssistantModelName, type AIUsageMetrics } from './openaiDocument.service';
 import {
   AssistantToolError,
@@ -45,6 +46,7 @@ export type AssistantMessageInput = {
   timezone?: string;
   conversationId?: string;
   messageId?: string;
+  providerAttempt?: string;
   actionState?: AssistantActionState;
   attachmentIds?: string[];
   attachmentFacts?: Array<{ field: string; value: string; confidence?: string; attachmentId: string }>;
@@ -620,6 +622,10 @@ export function createAssistantChatService(dependencies: ChatDependencies = {}) 
     if (explicitAction) {
       if (!input.conversationId || !input.messageId) throw new AssistantChatError('No fue posible vincular la acción con esta conversación.', 'AI_ACTION_CONTEXT_REQUIRED', 409);
       try {
+        const lookup = assistantLegalContext(message, explicitAction.action);
+        const consulted = lookup && buildTools(user).some((tool) => tool.name === 'searchLegalKnowledge')
+          ? await timeoutAfter(executeTool({ tool: 'searchLegalKnowledge', args: lookup, user, context: normalizeContext(input.context), correlationId }), MAX_TOOL_TIMEOUT_MS).catch(() => undefined)
+          : undefined;
         const operational = await executeAction({
           actor: user,
           conversationId: input.conversationId,
@@ -630,7 +636,9 @@ export function createAssistantChatService(dependencies: ChatDependencies = {}) 
           correlationId,
           origin: 'USER_COMMAND',
         });
-        return { ...operational, promptVersion: 'assistant-actions-v1' };
+        const provenance: unknown[] = Array.isArray(consulted?.provenance) ? consulted.provenance : [];
+        const librarySources = provenance.map(sourceFromProvenance).filter((item): item is AssistantSource => !!item);
+        return { ...operational, ...(librarySources.length ? { sources: librarySources.slice(0, 12) } : {}), promptVersion: 'assistant-actions-v1' };
       } catch (error) {
         if (!(error instanceof AssistantActionError)) throw error;
         const candidates = error.candidates?.length ? `\n${error.candidates.map((candidate, index) => `${index + 1}. ${candidate}`).join('\n')}` : '';
@@ -657,10 +665,10 @@ export function createAssistantChatService(dependencies: ChatDependencies = {}) 
           actor: { userId: user.id, organizationId: user.organizationId, membershipId: user.membershipId,
             role: user.rol, permissions: user.permissions, scope: user.scope, sessionId: user.sessionId },
           operationCode: AI_OPERATION_CODES.assistantChat, billingClass: 'CUSTOMER_WALLET',
-          idempotencyKey: `assistant-chat:${input.messageId || correlationId}:${sequence}`,
+          idempotencyKey: `assistant-chat:${input.messageId || correlationId}${input.providerAttempt ? `:${input.providerAttempt}` : ''}:${sequence}`,
           // Planning and synthesis are different external calls. A shared trace
           // violates the ledger's tenant/trace uniqueness on the second call.
-          traceId: `assistant:${input.messageId || correlationId}:${sequence}`, timeoutMs: remaining(), payload: { body, retryIncomplete: true },
+          traceId: `assistant:${input.messageId || correlationId}${input.providerAttempt ? `:${input.providerAttempt}` : ''}:${sequence}`, timeoutMs: remaining(), payload: { body, retryIncomplete: true },
         });
         if (providerResponse.status === 'incomplete') {
           throw new AssistantChatError('PRAVIA IA no pudo completar la respuesta. Intenta de nuevo.', 'AI_PROVIDER_INCOMPLETE', 502);
@@ -715,6 +723,12 @@ export function createAssistantChatService(dependencies: ChatDependencies = {}) 
     if (explicitProject) plan.actionCalls.splice(0, plan.actionCalls.length, explicitProject);
     const directQuote=!input.actionState&&!plan.actionCalls.length&&!plan.toolCalls.length?explicitDirectQuote(message,allowedActions):undefined;
     if(directQuote)plan.actionCalls.push(directQuote);
+    const legalLookup = assistantLegalContext(plan.scope === 'MIXED' ? plan.relevantRequest : message, plan.actionCalls[0]?.action);
+    if (legalLookup && tools.some(tool => tool.name === 'searchLegalKnowledge') && !plan.excludedTools.has('searchLegalKnowledge') && !plan.toolCalls.some(step => step.tool === 'searchLegalKnowledge')) {
+      plan.toolCalls.unshift({ tool: 'searchLegalKnowledge', args: legalLookup });
+      plan.toolCalls.splice(MAX_TOOL_CALLS);
+      plan.requiresData = true;
+    }
 
     if (plan.cancelPendingAction && input.conversationId) {
       await cancelAction(user, input.conversationId);
@@ -750,12 +764,11 @@ export function createAssistantChatService(dependencies: ChatDependencies = {}) 
       }
       throw new AssistantChatError('No hay una acción válida para ejecutar.', 'AI_ACTION_PLAN_EMPTY', 409);
     };
-    if (plan.actionCalls.length) return executeBatch(plan.actionCalls, planningResponse.id);
-
     const context = normalizeContext(input.context);
     const sources: AssistantSource[] = [];
     const seenSources = new Set<string>();
-    const toolResults = await Promise.all(plan.toolCalls.map(async (step) => {
+    const consultedSteps = plan.actionCalls.length ? plan.toolCalls.filter((step) => step.tool === 'searchLegalKnowledge') : plan.toolCalls;
+    const toolResults = await Promise.all(consultedSteps.map(async (step) => {
       try {
         const result = await timeoutAfter(executeTool({ tool: step.tool, args: step.args, context, user, correlationId }), Math.min(MAX_TOOL_TIMEOUT_MS, remaining()));
         for (const provenance of result.provenance || []) {
@@ -768,6 +781,10 @@ export function createAssistantChatService(dependencies: ChatDependencies = {}) 
         return { tool: step.tool, success: false, error: 'No fue posible consultar esta parte de la información.' };
       }
     }));
+    if (plan.actionCalls.length) {
+      const result = await executeBatch(plan.actionCalls, planningResponse.id);
+      return { ...result, ...(sources.length ? { sources } : {}) };
+    }
 
     const plannerCall = (planningResponse.output || []).find((item: any) => item.type === 'function_call' && item.name === PLAN_TOOL_NAME) as any;
     const synthesisInput = [

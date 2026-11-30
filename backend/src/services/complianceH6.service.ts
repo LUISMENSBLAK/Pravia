@@ -26,6 +26,11 @@ import { ComplianceH5Service } from './complianceH5.service';
 import { ExpedienteArtifactsError, ExpedienteArtifactsService } from './expedienteArtifacts.service';
 import { deriveComplianceState } from '../domain/complianceLegalEngine';
 import { recordComplianceActivityTx } from './complianceH7.service';
+import { DECLARANOT_CESACION, generateDeclaranotCesacion } from '../domain/declaranotCesacion';
+import { generateDeclaranotOmision, isDeclaranotOmisionLayout, isPinnedOmissionRevision } from '../domain/declaranotOmisiones';
+import { generatePldFepConstitucion, generatePldFepPoder, PLD_FEP_CONSTITUCION, PLD_FEP_PODER } from '../domain/pldFepPoder';
+import { normalizeNoticeStructuredField } from '../domain/noticeStructuredFields';
+import { confirmedNoticeFacts, confirmedNoticeFields, confirmedNoticePrefix, type ConfirmedNoticeFact } from '../domain/confirmedNoticeFacts';
 
 type User = NonNullable<Request['user']>;
 type Db = Prisma.TransactionClient | typeof prisma;
@@ -37,6 +42,35 @@ type Adapter = (input: { schema: unknown; mappings: unknown; values: unknown; so
 const adapters = new Map<string, Adapter>();
 const adapterKey = (productType: string, layoutKey: string, version: string) => `${productType}:${layoutKey}:${version}`;
 
+type OfficialAdapterRevision = { layout_key: string; adapter_version: string; provenance?: unknown; catalogs_json?: unknown };
+function officialAdapter(revision: OfficialAdapterRevision, channel: string | null) {
+  const provenance = revision.provenance as { document_sha256?: string; instructivo_sha256?: string; sample_sha256?: string } | null | undefined;
+  if (channel === DECLARANOT_CESACION.channel && revision.layout_key === DECLARANOT_CESACION.layout
+      && revision.adapter_version === DECLARANOT_CESACION.version && provenance?.document_sha256 === DECLARANOT_CESACION.documentSha) return generateDeclaranotCesacion;
+  const layout = revision.layout_key;
+  if (channel === DECLARANOT_CESACION.channel && isDeclaranotOmisionLayout(layout) && isPinnedOmissionRevision(revision.adapter_version, provenance?.document_sha256)) {
+    return (values: Record<string, unknown>) => generateDeclaranotOmision(layout, values, revision.catalogs_json);
+  }
+  if (channel === PLD_FEP_PODER.channel && revision.layout_key === PLD_FEP_PODER.layout
+      && revision.adapter_version === PLD_FEP_PODER.version && provenance?.document_sha256 === PLD_FEP_PODER.documentSha) {
+    return (values: Record<string, unknown>) => generatePldFepPoder(values, revision.catalogs_json);
+  }
+  if (channel === PLD_FEP_CONSTITUCION.channel && layout === PLD_FEP_CONSTITUCION.layout
+      && revision.adapter_version === PLD_FEP_CONSTITUCION.version && provenance?.document_sha256 === PLD_FEP_CONSTITUCION.documentSha
+      && provenance.instructivo_sha256 === PLD_FEP_CONSTITUCION.instructivoSha && provenance.sample_sha256 === PLD_FEP_CONSTITUCION.sampleSha) {
+    return (values: Record<string, unknown>) => generatePldFepConstitucion(values, revision.catalogs_json);
+  }
+  return null;
+}
+const isBuiltinLayout = (layout: string) => isDeclaranotOmisionLayout(layout) || [DECLARANOT_CESACION.layout, PLD_FEP_PODER.layout, PLD_FEP_CONSTITUCION.layout].some(key => key === layout);
+const PRESENTATION_EVIDENCE_TYPES = ['ACUSE', 'ACUSE_PRESENTACION', 'CONSTANCIA_PRESENTACION'];
+
+function presentationEvidenceWhere(organizationId: string, expedienteId: string, obligationIds: string[]): Prisma.ComplianceEvidenceWhereInput {
+  return { organization_id: organizationId, expediente_id: expedienteId, estatus: 'ACTIVO', validation_status: 'VALIDATED', validated_by_id: { not: null },
+    document_state: { not: 'GENERATED' }, tipo_evidencia: { in: PRESENTATION_EVIDENCE_TYPES }, requirement: { obligation_id: { in: obligationIds } },
+    documento: { organization_id: organizationId, expediente_id: expedienteId, estatus: 'VIGENTE', tipo: { not: 'H6_AVISO_OFICIAL_GENERADO' } } };
+}
+
 function requireText(value: unknown, code: string) {
   const text = String(value || '').trim();
   if (!text) throw new ComplianceH6Error(code, 'Falta información obligatoria para completar la operación.', 400);
@@ -46,7 +80,7 @@ function requireText(value: unknown, code: string) {
 function sourceAtPath(source: unknown, path: string): { found: boolean; value?: unknown } {
   let value: any = source;
   for (const segment of path.split('.').filter(Boolean)) {
-    if (value === null || value === undefined || typeof value !== 'object' || !(segment in value)) return { found: false };
+    if (value === null || value === undefined || typeof value !== 'object' || !Object.prototype.hasOwnProperty.call(value, segment)) return { found: false };
     value = value[segment];
   }
   return value === null || value === undefined ? { found: false } : { found: true, value };
@@ -73,7 +107,9 @@ function normalizeNoticeLocalValues(definition: any, raw: unknown) {
     if (input === null || input === undefined || input === '') { values[key] = ''; continue; }
     const type = String(field.type || field.input_type || 'string').toLowerCase();
     let value: unknown = input;
-    if (type === 'integer' || type === 'number') {
+    if (type === 'object' || type === 'array') {
+      value = normalizeNoticeStructuredField(definition.layout_key, key, type, input);
+    } else if (type === 'integer' || type === 'number') {
       const parsed = Number(input);
       if (!Number.isFinite(parsed) || (type === 'integer' && !Number.isInteger(parsed))) throw new ComplianceH6Error('H6_FICHE_FIELD_TYPE_INVALID', 'Un campo local no tiene el tipo esperado.', 400, { field: key });
       value = parsed;
@@ -339,13 +375,17 @@ export class ComplianceH6Service {
     const expediente = await prisma.expediente.findFirst({ where: { id: expedienteId, organization_id: user.organizationId, archived_at: null, ...expedienteAccessWhere(user) }, select: { id: true, fecha_real_firma: true } });
     if (!expediente) throw new ComplianceH6Error('H6_CASE_NOT_FOUND', 'Expediente no encontrado.', 404);
     const [obligations, acknowledgementDocuments] = await Promise.all([prisma.complianceObligation.findMany({ where: { organization_id: user.organizationId, expediente_id: expediente.id }, include: {
-      triggers: true, ficheRevisions: { include: { officialRevision: { select: { schema_json: true } } }, orderBy: { revision_number: 'desc' } }, officialProducts: { orderBy: { created_at: 'desc' } },
+      triggers: true, ficheRevisions: { include: { officialRevision: { select: { schema_json: true } } }, orderBy: { revision_number: 'desc' } },
+      officialProducts: { include: { documento: { select: { nombre_original: true, mime_type: true } } }, orderBy: [{ created_at: 'desc' }, { id: 'desc' }] },
       presentations: { include: { acknowledgements: true, product: { select: { id: true, checksum: true, adapter_version: true, created_at: true } }, ficheRevision: { select: { revision_number: true } } }, orderBy: [{ presented_at: 'desc' }, { created_at: 'desc' }] }, projectedRequirements: true,
     }, orderBy: [{ due_at: 'asc' }, { created_at: 'asc' }] }), prisma.documento.findMany({
-      where: { organization_id: user.organizationId, expediente_id: expediente.id, estatus: { not: 'RECHAZADO' }, checksum_sha256: { not: null } },
+      where: { organization_id: user.organizationId, expediente_id: expediente.id, estatus: { not: 'RECHAZADO' }, checksum_sha256: { not: null }, tipo: { not: 'H6_AVISO_OFICIAL_GENERADO' } },
       select: { id: true, nombre_original: true, tipo: true, fecha_carga: true }, orderBy: { fecha_carga: 'desc' },
     })]);
-    return { post_sign_materialization: expediente.fecha_real_firma && obligations.length === 0 ? 'EN_PROCESO' : 'CURRENT', obligations, acknowledgement_documents: acknowledgementDocuments };
+    const evidence = obligations.some(item => item.officialProducts.some(product => isBuiltinLayout(product.adapter_key)))
+      ? await prisma.complianceEvidence.findMany({ where: presentationEvidenceWhere(user.organizationId, expediente.id, obligations.map(item => item.id)), select: { id: true, requirement: { select: { obligation_id: true } }, documento: { select: { nombre_original: true, checksum_sha256: true } }, document_checksum_snapshot: true }, orderBy: [{ created_at: 'desc' }, { id: 'desc' }] }) : [];
+    return { post_sign_materialization: expediente.fecha_real_firma && obligations.length === 0 ? 'EN_PROCESO' : 'CURRENT',
+      obligations: obligations.map(item => ({ ...item, officialProducts: item.officialProducts.map(product => ({ ...product, requires_presentation_evidence: isBuiltinLayout(product.adapter_key) })), presentation_evidence: evidence.filter(row => row.requirement?.obligation_id === item.id && row.document_checksum_snapshot && row.document_checksum_snapshot === row.documento.checksum_sha256).map(row => ({ id: row.id, nombre_original: row.documento.nombre_original })) })), acknowledgement_documents: acknowledgementDocuments };
   }
 
   static async createOfficialDefinition(user: User, body: any) {
@@ -430,29 +470,60 @@ export class ComplianceH6Service {
   private static async resolveOfficialRevision(db: Db, user: User, obligation: any, basis: 'LEGAL_DATE' | 'GENERATION_DATE' | 'PRESENTATION_DATE', date: Date) {
     const activations = await db.complianceOfficialDefinitionActivation.findMany({ where: { organization_id: user.organizationId, active: true }, include: { definition: true, revision: true } });
     const candidates = activations.map((item) => ({ ...item.revision, active: item.active, stable_definition_key: item.definition.stable_definition_key, channel_code: item.definition.channel_code, product_type: item.definition.product_type }));
-    return selectOfficialRevision(candidates as any, { stableDefinitionKey: obligation.legal_obligation_key, channelCode: obligation.channel_code, productType: obligation.obligation_type_code, effectiveDate: date, effectiveDateBasis: basis, hasAdapter: (candidate) => adapters.has(adapterKey(candidate.product_type, candidate.layout_key, candidate.adapter_version)) });
+    return selectOfficialRevision(candidates, { stableDefinitionKey: obligation.legal_obligation_key, channelCode: obligation.channel_code, productType: obligation.obligation_type_code, effectiveDate: date, effectiveDateBasis: basis, hasAdapter: (candidate) => {
+      const revision = candidates.find(item => item.id === candidate.id);
+      return Boolean(revision && officialAdapter(revision, candidate.channel_code))
+        || adapters.has(adapterKey(candidate.product_type, candidate.layout_key, candidate.adapter_version));
+    } });
   }
 
-  private static async sourceContext(db: Db, user: User, obligation: any) {
+  private static async sourceContext(db: Db, user: User, obligation: any, definition?: { schema_json?: unknown }) {
+    const fields = (definition?.schema_json as { fields?: unknown[] } | undefined)?.fields;
+    const wantsConfirmed = Array.isArray(fields) && fields.some((field: any) => field?.authority === 'MASTER_SOURCE' && String(field.path || '').startsWith(confirmedNoticePrefix));
     const expediente = await db.expediente.findFirst({ where: { id: obligation.expediente_id, organization_id: user.organizationId, archived_at: null, ...expedienteAccessWhere(user) }, include: {
-      actos: { where: { estatus: 'ACTIVO', removed_at: null } }, predios: { where: { estatus: 'ACTIVO' }, include: { predio: true } },
-      comparecientes: { where: { estatus: 'ACTIVO', archived_at: null }, include: { compareciente: true } },
-      calculosISR: { where: { archived_at: null }, include: { versiones: { orderBy: { version: 'desc' }, take: 1 } } },
+      actos: { where: { organization_id: user.organizationId, estatus: 'ACTIVO', removed_at: null }, orderBy: [{ created_at: 'asc' }, { id: 'asc' }] },
+      predios: { where: { organization_id: user.organizationId, estatus: 'ACTIVO', removed_at: null }, include: { predio: true }, orderBy: [{ created_at: 'asc' }, { id: 'asc' }] },
+      comparecientes: { where: { organization_id: user.organizationId, estatus: 'ACTIVO', archived_at: null }, include: { compareciente: { include: { personaFisica: wantsConfirmed, personaMoral: wantsConfirmed } }, caracter: true }, orderBy: [{ orden_comparecencia: 'asc' }, { id: 'asc' }] },
+      calculosISR: { where: { organization_id: user.organizationId, archived_at: null }, include: { versiones: { orderBy: { version: 'desc' }, take: 1 } }, orderBy: { id: 'asc' } },
     } });
     if (!expediente) throw new ComplianceH6Error('H6_CASE_NOT_FOUND', 'Expediente no encontrado.', 404);
     const [payments, bc] = await Promise.all([
       ComplianceH5Service.currentPaymentSourcesTx(db, user.organizationId, expediente.id),
-      db.complianceBcStructureSnapshot.findMany({ where: { organization_id: user.organizationId, expediente_id: expediente.id }, orderBy: { captured_at: 'desc' } }),
+      db.complianceBcStructureSnapshot.findMany({ where: { organization_id: user.organizationId, expediente_id: expediente.id }, orderBy: [{ captured_at: 'desc' }, { id: 'desc' }] }),
     ]);
-    return { expediente, actos: expediente.actos, predios: expediente.predios, comparecientes: expediente.comparecientes, isr: expediente.calculosISR.map((item) => item.versiones[0]).filter(Boolean), payments, bc };
+    const result = { expediente, actos: expediente.actos, predios: expediente.predios, comparecientes: expediente.comparecientes, isr: expediente.calculosISR.map((item) => item.versiones[0]).filter(Boolean), payments, bc };
+    if (!wantsConfirmed) return result;
+    const parties = expediente.comparecientes.filter(link => link.compareciente.organization_id === user.organizationId && !link.compareciente.archived_at);
+    const sources = parties.length ? await db.comparecienteDatoFuente.findMany({ where: { organization_id: user.organizationId, compareciente_id: { in: parties.map(link => link.compareciente_id) }, campo: { in: [...confirmedNoticeFields] }, archived_at: null },
+      select: { id: true, compareciente_id: true, campo: true, estado: true, valor_confirmado: true, valor_detectado: true, documento_id: true, pagina: true, confirmado_por_id: true, confirmado_at: true, created_at: true,
+        documento: { select: { organization_id: true, checksum_sha256: true, estatus: true, comparecienteVinculos: { where: { organization_id: user.organizationId, estatus: 'ACTIVO', vigencia: 'VIGENTE', archived_at: null }, select: { compareciente_id: true } } } } } }) : [];
+    const usableSources = sources.map(({ documento, ...row }) => ({ ...row, checksum: documento?.organization_id === user.organizationId && documento.estatus !== 'RECHAZADO'
+      && documento.comparecienteVinculos.some(link => link.compareciente_id === row.compareciente_id) ? documento.checksum_sha256 : null }));
+    return { ...result, comparecientes_confirmados: confirmedNoticeFacts(parties.map(link => {
+      const party = link.compareciente;
+      const person = party.tipo_persona === 'MORAL' ? party.personaMoral : party.personaFisica;
+      const personScoped = person && !person.archived_at && person.organization_id === user.organizationId ? person : null;
+      return { id: link.compareciente_id, role: link.caracter.clave, actId: link.expediente_acto_id,
+        fields: { rfc: personScoped?.rfc, curp: personScoped && 'curp' in personScoped ? personScoped.curp : null,
+          razon_social: personScoped && 'razon_social' in personScoped ? personScoped.razon_social : null } };
+    }), usableSources, { kind: obligation.canonical_scope_kind, key: obligation.canonical_scope_key || '' }) };
   }
 
   private static buildManifest(definition: any, source: any) {
     const fields = Array.isArray(definition.schema_json?.fields) ? definition.schema_json.fields : [];
     const manifest: any[] = []; const masterValues: Record<string, unknown> = {}; const missing: string[] = [];
     for (const field of fields.filter((item: any) => item.authority === 'MASTER_SOURCE')) {
-      const resolved = sourceAtPath(source, String(field.path || ''));
+      const path = String(field.path || '');
+      const resolved = sourceAtPath(source, path);
       if (!resolved.found) { if (field.required) missing.push(field.key); continue; }
+      if (path.startsWith(confirmedNoticePrefix)) {
+        const fact = resolved.value as ConfirmedNoticeFact;
+        if (path.split('.').length !== 3 || typeof fact?.value !== 'string') { if (field.required) missing.push(field.key); continue; }
+        masterValues[field.key] = fact.value;
+        manifest.push({ type: 'COMPARECIENTE_CONFIRMADO', stable_id: fact.partyId, revision: fact.decisionId, path, documento_id: fact.documentId,
+          pagina: fact.page, checksum_sha256: fact.checksum, confirmado_at: fact.confirmedAt, normalized_value_hash: semanticHash(fact.value) });
+        continue;
+      }
       masterValues[field.key] = resolved.value;
       manifest.push({ type: field.source_type || 'MASTER_SOURCE', entity: field.entity || String(field.path).split('.')[0], stable_id: field.stable_id_path ? sourceAtPath(source, field.stable_id_path).value || null : null, revision: field.revision_path ? sourceAtPath(source, field.revision_path).value || null : null, path: field.path, transformer: field.transformer || 'IDENTITY', normalized_value_hash: semanticHash(resolved.value) });
     }
@@ -467,7 +538,7 @@ export class ComplianceH6Service {
       if (currentDraft) return currentDraft;
       const selection = await this.resolveOfficialRevision(tx, user, obligation, 'LEGAL_DATE', new Date(obligation.origin_date));
       if (selection.status !== 'PINNED') throw new ComplianceH6Error(`H6_OFFICIAL_${selection.status}`, selection.status === 'NOT_CONFIGURED' ? 'No existe una definición oficial activada y compatible.' : 'Existe más de una definición oficial aplicable.', 409);
-      const source = await this.sourceContext(tx, user, obligation);
+      const source = await this.sourceContext(tx, user, obligation, selection.revision);
       const built = this.buildManifest(selection.revision, source);
       const latest = obligation.ficheRevisions[0];
       return tx.complianceNoticeFicheRevision.create({ data: { organization_id: user.organizationId, obligation_id: obligation.id, official_revision_id: selection.revision.id, revision_number: (latest?.revision_number || 0) + 1, status: 'DRAFT', base_revision_id: latest?.status === 'VALIDATED' ? latest.id : null, local_values: json(latest?.status === 'VALIDATED' ? latest.local_values : {}), source_manifest: json(built.manifest), source_fingerprint: semanticHash(built.manifest), created_by_id: user.id } });
@@ -493,10 +564,17 @@ export class ComplianceH6Service {
       if (fiche.version !== Number(body.expected_version)) throw new ComplianceH6Error('H6_FICHE_VERSION_CONFLICT', 'La ficha cambió. Recarga antes de validar.', 409);
       const fields = Array.isArray((fiche.officialRevision.schema_json as any)?.fields) ? (fiche.officialRevision.schema_json as any).fields : [];
       const { values: localValues } = normalizeNoticeLocalValues(fiche.officialRevision, fiche.local_values);
-      const source = await this.sourceContext(tx, user, await this.obligation(user, obligationId, {}, tx));
+      const obligation = await this.obligation(user, obligationId, {}, tx);
+      const source = await this.sourceContext(tx, user, obligation, fiche.officialRevision);
       const built = this.buildManifest(fiche.officialRevision, source);
       const missing = [...built.missing, ...fields.filter((field: any) => field.authority === 'NOTICE_LOCAL_FIELD' && field.required && (localValues?.[field.key] === undefined || localValues?.[field.key] === '')).map((field: any) => field.key)];
       if (missing.length) throw new ComplianceH6Error('H6_FICHE_INCOMPLETE', 'La ficha contiene campos locales obligatorios pendientes.', 409, { missing });
+      if (isBuiltinLayout(fiche.officialRevision.layout_key)) {
+        const selection = await this.resolveOfficialRevision(tx, user, obligation, 'LEGAL_DATE', new Date(obligation.origin_date));
+        const serializer = officialAdapter(fiche.officialRevision, obligation.channel_code);
+        if (!serializer || selection.revision?.id !== fiche.official_revision_id) throw new ComplianceH6Error('H6_OFFICIAL_REVISION_NOT_CURRENT', 'La versión oficial ya no está activa o no corresponde a esta obligación.', 409);
+        await serializer({ ...localValues, ...built.masterValues });
+      }
       const fingerprint = relevantSourceFingerprint({ legalSource: { obligation_id: obligationId }, officialRevision: { id: fiche.official_revision_id, checksum: fiche.officialRevision.checksum }, validatedFiche: { id: fiche.id, source_fingerprint: semanticHash(built.manifest) }, localValues, sourceManifest: built.manifest });
       const validated = await tx.complianceNoticeFicheRevision.update({ where: { id: fiche.id }, data: { status: 'VALIDATED', source_manifest: json(built.manifest), validation_snapshot: json({ validated: true, fingerprint }), source_fingerprint: fingerprint, validated_at: new Date(), version: { increment: 1 } } });
       await tx.complianceObligation.update({ where: { id: obligationId }, data: { avi_state: 'VALIDADO', freshness: 'CURRENT' } });
@@ -520,12 +598,31 @@ export class ComplianceH6Service {
     }
     const registryKey = adapterKey(fiche.officialRevision.product_type, fiche.officialRevision.layout_key, fiche.officialRevision.adapter_version);
     const adapter = adapters.get(registryKey);
-    if (!adapter) throw new ComplianceH6Error('H6_OFFICIAL_ADAPTER_NOT_CONFIGURED', 'La definición está versionada, pero no existe un adaptador técnico compatible.', 409);
-    const output = await adapter({ schema: fiche.officialRevision.schema_json, mappings: fiche.officialRevision.mappings_json, values: fiche.local_values, sourceManifest: fiche.source_manifest });
+    const serializer = officialAdapter(fiche.officialRevision, fiche.obligation.channel_code);
+    if (!adapter && !serializer) throw new ComplianceH6Error('H6_OFFICIAL_ADAPTER_NOT_CONFIGURED', 'La definición está versionada, pero no existe un adaptador técnico compatible.', 409);
+    const prepared = this.buildManifest(fiche.officialRevision, await this.sourceContext(prisma, user, fiche.obligation, fiche.officialRevision));
+    const localValues = normalizeNoticeLocalValues(fiche.officialRevision, fiche.local_values).values;
+    const fingerprintFor = (manifest: unknown[]) => relevantSourceFingerprint({ legalSource: { obligation_id: obligationId }, officialRevision: { id: fiche.official_revision_id, checksum: fiche.officialRevision.checksum }, validatedFiche: { id: fiche.id, source_fingerprint: semanticHash(manifest) }, localValues: fiche.local_values, sourceManifest: manifest });
+    if (prepared.missing.length || fingerprintFor(prepared.manifest) !== fiche.source_fingerprint) throw new ComplianceH6Error('H6_PRODUCT_SOURCE_STALE', 'Las fuentes cambiaron; prepara y valida una nueva ficha antes de generar.', 409);
+    if (serializer) {
+      const selection = await this.resolveOfficialRevision(prisma, user, fiche.obligation, 'LEGAL_DATE', new Date(fiche.obligation.origin_date));
+      if (selection.revision?.id !== fiche.official_revision_id) throw new ComplianceH6Error('H6_OFFICIAL_REVISION_NOT_CURRENT', 'La versión oficial ya no está activa o no corresponde a esta obligación.', 409);
+    }
+    const values = { ...localValues, ...prepared.masterValues };
+    const output = serializer ? await serializer(values) : await adapter!({ schema: fiche.officialRevision.schema_json, mappings: fiche.officialRevision.mappings_json, values, sourceManifest: prepared.manifest });
     if (!output.bytes.length) throw new ComplianceH6Error('H6_OFFICIAL_PRODUCT_EMPTY', 'El adaptador no produjo un archivo válido.', 500);
     const checksum = sha(output.bytes); const storageKey = `organizations/${user.organizationId}/compliance/h6/${obligationId}/${randomUUID()}_${output.fileName.replace(/[^a-zA-Z0-9_.-]/g, '_')}`;
-    await uploadFile(output.bytes, storageKey, output.mimeType);
+    const discardUnlinkedUpload = async () => {
+      // A dropped database connection can hide a successful commit. Never delete a blob unless the database confirms it is unlinked.
+      try {
+        const reference = await prisma.documento.findUnique({ where: { storage_key: storageKey }, select: { id: true } });
+        if (!reference) await deleteFile(storageKey);
+      } catch { /* Keep only this request's candidate for safe reconciliation if either service is unavailable. */ }
+    };
     try {
+      await uploadFile(output.bytes, storageKey, output.mimeType);
+      const stored = await downloadFile(storageKey);
+      if (stored.length !== output.bytes.length || sha(stored) !== checksum) throw new ComplianceH6Error('H6_PRODUCT_STORAGE_MISMATCH', 'Storage no confirmó los bytes validados; no se publicará el archivo.', 503);
       const result = await prisma.$transaction(async (tx) => {
         await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`h6:presentation:${user.organizationId}:${obligationId}`}))`);
         const raced = await tx.complianceOfficialProduct.findFirst({ where: { organization_id: user.organizationId, obligation_id: obligationId, idempotency_key: key } });
@@ -535,10 +632,16 @@ export class ComplianceH6Service {
         }
         const currentObligation = await tx.complianceObligation.findFirst({ where: { id: obligationId, organization_id: user.organizationId } });
         if (!currentObligation || currentObligation.freshness !== 'CURRENT') throw new ComplianceH6Error('H6_PRODUCT_SOURCE_STALE', 'Las fuentes cambiaron durante la generación.', 409);
-        const currentSource = await this.sourceContext(tx, user, fiche.obligation);
+        const currentSource = await this.sourceContext(tx, user, fiche.obligation, fiche.officialRevision);
         const currentManifest = this.buildManifest(fiche.officialRevision, currentSource);
-        const currentFingerprint = relevantSourceFingerprint({ legalSource: { obligation_id: obligationId }, officialRevision: { id: fiche.official_revision_id, checksum: fiche.officialRevision.checksum }, validatedFiche: { id: fiche.id, source_fingerprint: semanticHash(currentManifest.manifest) }, localValues: fiche.local_values, sourceManifest: currentManifest.manifest });
+        if (serializer) {
+          const selection = await this.resolveOfficialRevision(tx, user, currentObligation, 'LEGAL_DATE', new Date(currentObligation.origin_date));
+          if (selection.revision?.id !== fiche.official_revision_id) throw new ComplianceH6Error('H6_OFFICIAL_REVISION_NOT_CURRENT', 'La versión oficial cambió durante la generación.', 409);
+        }
+        const currentFingerprint = fingerprintFor(currentManifest.manifest);
         if (currentManifest.missing.length || currentFingerprint !== fiche.source_fingerprint) throw new ComplianceH6Error('H6_PRODUCT_SOURCE_STALE', 'Las fuentes cambiaron durante la generación.', 409);
+        const sameArtifact = await tx.complianceOfficialProduct.findFirst({ where: { organization_id: user.organizationId, obligation_id: obligationId, fiche_revision_id: fiche.id, checksum, source_fingerprint: fiche.source_fingerprint } });
+        if (sameArtifact) return { product: sameArtifact, storageUsed: false };
         const document = await tx.documento.create({ data: { organization_id: user.organizationId, expediente_id: fiche.obligation.expediente_id, nombre_original: output.fileName, nombre_interno: `${randomUUID()}-${output.fileName}`, tipo: 'H6_AVISO_OFICIAL_GENERADO', categoria: 'OTROS', storage_key: storageKey, mime_type: output.mimeType, size_bytes: output.bytes.length, checksum_sha256: checksum, estatus: 'VIGENTE', subido_por_id: user.id, datos_extraidos: json({ source: 'H6', generated: true, signed: false, presented: false }) } });
         const product = await tx.complianceOfficialProduct.create({ data: { organization_id: user.organizationId, obligation_id: obligationId, fiche_revision_id: fiche.id, official_revision_id: fiche.official_revision_id, documento_id: document.id, adapter_key: fiche.officialRevision.layout_key, adapter_version: fiche.officialRevision.adapter_version, checksum, source_fingerprint: fiche.source_fingerprint, idempotency_key: key, created_by_id: user.id } });
         await tx.complianceObligation.update({ where: { id: obligationId }, data: { avi_state: 'LISTO_PARA_PRESENTAR', freshness: 'CURRENT' } });
@@ -546,9 +649,30 @@ export class ComplianceH6Service {
         await this.auditTx(tx, user, 'H6_GENERATE_OFFICIAL_PRODUCT', 'ComplianceOfficialProduct', product.id, { obligation_id: obligationId, documento_id: document.id, checksum });
         return { product, storageUsed: true };
       });
-      if (!result.storageUsed) await deleteFile(storageKey).catch(() => undefined);
+      if (!result.storageUsed) await discardUnlinkedUpload();
       return result.product;
-    } catch (error) { await deleteFile(storageKey).catch(() => undefined); throw error; }
+    } catch (error) { await discardUnlinkedUpload(); throw error; }
+  }
+
+  static async readOfficialProduct(user: User, obligationId: string, productId: string) {
+    const obligation = await this.obligation(user, obligationId);
+    const product = await prisma.complianceOfficialProduct.findFirst({
+      where: { id: productId, obligation_id: obligationId, organization_id: user.organizationId },
+      include: { documento: true },
+    });
+    const document = product?.documento;
+    if (!document || document.organization_id !== user.organizationId || document.expediente_id !== obligation.expediente_id
+      || document.tipo !== 'H6_AVISO_OFICIAL_GENERADO' || document.estatus === 'RECHAZADO') throw new ComplianceH6Error('H6_PRODUCT_NOT_FOUND', 'Archivo oficial no encontrado.', 404);
+    if (!['text/plain', 'text/plain; charset=utf-8', 'application/xml'].includes(document.mime_type)) {
+      throw new ComplianceH6Error('H6_PRODUCT_UNSUPPORTED', 'Este producto no es un TXT/XML disponible en Avisos.', 409);
+    }
+    const bytes = await downloadFile(document.storage_key).catch(() => {
+      throw new ComplianceH6Error('H6_PRODUCT_STORAGE_UNAVAILABLE', 'No se pudo recuperar el archivo original. La ficha y la generación quedan conservadas.', 503);
+    });
+    if (sha(bytes) !== product.checksum || product.checksum !== document.checksum_sha256 || bytes.length !== document.size_bytes) {
+      throw new ComplianceH6Error('H6_PRODUCT_STORAGE_MISMATCH', 'El archivo guardado no coincide con la huella registrada.', 409);
+    }
+    return { bytes, mimeType: document.mime_type, fileName: document.nombre_original, checksum: product.checksum };
   }
 
   static async registerPresentation(user: User, obligationId: string, body: any) {
@@ -560,7 +684,7 @@ export class ComplianceH6Service {
       if (!product || product.ficheRevision.status !== 'VALIDATED') throw new ComplianceH6Error('H6_PRESENTATION_PRODUCT_INVALID', 'Selecciona un producto generado desde una ficha validada.', 409);
       const obligation = await tx.complianceObligation.findFirst({ where: { id: obligationId, organization_id: user.organizationId } });
       if (!obligation || obligation.freshness !== 'CURRENT' || product.source_fingerprint !== product.ficheRevision.source_fingerprint) throw new ComplianceH6Error('H6_PRESENTATION_PRODUCT_STALE', 'El producto ya no corresponde a las fuentes vigentes.', 409);
-      const currentSource = await this.sourceContext(tx, user, obligation);
+      const currentSource = await this.sourceContext(tx, user, obligation, product.ficheRevision.officialRevision);
       const currentManifest = this.buildManifest(product.ficheRevision.officialRevision, currentSource);
       const currentFingerprint = relevantSourceFingerprint({ legalSource: { obligation_id: obligationId }, officialRevision: { id: product.ficheRevision.official_revision_id, checksum: product.ficheRevision.officialRevision.checksum }, validatedFiche: { id: product.ficheRevision.id, source_fingerprint: semanticHash(currentManifest.manifest) }, localValues: product.ficheRevision.local_values, sourceManifest: currentManifest.manifest });
       if (currentManifest.missing.length || currentFingerprint !== product.ficheRevision.source_fingerprint) throw new ComplianceH6Error('H6_PRESENTATION_PRODUCT_STALE', 'El producto ya no corresponde a las fuentes vigentes.', 409);
@@ -574,12 +698,26 @@ export class ComplianceH6Service {
       const presentedAt = new Date(body.presented_at); if (Number.isNaN(presentedAt.getTime())) throw new ComplianceH6Error('H6_PRESENTATION_DATE_INVALID', 'La fecha de presentación no es válida.', 400);
       const key = requireText(body.idempotency_key, 'H6_IDEMPOTENCY_REQUIRED').slice(0, 160);
       const externalFolio = String(body.external_folio || '').trim() || null;
+      const evidenceRequired = isBuiltinLayout(product.adapter_key);
+      const evidenceId = evidenceRequired && typeof body.presentation_evidence_id === 'string' ? body.presentation_evidence_id : null;
       const existing = await tx.complianceNoticePresentation.findFirst({ where: { organization_id: user.organizationId, obligation_id: obligationId, idempotency_key: key } });
       if (existing) {
-        if (existing.product_id !== product.id || existing.fiche_revision_id !== product.fiche_revision_id || existing.previous_presentation_id !== previousPresentationId || existing.kind !== kind || existing.presented_at.getTime() !== presentedAt.getTime() || existing.external_folio !== externalFolio) throw new ComplianceH6Error('H6_PRESENTATION_IDEMPOTENCY_CONFLICT', 'La clave de idempotencia pertenece a otra presentación.', 409);
+        if (existing.product_id !== product.id || existing.fiche_revision_id !== product.fiche_revision_id || existing.previous_presentation_id !== previousPresentationId || existing.kind !== kind || existing.presented_at.getTime() !== presentedAt.getTime() || existing.external_folio !== externalFolio || (evidenceRequired && (existing.metadata as any)?.presentation_evidence_id !== evidenceId)) throw new ComplianceH6Error('H6_PRESENTATION_IDEMPOTENCY_CONFLICT', 'La clave de idempotencia pertenece a otra presentación.', 409);
         return existing;
       }
-      const presentation = await tx.complianceNoticePresentation.create({ data: { organization_id: user.organizationId, obligation_id: obligationId, fiche_revision_id: product.fiche_revision_id, product_id: product.id, previous_presentation_id: previousPresentationId, kind: kind as any, presented_at: presentedAt, external_folio: externalFolio, channel_snapshot: obligation.channel_code || obligation.channel, idempotency_key: key, metadata: json(body.metadata || {}), created_by_id: user.id } });
+      let metadata = body.metadata || {};
+      if (evidenceRequired) {
+        if (!externalFolio || externalFolio.length > 200 || !evidenceId || !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(evidenceId) || body.metadata?.explicit_human_action !== true) {
+          throw new ComplianceH6Error('H6_PRESENTATION_EVIDENCE_REQUIRED', 'Confirma la presentación con su folio y evidencia previamente validada.', 422);
+        }
+        if (presentedAt < product.created_at || presentedAt > new Date()) throw new ComplianceH6Error('H6_PRESENTATION_DATE_INVALID', 'La fecha externa debe estar entre la generación del producto y el momento actual.', 422);
+        const evidence = await tx.complianceEvidence.findFirst({ where: { id: evidenceId, ...presentationEvidenceWhere(user.organizationId, obligation.expediente_id!, [obligationId]) }, include: { documento: true } });
+        if (!evidence?.document_checksum_snapshot || evidence.document_checksum_snapshot !== evidence.documento.checksum_sha256) {
+          throw new ComplianceH6Error('H6_PRESENTATION_EVIDENCE_INVALID', 'El acuse o constancia no corresponde a esta obligación o cambió después de validarse.', 409);
+        }
+        metadata = { explicit_human_action: true, presentation_evidence_id: evidence.id, evidence_sha256: evidence.document_checksum_snapshot };
+      }
+      const presentation = await tx.complianceNoticePresentation.create({ data: { organization_id: user.organizationId, obligation_id: obligationId, fiche_revision_id: product.fiche_revision_id, product_id: product.id, previous_presentation_id: previousPresentationId, kind: kind as any, presented_at: presentedAt, external_folio: externalFolio, channel_snapshot: obligation.channel_code || obligation.channel, idempotency_key: key, metadata: json(metadata), created_by_id: user.id } });
       await tx.complianceObligation.update({ where: { id: obligationId }, data: { avi_state: 'PRESENTADO', review_needed: false } });
       await this.refreshProjectionTx(tx, user, obligationId, 'PRESENTADO');
       await this.auditTx(tx, user, 'H6_REGISTER_NOTICE_PRESENTATION', 'ComplianceNoticePresentation', presentation.id, { obligation_id: obligationId, product_id: product.id, kind });
@@ -599,7 +737,7 @@ export class ComplianceH6Service {
       const presentation = await tx.complianceNoticePresentation.findFirst({ where: { id: presentationId, organization_id: user.organizationId }, include: { obligation: true, product: { include: { officialRevision: true } } } });
       if (!presentation) throw new ComplianceH6Error('H6_PRESENTATION_NOT_FOUND', 'Presentación no encontrada.', 404);
       await this.assertCaseAccess(tx, user, presentation.obligation.expediente_id!);
-      const document = await tx.documento.findFirst({ where: { id: String(body.documento_id), organization_id: user.organizationId, expediente_id: presentation.obligation.expediente_id, estatus: { not: 'RECHAZADO' } } });
+      const document = await tx.documento.findFirst({ where: { id: String(body.documento_id), organization_id: user.organizationId, expediente_id: presentation.obligation.expediente_id, estatus: { not: 'RECHAZADO' }, tipo: { not: 'H6_AVISO_OFICIAL_GENERADO' } } });
       if (!document?.checksum_sha256) throw new ComplianceH6Error('H6_ACK_DOCUMENT_INVALID', 'El acuse debe ser un documento íntegro y accesible.', 409);
       const evidenceId = body.evidence_id ? String(body.evidence_id) : null;
       if (evidenceId) {
@@ -677,7 +815,7 @@ export class ComplianceH6Service {
     let sourceChanged = false;
     let currentInformationMissing = false;
     if (latestValidated && obligation.avi_state !== 'NO_APLICA') {
-      const source = await this.sourceContext(prisma, user, obligation);
+      const source = await this.sourceContext(prisma, user, obligation, latestValidated.officialRevision);
       const built = this.buildManifest(latestValidated.officialRevision, source);
       currentInformationMissing = built.missing.length > 0;
       const currentFingerprint = relevantSourceFingerprint({

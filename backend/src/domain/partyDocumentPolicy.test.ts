@@ -13,6 +13,13 @@ const f = (documento_id: string, campo: string, valor: string, fragmento?: strin
 const name = (id: string, given: string, last: string, maternal?: string) => [f(id, 'nombre', given), f(id, 'apellido_paterno', last), ...(maternal ? [f(id, 'apellido_materno', maternal)] : [])];
 
 describe('Comparecientes: reglas documentales', () => {
+  it('corrobora un apellido faltante con dos tipos de fuente y deja de marcar el nombre completo como alias', () => {
+    const fields = [...name('pass','Mónica','Prueba'), ...name('birth','Mónica','Prueba','Muestra'), ...name('curp','Mónica','Prueba','Muestra'), ...name('general','Mónica','Prueba','Muestra'), f('general','estado_civil','SOLTERA')];
+    const result = consolidatePartyDocuments(fields,sources);
+    expect(result.values).toMatchObject({ apellido_materno:'Muestra', estado_civil:'SOLTERO' });
+    expect(result.values.aliases).toBeUndefined();
+    expect(consolidatePartyDocuments(fields.filter(field => field.documento_id !== 'birth'),sources).values.apellido_materno).toBeUndefined();
+  });
   it('elige el lector para lotes cargados todos como Identificación sin sustituir el tipo explícito', () => {
     const files = ['Acta de nacimiento.pdf','Anexo 3.docx','Recibo CFE.pdf','CSF-Prueba.pdf','CURP Prueba.pdf','Pasaporte.pdf','credencial INE.jpg'];
     expect(files.map(file => partySupplementalReaderKind('IDENTIFICACION', file))).toEqual(['OTRO','OTRO','OTRO','CONSTANCIA_FISCAL','CURP','PASAPORTE','IDENTIFICACION']);

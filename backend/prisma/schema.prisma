@@ -959,6 +959,8 @@ model Cotizacion {
   numero_solicitud               String?                     @unique
   fuente_notarial_id             String?                     @db.Uuid
   solicitante_formal_id          String?                     @db.Uuid
+  cliente_provisional_nombre     String?                     @db.VarChar(200)
+  valores_simulacion_predio       Json?
   fuente_notarial                ProspectoFuenteNotarial?    @relation(fields: [fuente_notarial_id], references: [id], onDelete: Restrict)
   total_cliente                  Decimal?                    @db.Decimal(14, 2)
   total_notaria                  Decimal?                    @db.Decimal(14, 2)

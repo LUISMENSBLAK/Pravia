@@ -20,16 +20,34 @@ export class FacturamaSandboxError extends Error {
 }
 
 const fail = (message: string): never => { throw new FacturamaSandboxError('FACTURAMA_DRAFT_INVALID', message, 422); };
+export const PUBLIC_SANDBOX_ISSUER_RFC = 'EKU9003173C9';
+const PUBLIC_SANDBOX_RECEIVER_RFC = 'URE180429TM6';
+export function sandboxIssuerRfcs(configuredRfc?: string): readonly string[] {
+  const rfc = configuredRfc?.trim().toUpperCase();
+  if (rfc && !/^[A-Z&Ñ]{3,4}\d{6}[A-Z0-9]{3}$/.test(rfc)) throw new Error('RFC emisor sandbox inválido.');
+  return Object.freeze(rfc && rfc !== PUBLIC_SANDBOX_ISSUER_RFC ? [PUBLIC_SANDBOX_ISSUER_RFC, rfc] : [PUBLIC_SANDBOX_ISSUER_RFC]);
+}
+const normalizeFiscalName = (value: string) => value.normalize('NFC').trim().replace(/\s+/g, ' ').toUpperCase();
+function configuredLogoUrl(raw?: string): string | undefined {
+  if (!raw?.trim()) return undefined;
+  const url = new URL(raw.trim());
+  if (url.protocol !== 'https:' || url.username || url.password || url.hash || url.search ||
+      !/\.(?:png|jpe?g)$/i.test(url.pathname)) throw new Error('Logo de Facturama inválido. Usa una URL HTTPS pública de un PNG o JPG, sin tokens.');
+  return url.href;
+}
 const amount = (value: unknown) => {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return fail('El borrador contiene un importe inválido.');
   return new Prisma.Decimal(value);
 };
-export function validateFacturamaPayload(draft: CfdiProviderDraft, payload: FacturamaPayload) {
+export function validateFacturamaPayload(draft: CfdiProviderDraft, payload: FacturamaPayload, allowedIssuers: readonly string[] = sandboxIssuerRfcs()) {
   if (!payload || draft.tipo !== 'I' || payload.CfdiType !== 'I' || draft.version !== '4.0') fail('Esta integración sandbox admite únicamente CFDI de ingreso 4.0.');
   if (!payload.Folio?.trim() || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(payload.Date)) fail('Folio y fecha persistentes son obligatorios; no se regeneran en un reintento.');
   const date = new Date(`${payload.Date}Z`);
   if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 19) !== payload.Date) fail('La fecha fiscal no existe.');
-  if (payload.Issuer?.Rfc !== 'EKU9003173C9' || payload.Receiver?.Rfc !== 'URE180429TM6') fail('Esta fase sandbox sólo admite los dos RFC públicos de prueba del proveedor; no transmite receptores reales.');
+  if (!allowedIssuers.includes(payload.Issuer?.Rfc)) fail('El RFC emisor de la prefactura no está autorizado en la configuración de Facturama sandbox.');
+  if (payload.Receiver?.Rfc !== PUBLIC_SANDBOX_RECEIVER_RFC ||
+      normalizeFiscalName(payload.Receiver?.Name || '') !== 'UNIVERSIDAD ROBOTICA ESPAÑOLA' ||
+      payload.Receiver?.TaxZipCode !== '86991' || payload.Receiver?.FiscalRegime !== '601') fail('Sólo se admite el perfil público de prueba en sandbox; no se transmiten receptores reales.');
   if (payload.Issuer?.Rfc !== draft.emisorRfc || payload.Receiver?.Rfc !== draft.receptorRfc || payload.PaymentMethod !== draft.metodoPago) fail('El payload no corresponde al borrador fiscal.');
   if (![payload.Issuer?.Name, payload.Receiver?.Name].every((item) => typeof item === 'string' && item.trim()) ||
       !/^\d{3}$/.test(payload.Issuer?.FiscalRegime) || !/^\d{3}$/.test(payload.Receiver?.FiscalRegime) ||
@@ -61,9 +79,13 @@ export function validateFacturamaPayload(draft: CfdiProviderDraft, payload: Fact
 export class FacturamaSandboxProvider implements CfdiProvider {
   readonly id = 'FACTURAMA_SANDBOX';
   readonly configured: boolean;
+  readonly sandboxIssuerRfcs: readonly string[];
   private readonly authorization: string;
-  constructor(credentials: { username: string; password: string }, private readonly http: typeof fetch = fetch) {
+  private readonly issuerLogoUrl?: string;
+  constructor(credentials: { username: string; password: string; issuerRfc?: string; issuerLogoUrl?: string }, private readonly http: typeof fetch = fetch) {
     this.configured = Boolean(credentials.username.trim() && credentials.password);
+    this.sandboxIssuerRfcs = sandboxIssuerRfcs(credentials.issuerRfc);
+    this.issuerLogoUrl = this.sandboxIssuerRfcs.length > 1 ? configuredLogoUrl(credentials.issuerLogoUrl) : undefined;
     this.authorization = `Basic ${Buffer.from(`${credentials.username}:${credentials.password}`).toString('base64')}`;
   }
   private async call(path: string, body?: unknown) {
@@ -75,7 +97,17 @@ export class FacturamaSandboxProvider implements CfdiProvider {
     // or echoed XML. No automatic retry of a potentially successful stamp.
     if (!response.ok) {
       let fields: string[] = [];
-      try { const error = await response.json() as { ModelState?: unknown }; fields = Object.keys(error.ModelState && typeof error.ModelState === 'object' ? error.ModelState : {}).filter((key) => /^[\w.\[\]]{1,160}$/.test(key)); } catch { /* no raw error body */ }
+      let missingSeal = false;
+      try {
+        const error = await response.json() as { ModelState?: unknown; Message?: unknown };
+        fields = Object.keys(error.ModelState && typeof error.ModelState === 'object' ? error.ModelState : {}).filter((key) => /^[\w.\[\]]{1,160}$/.test(key));
+        if (response.status === 400 && path === '/api-lite/4/cfdis' && typeof error.Message === 'string') {
+          const message = error.Message;
+          missingSeal = /certificado|sello digital|\bcsd\b/i.test(message) && /emisor|\brfc\b/i.test(message)
+            && /no (?:se |ha |hay |cuenta|tiene|existe|encontr)|sin (?:certificado|sello)|not found|missing/i.test(message);
+        }
+      } catch { /* no raw error body */ }
+      if (missingSeal) throw new FacturamaSandboxError('FACTURAMA_ISSUER_CSD_REQUIRED', 'Facturama no encontró un sello digital utilizable para el emisor. Registra su CSD en la API Multiemisor sandbox; la e.firma no lo sustituye.', 422);
       throw new FacturamaSandboxError(`FACTURAMA_HTTP_${response.status}`, `Facturama sandbox rechazó la operación (HTTP ${response.status}). Revisa su validación sin cambiar el folio ni la fecha.`, response.status === 401 || response.status === 403 ? 503 : 422, undefined, fields);
     }
     const text = await response.text(); if (text.length > 20 * 1024 * 1024) throw new FacturamaSandboxError('FACTURAMA_RESPONSE_TOO_LARGE', 'La respuesta del sandbox excede el límite permitido.');
@@ -83,17 +115,18 @@ export class FacturamaSandboxProvider implements CfdiProvider {
   }
   async stamp(draft: CfdiProviderDraft): Promise<CfdiProviderStampResult> {
     const payload = draft.facturamaPayload; if (!payload) return fail('Falta el payload fiscal completo del borrador.');
-    validateFacturamaPayload(draft, payload);
+    validateFacturamaPayload(draft, payload, this.sandboxIssuerRfcs);
     // Explicit serialization prevents unexpected email, URL or complement
     // fields injected into a loosely typed request from reaching the provider.
     // Facturama's request field is CurrencyExchangeRate. ExchangeRate is a
     // response/internal snapshot name; sending it silently drops foreign FX.
     // Keep stored intents immutable and translate only at the API boundary.
-    const body: Omit<FacturamaPayload, 'ExchangeRate'> & { CurrencyExchangeRate?: number } = {
+    const body: Omit<FacturamaPayload, 'ExchangeRate'> & { CurrencyExchangeRate?: number; LogoUrl?: string } = {
       Folio: payload.Folio, Date: payload.Date, Serie: payload.Serie, CfdiType: payload.CfdiType, Currency: payload.Currency,
       PaymentForm: payload.PaymentForm, PaymentMethod: payload.PaymentMethod, ExpeditionPlace: payload.ExpeditionPlace,
       Exportation: payload.Exportation, CurrencyExchangeRate: payload.ExchangeRate, PaymentConditions: payload.PaymentConditions,
       Observations: payload.Observations,
+      ...(payload.Issuer.Rfc === this.sandboxIssuerRfcs[1] && this.issuerLogoUrl ? { LogoUrl: this.issuerLogoUrl } : {}),
       Issuer: { Rfc: payload.Issuer.Rfc, Name: payload.Issuer.Name, FiscalRegime: payload.Issuer.FiscalRegime },
       Receiver: { Rfc: payload.Receiver.Rfc, Name: payload.Receiver.Name, FiscalRegime: payload.Receiver.FiscalRegime, TaxZipCode: payload.Receiver.TaxZipCode, CfdiUse: payload.Receiver.CfdiUse },
       Items: payload.Items.map((item) => ({ ProductCode: item.ProductCode, Description: item.Description, UnitCode: item.UnitCode,
@@ -103,7 +136,7 @@ export class FacturamaSandboxProvider implements CfdiProvider {
     const result = await this.call('/api-lite/4/cfdis', body);
     if (typeof result.Id !== 'string' || !/^[A-Za-z0-9_-]{1,180}$/.test(result.Id) || typeof result.XmlBase64 !== 'string' || typeof result.TaxStamp?.Uuid !== 'string') throw new FacturamaSandboxError('FACTURAMA_STAMP_RESPONSE_INVALID', 'No se recibió un XML timbrado verificable; no se fabricó ningún UUID.');
     const xml = Buffer.from(result.XmlBase64, 'base64'); const parsed = parseCfdi40Xml(xml);
-    if (parsed.uuid.toUpperCase() !== result.TaxStamp.Uuid.toUpperCase() || parsed.emisor.rfc !== draft.emisorRfc || parsed.receptor.rfc !== draft.receptorRfc || !parsed.total.equals(draft.total) || parsed.moneda !== payload.Currency || parsed.folio !== payload.Folio) throw new FacturamaSandboxError('FACTURAMA_XML_MISMATCH', 'El XML del sandbox no coincide con el borrador. Requiere conciliación; no se repetirá el timbrado automáticamente.', 502, result.Id);
+    if (parsed.uuid.toUpperCase() !== result.TaxStamp.Uuid.toUpperCase() || parsed.emisor.rfc !== draft.emisorRfc || normalizeFiscalName(parsed.emisor.nombre) !== normalizeFiscalName(payload.Issuer.Name) || parsed.receptor.rfc !== draft.receptorRfc || !parsed.total.equals(draft.total) || parsed.moneda !== payload.Currency || parsed.folio !== payload.Folio) throw new FacturamaSandboxError('FACTURAMA_XML_MISMATCH', 'El XML del sandbox no coincide con el borrador. Requiere conciliación; no se repetirá el timbrado automáticamente.', 502, result.Id);
     let file: any;
     try { file = await this.call(`/cfdi/pdf/issuedLite/${encodeURIComponent(result.Id)}`); }
     catch { throw new FacturamaSandboxError('FACTURAMA_PDF_RECOVERY_REQUIRED', 'El XML fue emitido en sandbox. Recupera su PDF por referencia; no vuelvas a timbrar.', 502, result.Id); }
@@ -113,7 +146,7 @@ export class FacturamaSandboxProvider implements CfdiProvider {
   }
   async recover(draft: CfdiProviderDraft, reference: string): Promise<CfdiProviderStampResult> {
     if (!draft.facturamaPayload) return fail('Falta el snapshot inmutable del intento original.');
-    validateFacturamaPayload(draft, draft.facturamaPayload);
+    validateFacturamaPayload(draft, draft.facturamaPayload, this.sandboxIssuerRfcs);
     if (!reference) {
       const query = new URLSearchParams({ type: 'issuedLite', page: '0', folio: draft.facturamaPayload.Folio });
       const rows = await this.call(`/cfdi?${query}`);
@@ -126,7 +159,8 @@ export class FacturamaSandboxProvider implements CfdiProvider {
     const file = await this.call(`/cfdi/xml/issuedLite/${encodeURIComponent(reference)}`);
     const xml = typeof file.Content === 'string' ? Buffer.from(file.Content, 'base64') : Buffer.alloc(0);
     const parsed = parseCfdi40Xml(xml);
-    if (parsed.emisor.rfc !== draft.emisorRfc || parsed.receptor.rfc !== draft.receptorRfc || !parsed.total.eq(draft.total)
+    if (parsed.emisor.rfc !== draft.emisorRfc || normalizeFiscalName(parsed.emisor.nombre) !== normalizeFiscalName(draft.facturamaPayload.Issuer.Name)
+      || parsed.receptor.rfc !== draft.receptorRfc || !parsed.total.eq(draft.total)
       || parsed.moneda !== draft.facturamaPayload.Currency || parsed.folio !== draft.facturamaPayload.Folio) {
       throw new FacturamaSandboxError('FACTURAMA_XML_MISMATCH', 'La referencia recuperada no corresponde al intento original.', 502, reference);
     }

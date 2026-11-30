@@ -10,6 +10,7 @@ import { ComplianceDocumentService } from './complianceDocument.service';
 import { enqueueComparecienteCreatedTx, loadScreeningIdentity, queueMasterScreeningTx } from './complianceScreening.service';
 import { screeningIdentityFingerprint } from '../domain/complianceScreening';
 import { normalizeOperationalText, optionalOperationalText, preserveFormatText } from '../utils/operationalText';
+import { assertDocumentarySourceScope, DocumentarySourceError, verifyDocumentaryBytes } from '../domain/documentarySource';
 
 type IdentityState = 'VERIFICADA' | 'PENDIENTE' | 'OBSERVACION';
 type HealthState = 'COMPLETO' | 'PENDIENTE' | 'OBSERVACION' | 'NO_APLICA' | 'NO_CONFIGURADO';
@@ -1158,9 +1159,13 @@ export class ComparecienteService {
     fechaVencimiento?: string;
     observaciones?: string;
     vigencia?: 'VIGENTE' | 'HISTORICO';
+    replaceDocumentId?: string;
   }) {
     const { comparecienteId, userId, buffer, fileName, mimeType } = params;
     const categoria = params.categoria || 'OTROS';
+    if (params.replaceDocumentId && (params.vigencia === 'HISTORICO' || ['OTROS', 'IDENTIFICACION'].includes(categoria) || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(params.replaceDocumentId))) {
+      throw new Error('Para sustituir, elige un documento vigente de la misma categoría determinada.');
+    }
     const allowedMimeTypes = new Set([
       'application/pdf',
       'image/jpeg',
@@ -1200,6 +1205,16 @@ export class ComparecienteService {
 
     try {
       return await this.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`party-document:${actorContext.organizationId}:${comparecienteId}`}))`;
+        const documentScope = { organization_id: actorContext.organizationId, compareciente_id: comparecienteId, archived_at: null, estatus: 'ACTIVO' as const };
+        const duplicate = await tx.comparecienteDocumento.findFirst({ where: {
+          ...documentScope, documento: { checksum_sha256: fileChecksum },
+        }, select: { id: true } });
+        if (duplicate) throw new Error('Este archivo ya está vinculado a la ficha, aunque tenga otro nombre. Revisa también los históricos.');
+        const replaced = params.replaceDocumentId ? await tx.comparecienteDocumento.findFirst({ where: {
+          ...documentScope, documento_id: params.replaceDocumentId, categoria: categoria as TipoDocumentoCompareciente, vigencia: 'VIGENTE',
+        }, select: { id: true } }) : null;
+        if (params.replaceDocumentId && !replaced) throw new Error('El archivo anterior ya no está vigente o no corresponde a la categoría seleccionada.');
         const docMaster = await tx.documento.create({
           data: {
             nombre_original: fileName,
@@ -1236,6 +1251,15 @@ export class ComparecienteService {
           valores_nuevos: { documento_id: docMaster.id, nombre: fileName, categoria },
           detalles: { modulo: 'COMPARECIENTES', compareciente_id: comparecienteId }, correlation_id: crypto.randomUUID(),
         } });
+        if (replaced) {
+          const archived = await tx.comparecienteDocumento.updateMany({ where: { ...documentScope, id: replaced.id, vigencia: 'VIGENTE', categoria: categoria as TipoDocumentoCompareciente }, data: { vigencia: 'HISTORICO' } });
+          if (archived.count !== 1) throw new Error('El documento anterior cambió mientras se guardaba la sustitución. No se aplicaron cambios.');
+          await tx.auditLog.create({ data: {
+            user_id: actor.id, accion: 'CLASIFICAR_DOCUMENTO_COMPARECIENTE', entidad: 'ComparecienteDocumento', entidad_id: replaced.id,
+            valores_anteriores: { vigencia: 'VIGENTE' }, valores_nuevos: { vigencia: 'HISTORICO', sustituto: docMaster.id },
+            detalles: { modulo: 'COMPARECIENTES', compareciente_id: comparecienteId, documento_id: params.replaceDocumentId }, correlation_id: crypto.randomUUID(),
+          } });
+        }
         await ComplianceDocumentService.syncEligibleComparecienteEvidenceTx(tx, {
           id: actor.id,
           organizationId: actorContext.organizationId,
@@ -1310,16 +1334,23 @@ export class ComparecienteService {
     const { downloadFile } = await import('./supabase.service');
     const readable: DocumentoParaExtraccion[] = [];
     const skipped: string[] = [];
+    const sourceErrors: NonNullable<Awaited<ReturnType<typeof extraerMultiplesDocumentos>>['errores']> = [];
     for (const link of links) {
       try {
+        assertDocumentarySourceScope(actorOrganizationId, link.documento.organization_id);
         const buffer = await downloadFile(link.documento.storage_key);
-        if (!buffer.length) throw new Error('Archivo vacío');
+        verifyDocumentaryBytes(buffer, { sha256: link.documento.checksum_sha256, sizeBytes: link.documento.size_bytes });
         readable.push({ buffer, mimeType: link.documento.mime_type || 'application/octet-stream', tipoDocumento: String(link.categoria || link.documento.tipo || 'OTRO'), documentoId: link.documento.id, nombreOriginal: link.documento.nombre_original });
-      } catch {
+      } catch (error) {
         skipped.push(link.documento.nombre_original);
+        sourceErrors.push({ documento_id: link.documento.id, nombre: link.documento.nombre_original,
+          code: error instanceof DocumentarySourceError ? error.code : 'DOCUMENT_READ_FAILED',
+          error: error instanceof DocumentarySourceError ? error.message : 'No fue posible recuperar el original.' });
       }
     }
-    if (!readable.length) throw new Error('No fue posible leer los documentos disponibles.');
+    if (!readable.length) throw new Error(sourceErrors.some(item => item.code === 'DOCUMENT_INTEGRITY_MISMATCH')
+      ? 'Ningún original verificable: no se pudo confirmar la integridad de los documentos seleccionados.'
+      : 'No fue posible leer los documentos disponibles.');
     try {
       const operationId = `compareciente-extraction:${actorOrganizationId}:${comparecienteId}:${requestKey}`;
       const correlationId = extractionCorrelationId(operationId);
@@ -1401,10 +1432,12 @@ export class ComparecienteService {
         for (const document of extraction.documentos_csf || []) {
           const documentId = document.document_id.split(':')[0];
           const fiscalFields = [
-            { campo: 'csf_sha256', value: document.sha256, fragment: document.source },
+            { campo: 'csf_sha256', value: document.sha256, fragment: document.source, page: null },
             ...document.regimenes_fiscales.map((regime) => ({
-              campo: 'regimen_fiscal', value: regime.clave, fragment: regime.descripcion,
+              campo: 'regimen_fiscal', value: regime.clave, fragment: regime.descripcion, page: null,
             })),
+            ...(document.regimenes_documentales || []).map((regime) => ({ campo: 'csf_regimen_documental', value: regime.descripcion,
+              fragment: regime.descripcion, page: regime.pagina })),
           ];
           for (const field of fiscalFields) {
             const existing = await tx.comparecienteDatoFuente.findFirst({ where: {
@@ -1417,7 +1450,7 @@ export class ComparecienteService {
               organization_id: actorOrganizationId, compareciente_id: comparecienteId,
               documento_id: documentId, campo: field.campo,
               entidad_destino: 'FISCAL_PROFILE', valor_detectado: field.value,
-              fragmento_fuente: field.fragment || null, proveedor_ia: 'LOCAL_DETERMINISTIC',
+              fragmento_fuente: field.fragment || null, pagina: field.page, proveedor_ia: 'LOCAL_DETERMINISTIC',
               modelo_ia: 'FISCAL_CSF_LOCAL_V1', confianza: 'LECTURA_CLARA',
               estado: 'PENDIENTE_CONFIRMACION', correlation_id: correlationId,
             } });
@@ -1468,7 +1501,7 @@ export class ComparecienteService {
       return {
         values: consolidated.values, proposals: consolidated.proposals, conflicts: consolidated.conflicts,
         domicilios_detectados: personType === 'MORAL' ? extraction.domicilios_detectados || [] : [], documentos_omitidos: skipped,
-        errores: extraction.errores || [],
+        errores: [...sourceErrors, ...(extraction.errores || [])],
         documentos_curp: extraction.documentos_curp || [],
         documentos_csf: extraction.documentos_csf || [],
         documentos_ine: extraction.documentos_ine || [],

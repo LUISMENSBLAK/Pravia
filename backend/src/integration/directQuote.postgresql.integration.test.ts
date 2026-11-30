@@ -4,11 +4,13 @@ import type { Request } from 'express';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { CotizacionWorkflowService } from '../services/cotizacionWorkflow.service';
 import { ProspectWorkflowService } from '../services/prospectWorkflow.service';
+import { CotizacionConversionService } from '../services/cotizacionConversion.service';
+import { runWithActorContext } from '../auth/actorContext';
 
 const target = process.env.DIRECT_QUOTE_QA_DATABASE_URL;
 if (target) {
   const u = new URL(target);
-  if (u.hostname !== '127.0.0.1' || u.port !== '55521' || u.pathname !== '/pravia_client_qa' || u.searchParams.get('schema') !== 'pravia_os') throw Error('ISOLATED_DIRECT_QUOTE_DATABASE_REQUIRED');
+  if (u.hostname !== '127.0.0.1' || !['55521', '55533'].includes(u.port) || u.pathname !== '/pravia_client_qa' || u.searchParams.get('schema') !== 'pravia_os') throw Error('ISOLATED_DIRECT_QUOTE_DATABASE_REQUIRED');
 }
 const db = target ? new PrismaClient({ datasources: { db: { url: target } } }) : null;
 let failAudit = false;
@@ -64,6 +66,44 @@ describe.runIf(Boolean(target))('Actualización 4 · Cotización directa y Prosp
   it('no acepta un compareciente de otra organización', async () => {
     const party = await db!.compareciente.create({ data: { organization_id: otherOrg, creado_por_id: foreign.id, tipo_persona: 'FISICA', nombre_busqueda: 'QA FUERA DEL TENANT' } });
     await expect(service().createDirect(actor, { ...payload(), formalApplicantId: party.id })).rejects.toMatchObject({ code: 'COT001_APPLICANT_NOT_FOUND' });
+  });
+  it('muestra y guarda un nombre provisional, acepta y hace obligatorio un compareciente local al convertir', async () => {
+    const name = 'Nombre sintético sólo para cotizar';
+    const input = { ...payload(), provisionalApplicantName: `  ${name}  ` };
+    const q = await service().createDirect(actor, input);
+    expect(q).toMatchObject({ cliente_provisional_nombre: name, solicitante_formal_id: null });
+    expect((await service().createDirect(actor, input)).id).toBe(q.id);
+    await expect(service().createDirect(actor, { ...input, provisionalApplicantName: 'otro' })).rejects.toMatchObject({ code: 'COT001_KEY_REUSED' });
+    await expect(service().createDirect(actor, { ...payload(), formalApplicantId: randomUUID(), provisionalApplicantName: name })).rejects.toMatchObject({ code: 'COT001_APPLICANT_AMBIGUOUS' });
+    const type = await db!.tipoActo.create({ data: { nombre: 'Acto sintético · aceptación diferida', organization_id: org } });
+    const act = await db!.cotizacionActo.create({ data: { organization_id: org, cotizacion_id: q.id, tipo_acto_id: type.id } });
+    await db!.cotizacionConcepto.create({ data: { organization_id: org, cotizacion_id: q.id, concepto: 'Derecho sintético QA', categoria: 'IMPUESTOS_DERECHOS', importe: 100, orden: 0, origen: 'MANUAL' } });
+    await db!.cotizacion.update({ where: { id: q.id }, data: { total_notaria: 100, total_cliente: 100 } });
+    const advance = (action: string, expectedVersion: number, extra = {}) => service().act(actor, q.id, { action, expectedVersion, confirm: true, idempotencyKey: randomUUID(), effectiveAt: new Date().toISOString(), ...extra });
+    await advance('COMENZAR_ELABORACION', 1);
+    await advance('ENVIAR_CLIENTE', 2, { channel: 'whatsapp', recipient: 'Cliente sintético', evidence: 'Confirmación QA', deliveryMode: 'MANUAL_CONFIRMED' });
+    await advance('ACEPTAR', 3, { confirmedActIds: [act.id] });
+    expect(await db!.cotizacion.findUniqueOrThrow({ where: { id: q.id } })).toMatchObject({ etapa_contractual: 'ACEPTADA', solicitante_formal_id: null });
+    const outsider = await db!.compareciente.create({ data: { organization_id: otherOrg, creado_por_id: foreign.id, tipo_persona: 'FISICA', nombre_busqueda: name } });
+    const local = await db!.compareciente.create({ data: { organization_id: org, creado_por_id: actor.id, tipo_persona: 'FISICA', nombre_busqueda: 'Compareciente formal sintético', estatus: 'ACTIVO' } });
+    const converter = { ...actor, permissions: [...actor.permissions, 'expedientes.read', 'expedientes.write'] };
+    const conversion = new CotizacionConversionService(db!);
+    const effectiveAt = new Date().toISOString();
+    const idempotencyKey = randomUUID();
+    const convert = (formalApplicantId?: string) => runWithActorContext({
+      userId: converter.id, organizationId: org, sessionId: converter.sessionId, membershipId: converter.membershipId,
+      role: converter.rol, permissions: converter.permissions, scope: converter.scope,
+    }, () => conversion.convert({ cotizacionId: q.id, actorUserId: actor.id, actorOrganizationId: org,
+      actor: converter, confirm: true, expectedVersion: 4, idempotencyKey, effectiveAt, formalApplicantId,
+      tipoActoId: type.id, solicitanteCaracterPorActo: { [act.id]: null },
+    }));
+    await expect(convert()).rejects.toMatchObject({ code: 'COTIZACION_FORMAL_APPLICANT_REQUIRED' });
+    await expect(convert(outsider.id)).rejects.toMatchObject({ code: 'COTIZACION_FORMAL_APPLICANT_INVALID' });
+    expect(await db!.expediente.count({ where: { cotizacion_id: q.id } })).toBe(0);
+    const result = await convert(local.id);
+    expect(result.expediente).toMatchObject({ cliente_compareciente_id: local.id, cliente_alias: local.nombre_busqueda });
+    expect(await convert(local.id)).toMatchObject({ alreadyConverted: true, expediente: { id: result.expediente.id } });
+    expect(await db!.cotizacion.findUniqueOrThrow({ where: { id: q.id } })).toMatchObject({ solicitante_formal_id: local.id, cliente_provisional_nombre: name });
   });
   it('fallo de auditoría revierte cotización, historial y contador', async () => {
     const before = await db!.cotizacion.count({ where: { organization_id: org } });

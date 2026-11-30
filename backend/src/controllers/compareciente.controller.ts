@@ -195,6 +195,7 @@ export class ComparecienteController {
         fechaVencimiento: req.body.fecha_vencimiento,
         observaciones: req.body.observaciones,
         vigencia: req.body.vigencia,
+        replaceDocumentId: typeof req.body.reemplazar_documento_id === 'string' ? req.body.reemplazar_documento_id : undefined,
       });
 
       return res.status(201).json({ success: true, data: result });
