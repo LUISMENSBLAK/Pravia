@@ -3,12 +3,14 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { Document, Packer, Paragraph } = require('docx');
 const { createCanvas } = require('@napi-rs/canvas');
+const { PrismaClient } = require('@prisma/client');
 const { PDFParse } = require('pdf-parse');
 const { convertDocxToPdf } = require('./dist/services/docxPdfConverter.service');
 const { FiscalDocumentExtractionService } = require('./dist/services/fiscalDocumentExtraction.service');
 const { generatePldFepPoder, validatePldFepXml } = require('./dist/domain/pldFepPoder');
 const { generateDeclaranotCesacion, validateDeclaranotCesacion } = require('./dist/domain/declaranotCesacion');
 const { uploadFile, downloadFile, deleteFile } = require('./dist/storage/storage.service');
+const { runWithActorContext } = require('./dist/auth/actorContext');
 
 (async () => {
   assert.equal(process.platform, 'linux');
@@ -34,11 +36,23 @@ const { uploadFile, downloadFile, deleteFile } = require('./dist/storage/storage
     apoderados: [{ tipo_poder: '2', tipo_persona: 'FISICA', nombre: 'PERSONA', apellido_paterno: 'PRIMERA', apellido_materno: 'SEGUNDA', fecha_nacimiento: '19910512', pais_nacionalidad: 'MX' }],
   }, { tipo_alerta: ['521', '9999'], clave_otra_alerta: '9999', pais_nacionalidad: ['MX'], tipo_poder: ['2'], giro_mercantil: ['5313110'] }, new Date('2026-11-30T18:00:00Z'));
   await validatePldFepXml(xml.bytes);
-  const key = `qa-linux/${crypto.randomUUID()}.xml`;
+  const db = new PrismaClient({ datasourceUrl: process.env.LOCAL_DATABASE_URL });
   try {
-    await uploadFile(xml.bytes, key, xml.mimeType);
-    assert.deepEqual(await downloadFile(key), xml.bytes);
-  } finally { await deleteFile(key); }
+    const org = await db.organization.create({ data: { name: 'Organización sintética · smoke Linux' } });
+    const user = await db.user.create({ data: { email: 'smoke-linux@pravia.test', nombre: 'QA', apellido: 'Linux',
+      password_hash: 'LOCAL_QA_NO_LOGIN', rol: 'DIRECCION', activo: false } });
+    const membership = await db.organizationMembership.create({ data: { organization_id: org.id, user_id: user.id, rol: 'DIRECCION' } });
+    await db.tenantEntitlement.create({ data: { organization_id: org.id, included_storage_bytes: 1048576n, total_storage_capacity_bytes: 1048576n } });
+    await db.tenantStorageUsage.create({ data: { organization_id: org.id } });
+    const key = `organizations/${org.id}/qa-linux/${crypto.randomUUID()}.xml`;
+    await runWithActorContext({ userId: user.id, organizationId: org.id, membershipId: membership.id,
+      sessionId: crypto.randomUUID(), role: 'DIRECCION', permissions: ['documentos.read', 'documentos.write'], scope: 'GLOBAL' }, async () => {
+      try {
+        await uploadFile(xml.bytes, key, xml.mimeType);
+        assert.deepEqual(await downloadFile(key), xml.bytes);
+      } finally { await deleteFile(key); }
+    });
+  } finally { await db.$disconnect(); }
   console.log('PASS TXT, XSD FEP y lectura posterior por Storage');
 
   const word = await Packer.toBuffer(new Document({ sections: [{ children: [new Paragraph('PRAVIA DOCUMENTO SINTETICO SIN VALIDEZ')] }] }));
