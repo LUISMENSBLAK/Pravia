@@ -1,0 +1,1 @@
+ALTER TYPE "pravia_os"."ExpedienteArtefactoVia" ADD VALUE IF NOT EXISTS 'MAPEO_CONFIGURADO';

@@ -3,10 +3,11 @@ import { DOCX_MIME, renderFunctionalDocumentBuffer } from './functionalDocumentR
 import { generateOperationalArtifactWithOpenAI, planLiteralProjectPatchesWithOpenAI } from './openaiDocument.service';
 import { completeLiteralProjectPatchPlan, docxLiteralSegments, renderLiteralProjectTemplate } from './projectGeneration.service';
 import { PlatformDomainError } from '../platform/platform.errors';
+import { resolveOperationalFormatValues, type OperationalFormatMapping } from '../domain/operationalFormatMapping';
 
 type Input=Parameters<typeof generateOperationalArtifactWithOpenAI>[0];
 /** Keep each master intact. Never replace a nonfillable PDF with a generic summary. */
-export async function renderOperationalFormat(source:Buffer,mime:string,input:Input){
+export async function renderOperationalFormat(source:Buffer,mime:string,input:Input,mapping?:OperationalFormatMapping|null){
  let variables=[...new Set([...input.masterText.matchAll(/\{\{\s*([a-zA-Z_][a-zA-Z0-9_.]*)\s*\}\}/g)].map(m=>m[1]))];
  if(mime==='application/pdf'){
   const pdf=await PDFDocument.load(source);
@@ -16,6 +17,12 @@ export async function renderOperationalFormat(source:Buffer,mime:string,input:In
   variables=fields.map(f=>f.getName());
  }
  if(variables.length>100)throw new PlatformDomainError('EXP006_MAPPING_LIMIT','El formato supera 100 variables. Divide el formato en secciones.',422);
+ if(mapping){
+  if(!variables.length)throw new PlatformDomainError('EXP006_MAPPING_REQUIRED','El maestro configurado no contiene variables Word ni campos de texto PDF para el mapeo.',422);
+  const resolved=resolveOperationalFormatValues(mapping,variables,input.structuredData);
+  const result=await renderFunctionalDocumentBuffer(source,mime,resolved.values,undefined,{strictMapping:true});
+  return {...result,missing_fields:resolved.missing,conflicts:[],model:'CONFIGURED_MAPPING_V1',possible_residues:[]};
+ }
  if(!variables.length&&mime===DOCX_MIME){
   const segments=await docxLiteralSegments(source);
   if(!segments.length||segments.length>600)throw new PlatformDomainError('EXP006_LITERAL_LIMIT','El formato Word requiere entre 1 y 600 párrafos legibles para rellenado literal.',422);

@@ -7601,6 +7601,7 @@ enum ExpedienteArtefactoPendienteEstado {
 enum ExpedienteArtefactoVia {
   IA
   CARGA_EXTERNA
+  MAPEO_CONFIGURADO
 }
 
 enum ExpedienteActoOrigen {

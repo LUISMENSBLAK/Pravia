@@ -23,8 +23,12 @@ RUN PRISMA_SKIP_POSTINSTALL_GENERATE=true npm prune --omit=dev && npm cache clea
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/prisma ./prisma
 COPY --from=build /app/assets ./assets
-# Code and assets only need to be readable. The application writes to Storage and /tmp, not /app.
-RUN addgroup -S pravia && adduser -S pravia -G pravia && mkdir -p /data/pravia-storage && chown pravia:pravia /data/pravia-storage
+# Keep code and dependencies read-only to the application. Legacy local
+# finance/project routes also expect the uploads directory at startup.
+RUN addgroup -S pravia && adduser -S pravia -G pravia \
+  && mkdir -p /data/pravia-storage /app/uploads \
+  && chown pravia:pravia /data/pravia-storage /app/uploads \
+  && chmod 700 /data/pravia-storage /app/uploads
 USER pravia
 EXPOSE 3001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 CMD wget -qO- http://127.0.0.1:3001/health >/dev/null || exit 1
