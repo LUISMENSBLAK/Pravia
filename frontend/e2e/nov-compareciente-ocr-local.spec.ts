@@ -1,8 +1,9 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { expect, test, type Page } from '@playwright/test';
 import { PDFDocument } from 'pdf-lib';
 import { createCanvas } from '../../backend/node_modules/@napi-rs/canvas/index.js';
 import { PrismaClient } from '../../backend/node_modules/@prisma/client/default.js';
+import bcrypt from '../../backend/node_modules/bcryptjs/index.js';
 
 function raster(lines: string[], photo = false) {
   const canvas = createCanvas(1224, 1584);
@@ -38,10 +39,10 @@ async function login(page: Page, email: string, password: string) {
 for (const photo of [false, true]) test(`NOV-COM · ${photo ? 'JPG/PNG con inclinación y luz desigual' : 'PDF rasterizados'}: revisión, persistencia y originales intactos`, async ({ browser, request }, testInfo) => {
   const base = new URL(String(testInfo.project.use.baseURL || ''));
   const dbUrl = process.env.PRAVIA_E2E_LOCAL_DATABASE_URL;
-  const ownerPassword = process.env.PRAVIA_E2E_ALEJANDRO_PASSWORD || '';
-  const viewerPassword = process.env.PRAVIA_E2E_JAVIER_PASSWORD || '';
-  if (base.origin !== 'http://127.0.0.1:5176' || dbUrl !== 'postgresql://postgres@127.0.0.1:55439/postgres?schema=pravia_os'
-    || !ownerPassword || !viewerPassword) throw new Error('NOV_COM_LOCAL_ONLY');
+  const isolated = process.env.PRAVIA_RELEASE_COMPARECIENTE_BROWSER_QA === '1' && base.origin === 'http://127.0.0.1:5186'
+    && dbUrl === 'postgresql://pravia_release_qa@127.0.0.1:55536/pravia_release_qa?schema=pravia_os';
+  const legacy = base.origin === 'http://127.0.0.1:5176' && dbUrl === 'postgresql://postgres@127.0.0.1:55439/postgres?schema=pravia_os';
+  if (!isolated && (!legacy || !process.env.PRAVIA_E2E_ALEJANDRO_PASSWORD || !process.env.PRAVIA_E2E_JAVIER_PASSWORD)) throw new Error('NOV_COM_LOCAL_ONLY');
   const health = await request.get('/api/health');
   expect(await health.json()).toMatchObject({ api: 'ok', database_mode: 'local', storage_mode: 'local' });
   const db = new PrismaClient({ datasources: { db: { url: dbUrl } } });
@@ -49,8 +50,21 @@ for (const photo of [false, true]) test(`NOV-COM · ${photo ? 'JPG/PNG con incli
   const viewer = await browser.newPage({ baseURL: base.origin });
   const fixtures: Array<{ id: string; headers: { Authorization: string } }> = [];
   try {
-    const ownerEmail = 'alejandro.abarca@pravia.test';
-    const viewerEmail = 'javier.tapia@pravia.test';
+    const seed = randomUUID();
+    const ownerEmail = isolated ? `qa-ocr-owner-${seed}@pravia.test` : 'alejandro.abarca@pravia.test';
+    const viewerEmail = isolated ? `qa-ocr-viewer-${seed}@pravia.test` : 'javier.tapia@pravia.test';
+    const ownerPassword = isolated ? `QA!${randomBytes(24).toString('hex')}` : process.env.PRAVIA_E2E_ALEJANDRO_PASSWORD!;
+    const viewerPassword = isolated ? `QA!${randomBytes(24).toString('hex')}` : process.env.PRAVIA_E2E_JAVIER_PASSWORD!;
+    if (isolated) {
+      const org = await db.organization.create({ data: { name: `OCR QA SINTÉTICO ${seed}` } });
+      for (const [email, password, rol] of [[ownerEmail, ownerPassword, 'DIRECCION'], [viewerEmail, viewerPassword, 'ABOGADO']] as const) {
+        const user = await db.user.create({ data: { email, password_hash: await bcrypt.hash(password, 10), nombre: 'QA', apellido: 'OCR', rol, activo: true, requires_password_change: false } });
+        await db.organizationMembership.create({ data: { organization_id: org.id, user_id: user.id, rol } });
+      }
+      await db.tenantEntitlement.create({ data: { organization_id: org.id, included_storage_bytes: 8388608n, total_storage_capacity_bytes: 8388608n } });
+      await db.tenantStorageUsage.create({ data: { organization_id: org.id } });
+      for (const page of [owner, viewer]) await page.route(/^https?:/, route => new URL(route.request().url()).origin === base.origin ? route.continue() : route.abort());
+    }
     const auth = await request.post('/api/auth/login', { data: { email: ownerEmail, password: ownerPassword } });
     expect(auth.status()).toBe(200);
     const actor = await auth.json();
@@ -59,10 +73,10 @@ for (const photo of [false, true]) test(`NOV-COM · ${photo ? 'JPG/PNG con incli
     const name = `QA OCR NOV ${randomUUID().slice(0, 8).toUpperCase()}`;
     const rfc = 'QAFA010101QA1';
     const originalRfc = `QAFA010102${randomUUID().replaceAll('-', '').slice(0, 3).toUpperCase()}`;
-    // The physical uniqueness constraint also protects archived records.
+    // The physical QA index is global; avoid reusing synthetic CURPs across fixtures.
     const candidates = [...'78965432'].flatMap((a) => [...'78965432'].map((b) => `GARA900101HDFRBC${a}${b}`));
     const existing = new Set((await db.personaFisica.findMany({
-      where: { organization_id: organizationId, curp: { in: candidates } }, select: { curp: true },
+      where: { curp: { in: candidates } }, select: { curp: true },
     })).map((row) => row.curp));
     const curp = candidates.find((candidate) => !existing.has(candidate));
     if (!curp) throw new Error('No queda identificador sintético libre para QA OCR.');
@@ -142,6 +156,20 @@ for (const photo of [false, true]) test(`NOV-COM · ${photo ? 'JPG/PNG con incli
       });
       expect(original.status()).toBe(200);
       expect(digest(await original.body())).toBe(digest(doc.bytes));
+    }
+    if (isolated) {
+      const expediente = await db.expediente.create({ data: { organization_id: organizationId,
+        numero_pravia: `EXP-OCR-QA-${seed.slice(0, 8)}`, creador_id: actor.user.id, abogado_id: actor.user.id } });
+      await owner.goto(`/expedientes/${expediente.id}`);
+      const client = owner.getByRole('combobox', { name: 'Cliente', exact: true });
+      await client.fill(name);
+      await owner.getByRole('option', { name: `${name} · ${originalRfc}` }).click();
+      await owner.getByRole('button', { name: 'Guardar cambios' }).click();
+      await expect.poll(async () => (await db.expediente.findUniqueOrThrow({ where: { id: expediente.id } })).cliente_compareciente_id).toBe(id);
+      await owner.reload();
+      await expect(client).toHaveValue(new RegExp(name));
+      expect(await master()).toEqual({ rfc: originalRfc, curp });
+      expect(await db.compareciente.count({ where: { organization_id: organizationId, nombre_busqueda: name } })).toBe(1);
     }
     const duplicate = await request.post('/api/comparecientes/persona-fisica', {
       headers, data: { nombre: `${name} DUPLICADO` },

@@ -12,7 +12,8 @@ import { analizarProyectoNotarialConOpenAI, planLiteralProjectPatchesWithOpenAI,
 import { applyDirectedDocxPatches as applyDocxPatches } from './projectDocxPatch.service';
 import { highlightProjectReviewBuffer, highlightProjectReviewText } from './projectDocxHighlight.service';
 import { buildProjectionReviewReport, normalizeProjectionObservations } from './projectReviewReport.service';
-import { INSUFFICIENT_LEGAL_FOUNDATION, knowledgeService } from './knowledge.service';
+import { INSUFFICIENT_LEGAL_FOUNDATION } from './knowledge.service';
+import { retrieveProjectLegalEvidence } from './projectLegalEvidence.service';
 
 type Actor = NonNullable<Express.Request['user']>;
 const DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
@@ -588,7 +589,7 @@ export async function buildProjectDocumentContext(
   return { values, fields, observations };
 }
 
-export function buildProjectTemplateData(expediente: any, confirmed: Record<string, unknown> = {}) {
+export function buildProjectTemplateData(expediente: any, confirmed: Record<string, unknown> = {}, deterministic = false) {
   const parties = expediente.comparecientes.map((link: any) => ({
     nombre: link.compareciente.nombre_busqueda,
     caracter: link.caracter.nombre,
@@ -601,12 +602,14 @@ export function buildProjectTemplateData(expediente: any, confirmed: Record<stri
     clave_catastral: link.predio.clave_catastral,
     cuenta_predial: link.predio.cuenta_predial,
     folio_real: link.predio.folio_real,
-    superficie: link.predio.superficie_terreno_m2 || link.predio.superficie_construccion_m2,
+    superficie: link.predio.superficie_terreno_m2 ?? (deterministic ? undefined : link.predio.superficie_construccion_m2),
   }));
   const acts = expediente.actos.map((item: any) => item.tipo_acto.nombre);
-  const firstSeller = parties.find((party: any) => /vende|enajena|transmite/i.test(party.caracter));
-  const firstBuyer = parties.find((party: any) => /compra|adquiere/i.test(party.caracter));
-  const firstProperty = properties[0];
+  const sellers = parties.filter((party: any) => /vende|enajena|transmite/i.test(party.caracter));
+  const buyers = parties.filter((party: any) => /compra|adquiere/i.test(party.caracter));
+  const firstSeller = deterministic && sellers.length !== 1 ? undefined : sellers[0];
+  const firstBuyer = deterministic && buyers.length !== 1 ? undefined : buyers[0];
+  const firstProperty = deterministic && properties.length !== 1 ? undefined : properties[0];
   const formalAmount = formatNotarialAmount(expediente.valor_operacion?.toString());
   const base: Record<string, unknown> = {
     'expediente.folio': expediente.numero_pravia,
@@ -634,8 +637,8 @@ export function buildProjectTemplateData(expediente: any, confirmed: Record<stri
       : null,
     actos: acts.join(', '),
   };
-  for (const [key, value] of Object.entries(confirmed)) base[key] = value;
-  return Object.fromEntries(Object.entries(base).map(([key, value]) => [key, value ?? pending(key)]));
+  if (!deterministic) for (const [key, value] of Object.entries(confirmed)) base[key] = value;
+  return Object.fromEntries(Object.entries(base).map(([key, value]) => [key, value == null || (deterministic && typeof value === 'string' && !value.trim()) ? pending(key) : value]));
 }
 
 export function buildProjectFactSheet(
@@ -974,24 +977,15 @@ export async function buildLiteralProjectSources(
 }
 
 export class ProjectGenerationService {
-  async generateFromManualTemplate(actor: Actor, expedienteId: string, input: any, file: Express.Multer.File) {
+  async generateFromManualTemplate(actor: Actor, expedienteId: string, input: any, file: Express.Multer.File, draftOnly = false) {
     if (!file?.buffer?.length || file.mimetype !== DOCX || !file.originalname.toLowerCase().endsWith('.docx'))
       throw new ProjectGenerationError(400, 'PROJECT_TEMPLATE_DOCX_REQUIRED', 'Carga un machote DOCX válido.');
-    return this.generate(actor, expedienteId, { ...input, __manual_template: { buffer: file.buffer, name: file.originalname } });
+    return this.generate(actor, expedienteId, input, { draftOnly, manualTemplate: { buffer: file.buffer, name: file.originalname } });
   }
 
   async workspace(actor: Actor, expedienteId: string) {
     const expediente = await prisma.expediente.findFirst({ where: { id: expedienteId, organization_id: actor.organizationId, archived_at: null }, select: { id: true, numero_pravia: true, cliente_alias: true, descripcion: true, notaria_id: true, actos: { where: { estatus: 'ACTIVO', removed_at: null }, select: { tipo_acto_id: true, tipo_acto: { select: { nombre: true } } } }, comparecientes: { where: { estatus: 'ACTIVO' }, select: { id: true } }, predios: { where: { estatus: 'ACTIVO' }, select: { id: true } } } });
     if (!expediente) throw new ProjectGenerationError(404, 'PROJECT_CASE_NOT_FOUND', 'No se encontró el expediente.');
-    const currentProject = await prisma.expedienteDocumento.findFirst({
-      where: { organization_id: actor.organizationId, expediente_id: expedienteId, tipo_vinculo: 'PROYECTO_ESCRITURA', estatus: 'ACTIVO' },
-      include: { documento: { select: { datos_extraidos: true } } },
-      orderBy: { fecha_vinculo: 'desc' },
-    });
-    const currentProjectMetadata = record(record(currentProject?.documento?.datos_extraidos).proyecto);
-    if (currentProject?.document_role === 'DEFINITIVE_DEED' || currentProjectMetadata.es_version_final === true) {
-      throw new ProjectGenerationError(409, 'PROJECT_VALIDATED_REOPEN_REQUIRED', 'El proyecto está validado. Reábrelo explícitamente antes de volver a proyectar con IA.');
-    }
     const actIds = expediente.actos.map((item) => item.tipo_acto_id);
     const templates = await projectTemplateAssignmentService.list(actor, actIds);
     const documents = await prisma.expedienteDocumento.findMany({ where: { organization_id: actor.organizationId, expediente_id: expedienteId, estatus: 'ACTIVO' }, select: { id: true, tipo_vinculo: true, source_context: true, documento: { select: { id: true, nombre_original: true, mime_type: true, checksum_sha256: true, tipo: true, categoria: true } } }, orderBy: { fecha_vinculo: 'asc' } });
@@ -1015,7 +1009,8 @@ export class ProjectGenerationService {
     };
   }
 
-  async generate(actor: Actor, expedienteId: string, input: any) {
+  async generate(actor: Actor, expedienteId: string, input: any, options: { draftOnly?: boolean; manualTemplate?: { buffer: Buffer; name: string } } = {}) {
+    const draftOnly = options.draftOnly === true;
     const expediente = await prisma.expediente.findFirst({
       where: { id: expedienteId, organization_id: actor.organizationId, archived_at: null },
       include: {
@@ -1027,11 +1022,13 @@ export class ProjectGenerationService {
       },
     });
     if (!expediente) throw new ProjectGenerationError(404, 'PROJECT_CASE_NOT_FOUND', 'No se encontró el expediente.');
-    const idempotencyKey = text(input?.idempotency_key);
-    if (idempotencyKey && idempotencyKey.length > 160) throw new ProjectGenerationError(400, 'PROJECT_IDEMPOTENCY_INVALID', 'La clave de idempotencia no es válida.');
+    const requestKey = text(input?.idempotency_key);
+    if (requestKey && requestKey.length > 160) throw new ProjectGenerationError(400, 'PROJECT_IDEMPOTENCY_INVALID', 'La clave de idempotencia no es válida.');
+    if (draftOnly && !requestKey) throw new ProjectGenerationError(400, 'PROJECT_IDEMPOTENCY_INVALID', 'Generar el borrador requiere una clave de idempotencia.');
+    const idempotencyKey = draftOnly ? `project-draft:${checksum(requestKey!)}` : requestKey;
     if (idempotencyKey) {
       const existing = await prisma.expedienteDocumento.findFirst({
-        where: { organization_id: actor.organizationId, expediente_id: expedienteId, idempotency_key: idempotencyKey },
+        where: { organization_id: actor.organizationId, expediente_id: expedienteId, tipo_vinculo: 'PROYECTO_ESCRITURA', idempotency_key: idempotencyKey },
         include: { documento: true },
       });
       if (existing) {
@@ -1041,9 +1038,13 @@ export class ProjectGenerationService {
         return { version: persisted?.record, pending_count: Number(project.pending_count || 0), contradiction_count: Array.isArray(project.contradiction_observations) ? project.contradiction_observations.length : 0, generation_observation_count: Array.isArray(project.generation_observations) ? project.generation_observations.length : 0, residual_observation_count: Array.isArray(project.residual_observations) ? project.residual_observations.length : 0, critical_count: Number(project.critical_count || 0), instructions_consumed: Boolean(project.instructions_consumed), instruction_focus: Array.isArray(project.instruction_focus) ? project.instruction_focus : [], generation_origin: project.generation_origin || 'UI', docx_structural_fidelity: 'PASS', template: { artifact_id: project.template_artifact_id || null, version_id: project.template_version_id || null, version: project.template_version || null, name: project.template_name || null, exclusive: String(project.generation_mode || '').includes('EXCEPCIONAL') }, review_required: true, idempotent: true };
       }
     }
-    const instructionPolicy = resolveProjectInstructions(input?.instructions);
+    const activeProject = expediente.expedienteDocumentos.find((link) => link.tipo_vinculo === 'PROYECTO_ESCRITURA');
+    if (activeProject?.document_role === 'DEFINITIVE_DEED' || record(record(activeProject?.documento?.datos_extraidos).proyecto).es_version_final === true) {
+      throw new ProjectGenerationError(409, 'PROJECT_VALIDATED_REOPEN_REQUIRED', 'El proyecto está validado. Reábrelo antes de generar otra versión.');
+    }
+    const instructionPolicy = resolveProjectInstructions(draftOnly ? undefined : input?.instructions);
     const instructions = instructionPolicy.text;
-    const origin = input?.origin == null ? 'UI' : String(input.origin);
+    const origin = draftOnly || input?.origin == null ? 'UI' : String(input.origin);
     if (!['UI', 'PRAVIA_IA'].includes(origin)) throw new ProjectGenerationError(400, 'PROJECT_ORIGIN_INVALID', 'El origen de la proyección no es válido.');
     const requestedSourceIds = input?.source_document_ids;
     if (requestedSourceIds !== undefined && (!Array.isArray(requestedSourceIds) || requestedSourceIds.some((id: unknown) => typeof id !== 'string'))) {
@@ -1059,18 +1060,18 @@ export class ProjectGenerationService {
     const selectedSources = expediente.expedienteDocumentos.filter((link) => selectedSourceIds.includes(link.documento_id));
     const reviewSources: DocumentoParaExtraccion[] = [];
     const unavailableSources: string[] = [];
-    for (const link of selectedSources) {
+    for (const link of draftOnly ? [] : selectedSources) {
       try {
         reviewSources.push({ buffer: await downloadFile(link.documento.storage_key), mimeType: link.documento.mime_type,
           tipoDocumento: link.documento.tipo, documentoId: link.documento_id, nombreOriginal: link.documento.nombre_original });
       } catch { unavailableSources.push(link.documento.nombre_original); }
     }
-    const manualTemplate = input?.__manual_template as { buffer: Buffer; name: string } | undefined;
+    const manualTemplate = options.manualTemplate;
     const requestedVersionId = manualTemplate ? null : text(input?.template_version_id);
     const actId = expediente.actos[0]?.tipo_acto_id || expediente.tipo_acto_id;
     if (!actId) throw new ProjectGenerationError(409, 'PROJECT_ACT_REQUIRED', 'El expediente necesita al menos un acto activo antes de proyectar la escritura.');
     const targetAct = expediente.actos.find((item) => item.tipo_acto_id === actId)?.tipo_acto
-      || await prisma.tipoActo.findUnique({ where: { id: actId }, select: { nombre: true } });
+      || await prisma.tipoActo.findFirst({ where: { id: actId, activo: true, archived_at: null }, select: { nombre: true } });
     if (!targetAct) throw new ProjectGenerationError(409, 'PROJECT_ACT_REQUIRED', 'No se encontró el acto canónico del expediente.');
     const templateUse = resolveProjectTemplateUse(input || {}, targetAct.nombre);
     const assignment = manualTemplate ? null : await projectTemplateAssignmentService.resolve(actor, actId);
@@ -1088,10 +1089,15 @@ export class ProjectGenerationService {
     const source = manualTemplate?.buffer || await downloadFile(version.storage_key);
     if (version.size_bytes != null && source.length !== version.size_bytes) throw new ProjectGenerationError(409, 'PROJECT_TEMPLATE_SIZE_MISMATCH', 'El machote no coincide con el tamaño registrado.');
     if (version.checksum_sha256 && checksum(source) !== version.checksum_sha256) throw new ProjectGenerationError(409, 'PROJECT_TEMPLATE_CHECKSUM_MISMATCH', 'No se pudo verificar la integridad del machote.');
-    const confirmedValues = input?.confirmed_values && typeof input.confirmed_values === 'object' ? input.confirmed_values : {};
-    const baseValues = buildProjectTemplateData(expediente, confirmedValues);
-    const documentContext = await buildProjectDocumentContext(source, selectedSources, baseValues, input?.transcription_sources);
+    const confirmedValues = !draftOnly && input?.confirmed_values && typeof input.confirmed_values === 'object' ? input.confirmed_values : {};
+    const baseValues = buildProjectTemplateData(expediente, confirmedValues, draftOnly);
+    if (draftOnly && !expediente.actos.length) {
+      baseValues['expediente.acto'] = targetAct.nombre;
+      baseValues.actos = targetAct.nombre;
+    }
+    const documentContext = await buildProjectDocumentContext(source, draftOnly ? [] : selectedSources, baseValues, draftOnly ? undefined : input?.transcription_sources);
     const literalMode = templateUse.purpose === 'STYLE_REFERENCE' || documentContext.fields.length === 0;
+    if (draftOnly && literalMode) throw new ProjectGenerationError(422, 'PROJECT_DETERMINISTIC_TEMPLATE_REQUIRED', 'El borrador sin IA requiere un DOCX del mismo tipo de acto con variables PRAVIA {{…}}. El texto libre necesita la proyección con IA.');
     if (!idempotencyKey) {
       throw new ProjectGenerationError(400, 'AI_IDEMPOTENCY_CONTEXT_REQUIRED', 'La proyección literal con IA requiere una clave de idempotencia.');
     }
@@ -1155,21 +1161,19 @@ export class ProjectGenerationService {
       ...literalPlan.possible_residues.map((residue) => ({ kind: 'POSSIBLE_TEMPLATE_RESIDUE' as const, value: residue.value, location: residue.location, detail: residue.detail })),
     ] : [];
     const generationObservations = [...documentContext.observations, ...literalSources.observations, ...plannerObservations, ...residueObservations];
-    // A second, independent model pass is mandatory before publishing the draft.
-    // It consumes the generated DOCX, the unchanged template and complete source
-    // files, not just the planner's conclusions. Failure leaves no new version.
-    const legalEvidence = await knowledgeService.retrieve({ id: actor.id, organizationId: actor.organizationId }, {
-      query: `${expediente.actos.map((item) => item.tipo_acto.nombre).join(' ')} ${expediente.descripcion || ''} proyecto escritura notarial`,
-      legal_date: new Date().toISOString().slice(0, 10), limit: 8,
-    }).catch(() => ({ status: 'INSUFFICIENT_FOUNDATION', message: INSUFFICIENT_LEGAL_FOUNDATION, evidence: [], internal_reasoning: null }));
-    const legalReview = await analizarProyectoNotarialConOpenAI(
+    // The legacy assisted path must still pass its independent review before publishing.
+    const legalEvidence = draftOnly ? null : await retrieveProjectLegalEvidence({ id: actor.id, organizationId: actor.organizationId },
+      expediente.actos.length ? expediente.actos : [{ tipo_acto_id: actId, tipo_acto: targetAct }],
+      expediente.descripcion, new Date().toISOString().slice(0, 10),
+    ).catch(() => ({ status: 'INSUFFICIENT_FOUNDATION', message: INSUFFICIENT_LEGAL_FOUNDATION, evidence: [], internal_reasoning: null }));
+    const legalReview = draftOnly ? null : await analizarProyectoNotarialConOpenAI(
       { buffer: rendered.buffer, mimeType: DOCX, tipoDocumento: 'PROYECTO_ESCRITURA', documentoId: 'BORRADOR_EN_REVISION', nombreOriginal: 'Proyecto_en_revision.docx' },
       reviewSources, { hechos_canonicos: documentContext.values, uso_del_machote: templateUse, observaciones_generacion: generationObservations, biblioteca_juridica: legalEvidence, indicaciones: instructions },
       { buffer: source, mimeType: DOCX, tipoDocumento: 'MACHOTE_ORIGEN', documentoId: version.id || 'MACHOTE_EXCEPCIONAL', nombreOriginal: artifact.nombre },
       { actor: { userId: actor.id, organizationId: actor.organizationId, membershipId: actor.membershipId, role: actor.rol, permissions: actor.permissions, scope: actor.scope, sessionId: actor.sessionId },
         idempotencyKey: `project:${checksum(`${expedienteId}:${idempotencyKey}`)}:mandatory-review`, traceId: `project:${checksum(`${expedienteId}:${idempotencyKey}:${text(input?.__trace_id) || ''}`)}:mandatory-review` },
     );
-    const deterministicReview = await reviewProjectAgainstTemplate(rendered.buffer, source, expediente.valor_operacion?.toString(), artifact.nombre, renderedLiteralPatches.map((patch) => patch.find));
+    const deterministicReview = draftOnly ? [] : await reviewProjectAgainstTemplate(rendered.buffer, source, expediente.valor_operacion?.toString(), artifact.nombre, renderedLiteralPatches.map((patch) => patch.find));
     const factualReview: ProyectoObservation[] = generationObservations.map((item) => ({
       nivel_riesgo: 'MEDIO', dato_proyecto: item.value || item.master_value || item.field || item.detail || 'Dato pendiente de revisión',
       dato_fuente: item.document_value || item.detail || 'No acreditado con las fuentes seleccionadas',
@@ -1177,38 +1181,44 @@ export class ProjectGenerationService {
       ubicacion: item.location || item.field || 'Proyecto generado', tipo_discrepancia: item.kind === 'AI_PLANNER_MISSING' ? 'FALTANTE' : item.kind,
       recomendacion: item.kind === 'POSSIBLE_TEMPLATE_RESIDUE' ? 'REVISAR POSIBLE ELIMINACIÓN/MODIFICACIÓN: conservar el texto hasta decisión expresa del abogado.' : 'Cotejar la fuente y confirmar o corregir mediante una acción humana trazable; no completar por inferencia.',
     }));
-    const unreadSources = [...new Set([...unavailableSources, ...legalReview.documentos_no_leidos])];
-    const reportObservations = normalizeProjectionObservations([...legalReview.observaciones, ...deterministicReview, ...factualReview,
+    const unreadSources = [...new Set([...unavailableSources, ...(legalReview?.documentos_no_leidos || [])])];
+    const reportObservations = draftOnly ? [] : normalizeProjectionObservations([...(legalReview?.observaciones || []), ...deterministicReview, ...factualReview,
       ...unreadSources.map((name): ProyectoObservation => ({ nivel_riesgo: 'MEDIO', dato_proyecto: 'Fuente no leída', dato_fuente: 'No se pudo acreditar el contenido', documento_fuente: name,
         ubicacion: 'Fuentes documentales', tipo_discrepancia: 'FUENTE_NO_LEIDA', recomendacion: 'Revisión manual del original o aportar una copia legible validada. No se declara leído este archivo.' })),
     ]);
-    rendered.buffer = await highlightProjectReviewBuffer(rendered.buffer, [
+    if (!draftOnly) rendered.buffer = await highlightProjectReviewBuffer(rendered.buffer, [
       ...generationObservations.flatMap((item) => [item.value || '', item.master_value || '']),
       ...reportObservations.filter((item) => item.categoria !== 'INFORMATIVAS').map((item) => item.texto_a_resaltar || item.dato_proyecto),
     ]);
     await assertDocxStructuralFidelity(await JSZip.loadAsync(source), await JSZip.loadAsync(rendered.buffer));
     const criticalCount = reportObservations.filter((item) => item.categoria === 'CRÍTICAS').length;
-    const factSheet = buildProjectFactSheet(documentContext.values, selectedSources.map((link) => link.documento_id), generationObservations, confirmedValues);
+    const factSheet = buildProjectFactSheet(documentContext.values, draftOnly ? [] : selectedSources.map((link) => link.documento_id), generationObservations, confirmedValues);
     const prior = await projectRepository.listVersions(expedienteId);
     const versionNumber = prior.reduce((max, item) => Math.max(max, item.version_numero), 0) + 1;
     const storageKey = `organizations/${actor.organizationId}/documentos/expedientes/${expedienteId}/proyectos/${randomUUID()}_Proyecto_${safe(expediente.numero_pravia)}.docx`;
     const manualStorageKey = manualTemplate ? `organizations/${actor.organizationId}/documentos/expedientes/${expedienteId}/proyectos/machotes/${randomUUID()}_${safe(manualTemplate.name)}` : null;
-    const reportStorageKey = `organizations/${actor.organizationId}/documentos/expedientes/${expedienteId}/reportes-ia/${randomUUID()}_Observaciones_proyeccion.docx`;
-    const reportBuffer = await buildProjectionReviewReport({ folio: expediente.numero_pravia, projectName: `Proyecto sobre ${artifact.nombre} · SHA-256 ${checksum(rendered.buffer)}`, requestedBy: actor.id, summary: legalReview.resumen_ejecutivo,
+    const reportStorageKey = legalReview ? `organizations/${actor.organizationId}/documentos/expedientes/${expedienteId}/reportes-ia/${randomUUID()}_Observaciones_proyeccion.docx` : null;
+    const reportBuffer = legalReview && legalEvidence ? await buildProjectionReviewReport({ folio: expediente.numero_pravia, projectName: `Proyecto sobre ${artifact.nombre} · SHA-256 ${checksum(rendered.buffer)}`, requestedBy: actor.id, summary: legalReview.resumen_ejecutivo,
       observations: reportObservations, areas: legalReview.areas_revision, unread: unreadSources, sourceCount: reviewSources.length - legalReview.documentos_no_leidos.length,
-      totalSourceCount: selectedSources.length, legalFoundation: legalEvidence.evidence.length ? legalEvidence.evidence.map((item: any) => `${item.inventory_code}: ${item.title}`).join('; ') : INSUFFICIENT_LEGAL_FOUNDATION });
+      totalSourceCount: selectedSources.length, legalFoundation: legalEvidence.evidence.length ? legalEvidence.evidence.map((item: any) => `${item.inventory_code}: ${item.title}`).join('; ') : INSUFFICIENT_LEGAL_FOUNDATION }) : null;
+    const cleanUncommittedFiles = () => Promise.all([storageKey, reportStorageKey, manualStorageKey].map((key) => key ? deleteFile(key).catch(() => undefined) : undefined));
+    let committed = false;
     try {
       if (manualStorageKey) await uploadFile(source, manualStorageKey, DOCX);
       await uploadFile(rendered.buffer, storageKey, DOCX);
-      await uploadFile(reportBuffer, reportStorageKey, DOCX);
+      if (reportBuffer && reportStorageKey) await uploadFile(reportBuffer, reportStorageKey, DOCX);
       const result = await prisma.$transaction(async (tx) => {
         await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`pravia:proyecto-version:${expedienteId}`}))`);
         if (idempotencyKey) {
           const concurrent = await tx.expedienteDocumento.findFirst({
-            where: { organization_id: actor.organizationId, expediente_id: expedienteId, idempotency_key: idempotencyKey },
+            where: { organization_id: actor.organizationId, expediente_id: expedienteId, tipo_vinculo: 'PROYECTO_ESCRITURA', idempotency_key: idempotencyKey },
             include: { documento: true },
           });
           if (concurrent) return { document: concurrent.documento, idempotent: true };
+        }
+        const active = await tx.expedienteDocumento.findFirst({ where: { organization_id: actor.organizationId, expediente_id: expedienteId, tipo_vinculo: 'PROYECTO_ESCRITURA', estatus: 'ACTIVO' }, include: { documento: { select: { datos_extraidos: true } } } });
+        if (active?.document_role === 'DEFINITIVE_DEED' || record(record(active?.documento.datos_extraidos).proyecto).es_version_final === true) {
+          throw new ProjectGenerationError(409, 'PROJECT_VALIDATED_REOPEN_REQUIRED', 'Reabre el proyecto validado antes de generar otra versión.');
         }
         const concurrent = await tx.documento.count({ where: { organization_id: actor.organizationId, expediente_id: expedienteId, tipo: 'PROYECTO_ESCRITURA' } });
         const assignedVersion = resolveAssignedProjectVersion(versionNumber, concurrent);
@@ -1231,11 +1241,12 @@ export class ProjectGenerationService {
           organization_id: actor.organizationId, expediente_id: expedienteId, nombre_original: assignedFileName, nombre_interno: storageKey, storage_key: storageKey,
           tipo: 'PROYECTO_ESCRITURA', categoria: 'PROYECTO', mime_type: DOCX, size_bytes: rendered.buffer.length, checksum_sha256: checksum(rendered.buffer),
           subido_por_id: actor.id, estatus: 'VIGENTE', observaciones: `V${assignedVersion} · borrador para revisión notarial`,
-          datos_extraidos: json({ proyecto: { version_numero: assignedVersion, es_version_final: false, nota_version: `V${assignedVersion} · borrador para revisión notarial`, template_artifact_id: artifact.id, template_version_id: sourceEntityId, template_version: version.version, template_name: artifact.nombre, template_use: templateUse, template_checksum: version.checksum_sha256, source_document_ids: selectedSources.map((link) => link.documento_id), source_selection_explicit: requestedSourceIds !== undefined, instructions, instructions_consumed: instructionPolicy.consumed, instruction_focus: instructionPolicy.focus, generation_origin: origin, pending_count: rendered.pendingCount, critical_count: criticalCount, mandatory_review_completed: true, contradiction_observations: generationObservations.filter((item) => item.kind === 'CONTRADICTION'), generation_observations: generationObservations, residual_observations: [...plannerObservations.filter((item) => item.kind === 'POSSIBLE_TEMPLATE_RESIDUE'), ...residueObservations], docx_structural_fidelity: { status: 'PASS', ...rendered.fidelity }, generation_mode: literalMode ? (manualSource ? 'MACHOTE_LITERAL_IA_EXCEPCIONAL' : 'MACHOTE_LITERAL_IA_CFG002') : manualSource ? 'MACHOTE_EXCEPCIONAL' : 'MACHOTE_CFG002', literal_projection: literalPlan ? { patch_count: renderedLiteralPatches.length, authorized_template_targets: renderedLiteralPatches.map((patch) => patch.find), planner_model: literalPlan.model, planner_usage: literalPlan.usage, source_references: [...new Set(renderedLiteralPatches.flatMap((patch) => patch.source_references))] } : null } }),
+          datos_extraidos: json({ proyecto: { version_numero: assignedVersion, es_version_final: false, nota_version: `V${assignedVersion} · ${draftOnly ? 'BORRADOR SIN REVISIÓN IA' : 'borrador para revisión notarial'}`, template_artifact_id: artifact.id, template_version_id: sourceEntityId, template_version: version.version, template_name: artifact.nombre, template_use: templateUse, template_checksum: version.checksum_sha256, source_document_ids: selectedSources.map((link) => link.documento_id), source_selection_explicit: requestedSourceIds !== undefined, instructions, instructions_consumed: instructionPolicy.consumed, instruction_focus: instructionPolicy.focus, generation_origin: origin, pending_count: rendered.pendingCount, critical_count: criticalCount, mandatory_review_completed: !draftOnly, ...(draftOnly ? { review_required_for_approval: true, review_status: 'PENDING' } : {}), contradiction_observations: generationObservations.filter((item) => item.kind === 'CONTRADICTION'), generation_observations: generationObservations, residual_observations: [...plannerObservations.filter((item) => item.kind === 'POSSIBLE_TEMPLATE_RESIDUE'), ...residueObservations], docx_structural_fidelity: { status: 'PASS', ...rendered.fidelity }, generation_mode: literalMode ? (manualSource ? 'MACHOTE_LITERAL_IA_EXCEPCIONAL' : 'MACHOTE_LITERAL_IA_CFG002') : manualSource ? 'MACHOTE_EXCEPCIONAL' : 'MACHOTE_CFG002', literal_projection: literalPlan ? { patch_count: renderedLiteralPatches.length, authorized_template_targets: renderedLiteralPatches.map((patch) => patch.find), planner_model: literalPlan.model, planner_usage: literalPlan.usage, source_references: [...new Set(renderedLiteralPatches.flatMap((patch) => patch.source_references))] } : null } }),
         } });
         await tx.expedienteDocumento.create({ data: { organization_id: actor.organizationId, expediente_id: expedienteId, documento_id: created.id, tipo_vinculo: 'PROYECTO_ESCRITURA', creado_por_id: actor.id, estatus: 'ACTIVO', origen: 'EXPEDIENTE', source_entity_type: manualSource ? 'Documento' : 'CatalogoArtefactoVersion', source_entity_id: sourceEntityId, source_context: 'PROYECTO_ESCRITURA', source_key: `EXPEDIENTE:${manualSource ? 'Documento' : 'CatalogoArtefactoVersion'}:${sourceEntityId}:${created.id}:PROYECTO_ESCRITURA`, document_version: checksum(rendered.buffer), provenance: json({ template_artifact_id: artifact.id, template_version_id: sourceEntityId, template_checksum: version.checksum_sha256, exclusive_template: Boolean(manualSource), source_selection_explicit: requestedSourceIds !== undefined, source_documents: selectedSources.map((link) => ({ id: link.documento_id, checksum: link.documento.checksum_sha256 })) }), document_role: 'PROJECT_DRAFT', idempotency_key: idempotencyKey || null } });
         await tx.projectFactSnapshot.create({ data: { organization_id: actor.organizationId, expediente_id: expedienteId, project_document_id: created.id, project_version: assignedVersion, facts: json(factSheet), conflicts: json(generationObservations), created_by_id: actor.id } });
-        await tx.expedienteDocumento.updateMany({ where: { organization_id: actor.organizationId, expediente_id: expedienteId, tipo_vinculo: 'REPORTE_IA_PROYECTO', estatus: 'ACTIVO' }, data: { estatus: 'SUSTITUIDO', inactivado_at: new Date(), inactivado_por_id: actor.id, motivo_inactivacion: 'Sustituido por revisión obligatoria de un proyecto nuevo' } });
+        await tx.expedienteDocumento.updateMany({ where: { organization_id: actor.organizationId, expediente_id: expedienteId, tipo_vinculo: 'REPORTE_IA_PROYECTO', estatus: 'ACTIVO' }, data: { estatus: 'SUSTITUIDO', inactivado_at: new Date(), inactivado_por_id: actor.id, motivo_inactivacion: 'Se generó una nueva versión de proyecto' } });
+        if (reportBuffer && reportStorageKey && legalReview) {
         const report = await tx.documento.create({ data: {
           organization_id: actor.organizationId, expediente_id: expedienteId, nombre_original: `Observaciones_Proyeccion_${safe(expediente.numero_pravia)}_V${assignedVersion}.docx`,
           nombre_interno: reportStorageKey, storage_key: reportStorageKey, tipo: 'REPORTE_IA_PROYECTO', categoria: 'PROYECTO', mime_type: DOCX, size_bytes: reportBuffer.length,
@@ -1253,17 +1264,22 @@ export class ProjectGenerationService {
         await tx.auditLog.create({ data: { organization_id: actor.organizationId, user_id: actor.id, accion: 'PROYECTO_GENERADO_Y_REVISADO', entidad: 'Documento', entidad_id: created.id,
           detalles: json({ expediente_id: expedienteId, project_document_id: created.id, report_document_id: report.id, version: assignedVersion, critical_count: criticalCount,
             source_document_ids: selectedSourceIds, sources_unread: unreadSources, template_use: templateUse, template_checksum: checksum(source), project_checksum: checksum(rendered.buffer), idempotency_key: idempotencyKey }) } });
-        await tx.expedienteActividad.create({ data: { organization_id: actor.organizationId, expediente_id: expedienteId, tipo: 'AUDITORIA', titulo: `Proyecto generado (V${assignedVersion})`, descripcion: `Origen ${origin}; machote ${manualSource ? 'exclusivo' : 'CFG-002'} ${artifact.nombre}, versión ${version.version}; ${selectedSources.length} fuente(s) documental(es); indicaciones ${instructionPolicy.consumed ? 'consumidas como foco de revisión' : 'no proporcionadas'}; ${rendered.pendingCount} pendiente(s) y ${generationObservations.length} observación(es) para revisión.`, usuario_id: actor.id } });
+        } else {
+          await tx.auditLog.create({ data: { organization_id: actor.organizationId, user_id: actor.id, accion: 'PROYECTO_BORRADOR_GENERADO', entidad: 'Documento', entidad_id: created.id,
+            detalles: json({ expediente_id: expedienteId, version: assignedVersion, project_checksum: checksum(rendered.buffer), template_checksum: checksum(source), review_status: 'PENDING' }) } });
+        }
+        await tx.expedienteActividad.create({ data: { organization_id: actor.organizationId, expediente_id: expedienteId, tipo: 'AUDITORIA', titulo: `${draftOnly ? 'Borrador sin revisión IA' : 'Proyecto generado'} (V${assignedVersion})`, descripcion: `Origen ${origin}; machote ${manualSource ? 'exclusivo' : 'CFG-002'} ${artifact.nombre}, versión ${version.version}; ${selectedSources.length} fuente(s) documental(es); indicaciones ${instructionPolicy.consumed ? 'consumidas como foco de revisión' : 'no proporcionadas'}; ${rendered.pendingCount} pendiente(s) y ${generationObservations.length} observación(es) para revisión.`, usuario_id: actor.id } });
         return { document: created, idempotent: false };
       }, { timeout: 20_000 });
-      if (result.idempotent) await Promise.all([deleteFile(storageKey).catch(() => undefined), deleteFile(reportStorageKey).catch(() => undefined), manualStorageKey ? deleteFile(manualStorageKey).catch(() => undefined) : Promise.resolve()]);
+      committed = !result.idempotent;
+      if (result.idempotent) await cleanUncommittedFiles();
       const persisted = await projectRepository.getVersion(expedienteId, result.document.id);
       if (result.idempotent) {
         const metadata = record(result.document.datos_extraidos); const project = record(metadata.proyecto);
         return { version: persisted?.record, pending_count: Number(project.pending_count || 0), contradiction_count: Array.isArray(project.contradiction_observations) ? project.contradiction_observations.length : 0, generation_observation_count: Array.isArray(project.generation_observations) ? project.generation_observations.length : 0, residual_observation_count: Array.isArray(project.residual_observations) ? project.residual_observations.length : 0, critical_count: Number(project.critical_count || 0), instructions_consumed: Boolean(project.instructions_consumed), instruction_focus: Array.isArray(project.instruction_focus) ? project.instruction_focus : [], generation_origin: project.generation_origin || origin, docx_structural_fidelity: 'PASS', template: { artifact_id: project.template_artifact_id || null, version_id: project.template_version_id || null, version: project.template_version || null, name: project.template_name || null, exclusive: String(project.generation_mode || '').includes('EXCEPCIONAL') }, review_required: true, idempotent: true };
       }
       return { version: persisted?.record, pending_count: rendered.pendingCount, contradiction_count: documentContext.observations.filter((item) => item.kind === 'CONTRADICTION').length, generation_observation_count: generationObservations.length, residual_observation_count: residueObservations.length, critical_count: criticalCount, instructions_consumed: instructionPolicy.consumed, instruction_focus: instructionPolicy.focus, generation_origin: origin, docx_structural_fidelity: 'PASS', template: { artifact_id: artifact.id, version_id: version.id, version: version.version, name: artifact.nombre, exclusive: Boolean(manualTemplate) }, review_required: true, idempotent: false };
-    } catch (error) { await Promise.all([deleteFile(storageKey).catch(() => undefined), deleteFile(reportStorageKey).catch(() => undefined), manualStorageKey ? deleteFile(manualStorageKey).catch(() => undefined) : Promise.resolve()]); throw error; }
+    } catch (error) { if (!committed) await cleanUncommittedFiles(); throw error; }
   }
 }
 

@@ -11,6 +11,7 @@ import { logAudit } from '../utils/auditLogger';
 import { AssistantActionError, assistantActionCatalog, cancelAssistantConfirmation, confirmAssistantAction, prepareOrExecuteAssistantAction } from '../services/assistantActions.service';
 import { AssistantMemoryError, assistantMemoryService } from '../services/assistantMemory.service';
 import { AssistantAlertError, assistantAlertService } from '../services/assistantAlert.service';
+import { nextAssistantRetry, verifyAssistantRetry } from '../domain/assistantRetry';
 
 const asNumber = (value: unknown) => Number.isFinite(Number(value)) ? Number(value) : 0;
 
@@ -64,6 +65,8 @@ export class AIController {
 
   static async message(req: Request, res: Response) {
     let conversationId = '';
+    let turnId = '';
+    let attempt = 0;
     try {
       if (!req.user) return res.status(401).json({ success: false, code: 'AUTH_REQUIRED', error: 'Inicia sesión para continuar.' });
       const message = String(req.body?.message || '').trim();
@@ -80,6 +83,11 @@ export class AIController {
         clientMessageId: req.body?.clientMessageId,
         context: req.body?.context,
       });
+      turnId = userMessage.message.id;
+      attempt = userMessage.duplicate ? verifyAssistantRetry(req.body?.attemptId, turnId) : 0;
+      if (userMessage.message.content !== message) {
+        return res.status(409).json({ success: false, code: 'AI_MESSAGE_RETRY_MISMATCH', error: 'Envía el texto editado como un mensaje nuevo en la misma conversación.' });
+      }
       if (userMessage.duplicate) {
         const existingReply = await prisma.assistantMessage.findFirst({
           where: { conversation_id: conversation.id, role: 'ASSISTANT', status: 'COMPLETE', in_reply_to_message_id: userMessage.message.id },
@@ -89,13 +97,13 @@ export class AIController {
           conversationId: conversation.id, messageId: existingReply.id, duplicate: true,
         });
       }
-      if (!userMessage.duplicate) {
+      if (!userMessage.duplicate || attempt) {
         await assistantConversationService.linkAttachmentsToMessage(req.user, conversation.id, userMessage.message.id, req.body?.attachmentIds);
       }
       const attachmentIds = await assistantConversationService.contextualAttachmentIds(req.user, conversation.id, message, req.body?.attachmentIds);
       const [history, attachmentData] = await Promise.all([
         assistantConversationService.history(req.user, conversation.id, userMessage.message.id),
-        prepareAssistantAttachmentContext(req.user, conversation.id, attachmentIds, `assistant-attachment:${userMessage.message.id}`),
+        prepareAssistantAttachmentContext(req.user, conversation.id, attachmentIds, `assistant-attachment:${userMessage.message.id}${attempt ? `:retry-${attempt}` : ''}`),
       ]);
       const actionState = await assistantConversationService.actionState(req.user, conversation.id);
       const preferenceReader = (prisma as any).userPreference?.findUnique;
@@ -113,6 +121,7 @@ export class AIController {
           timezone: preference?.timezone,
           conversationId: conversation.id,
           messageId: userMessage.message.id,
+          ...(attempt ? { providerAttempt: `retry-${attempt}` } : {}),
           attachmentIds,
           attachmentFacts: attachmentData.facts,
           actionState: actionState?.status === 'COLLECTING' || actionState?.status === 'AWAITING_CONFIRMATION' ? actionState : undefined,
@@ -155,11 +164,13 @@ export class AIController {
         errorCode: error?.code || 'AI_ASSISTANT_FAILED',
         metadata: { correlation_id: req.correlationId },
       }).catch(() => undefined);
+      const retryAttemptId = known ? nextAssistantRetry(error.code, turnId, attempt) : undefined;
       return res.status(status).json({
         success: false,
         code: known ? error.code : 'AI_ASSISTANT_FAILED',
         error: status >= 500 ? 'PRAVIA IA no pudo completar la consulta. Intenta de nuevo.' : error.message,
         ...(conversationId ? { conversationId } : {}),
+        ...(retryAttemptId ? { retryAttemptId } : {}),
       });
     }
   }

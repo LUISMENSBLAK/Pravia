@@ -164,7 +164,10 @@ export type EligibleQuoteCandidate = {
   numero_cotizacion?: string | null;
   total_cliente?: number | string | null;
   updated_at: string;
-  prospecto: { id: string; nombre: string; tipo_acto?: string | null; email?: string | null; telefono?: string | null };
+  prospecto: { id: string; nombre: string; tipo_acto?: string | null; email?: string | null; telefono?: string | null } | null;
+  cliente?: string | null;
+  actos?: string[];
+  requires_review?: boolean;
   notaria?: { id: string; nombre: string; numero_notaria?: string | null; municipio?: string | null } | null;
   creada_por: { id: string; nombre: string; apellido?: string | null };
   conversion: { eligible: true; validatedAdvanceTotal: number };
@@ -225,7 +228,7 @@ export type ProjectGenerationObservation = {
   detail?: string;
 };
 export type ProjectFact = { field: string; value: string; status: 'CONFIRMADO' | 'PENDIENTE' | 'CONFLICTO'; mutability: 'FIJO' | 'VARIABLE'; provenance: { type: 'USER_CONFIRMED' | 'STRUCTURED_AND_DOCUMENTARY' | 'STRUCTURED'; document_ids: string[] }; conflicts: ProjectGenerationObservation[] };
-export type ProjectVersion = { id: string; version_numero: number; nombre_original?: string; nota_version?: string; es_vigente: boolean; es_version_final?: boolean; validation_cycle?: number; validated_by_id?: string | null; validated_at?: string | null; reopened_from_document_id?: string | null; reopened_by_id?: string | null; reopened_at?: string | null; subido_por_nombre?: string; cargado_por_nombre?: string; created_at: string; pending_count?: number; generation_observations?: ProjectGenerationObservation[]; docx_structural_fidelity?: { status?: string; sections?: number; tables?: number; immutable_parts?: number }; template_artifact_id?: string | null; template_version_id?: string | null; template_version?: number | null; template_name?: string | null; template_use?: { purpose: 'SAME_ACT' | 'STYLE_REFERENCE'; source_act: string; target_act: string } | null; generation_mode?: string; generation_origin?: 'UI' | 'PRAVIA_IA' | string; instructions?: string | null; instructions_consumed?: boolean; fact_snapshot?: { facts: ProjectFact[]; conflicts: ProjectGenerationObservation[]; created_at: string } | null };
+export type ProjectVersion = { id: string; version_numero: number; nombre_original?: string; nota_version?: string; es_vigente: boolean; es_version_final?: boolean; validation_cycle?: number; validated_by_id?: string | null; validated_at?: string | null; reopened_from_document_id?: string | null; reopened_by_id?: string | null; reopened_at?: string | null; subido_por_nombre?: string; cargado_por_nombre?: string; created_at: string; pending_count?: number; generation_observations?: ProjectGenerationObservation[]; docx_structural_fidelity?: { status?: string; sections?: number; tables?: number; immutable_parts?: number }; template_artifact_id?: string | null; template_version_id?: string | null; template_version?: number | null; template_name?: string | null; template_use?: { purpose: 'SAME_ACT' | 'STYLE_REFERENCE'; source_act: string; target_act: string } | null; generation_mode?: string; review_status?: 'PENDING' | 'COMPLETED'; generation_origin?: 'UI' | 'PRAVIA_IA' | string; instructions?: string | null; instructions_consumed?: boolean; fact_snapshot?: { facts: ProjectFact[]; conflicts: ProjectGenerationObservation[]; created_at: string } | null };
 export type ProjectObservation = {
   id: string;
   titulo: string;

@@ -129,14 +129,18 @@ export class CotizacionWorkflowService {
    * No synthetic Prospect is created. The active creator is the initial responsible. */
   async createDirect(actor: Actor, raw: Record<string, unknown>) {
     permission(actor, 'cotizaciones.write');
-    assertQuoteFields(raw, ['formalApplicantId', 'operationContext', 'idempotencyKey', 'confirm']);
+    assertQuoteFields(raw, ['formalApplicantId', 'provisionalApplicantName', 'operationContext', 'idempotencyKey', 'confirm']);
     if (raw.confirm !== true) failQuote(400, 'COT001_CONFIRM_REQUIRED', 'Confirma la creación de la cotización.');
     const key = quoteKey(raw.idempotencyKey);
     const applicantId = raw.formalApplicantId == null || raw.formalApplicantId === '' ? null : raw.formalApplicantId;
     if (applicantId !== null && (typeof applicantId !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(applicantId))) failQuote(400, 'COT001_APPLICANT_INVALID', 'Selecciona un compareciente válido.');
+    const rawName = raw.provisionalApplicantName;
+    if (rawName != null && (typeof rawName !== 'string' || rawName.length > 200 || /[\u0000-\u001f\u007f]/.test(rawName))) failQuote(400, 'COT001_PROVISIONAL_NAME_INVALID', 'El nombre provisional debe ser texto de hasta 200 caracteres.');
+    const provisionalApplicantName = trim(rawName, 200);
+    if (applicantId && provisionalApplicantName) failQuote(400, 'COT001_APPLICANT_AMBIGUOUS', 'Selecciona un compareciente o escribe un nombre provisional, no ambos.');
     if (raw.operationContext !== undefined && (typeof raw.operationContext !== 'string' || raw.operationContext.length > 4000)) failQuote(400, 'COT001_CONTEXT_INVALID', 'El contexto debe ser texto de máximo 4000 caracteres.');
     const context = trim(raw.operationContext);
-    const hash = quoteHash({ actor: actor.id, formalApplicantId: applicantId, operationContext: context, origin: 'DIRECT' });
+    const hash = quoteHash({ actor: actor.id, formalApplicantId: applicantId, operationContext: context, origin: 'DIRECT', ...(provisionalApplicantName ? { provisionalApplicantName } : {}) });
     return this.prisma.$transaction(async (tx) => {
       await this.lock(tx, actor.organizationId, `create:${actor.id}:${key}`);
       const membership = await tx.organizationMembership.findFirst({ where: {
@@ -162,6 +166,7 @@ export class CotizacionWorkflowService {
         organization_id: actor.organizationId, user_id: actor.id, prospecto_id: null,
         numero_cotizacion: folio, estado: 'BORRADOR', contexto_operacion: context || null,
         solicitante_formal_id: applicantId as string | null,
+        cliente_provisional_nombre: provisionalApplicantName || null,
       } });
       await initializeQuoteContractInTransaction(tx, actor, quote, { effectiveAt: now, idempotencyKey: key, direct: { payloadHash: hash } });
       return { ...(await this.quote(tx, actor, quote.id)), idempotent: false };
@@ -294,18 +299,19 @@ export class CotizacionWorkflowService {
           failQuote(400, 'COT001_ACT_CONFIRMATION_MISMATCH', 'Confirma exactamente los actos vigentes de esta cotización.');
         }
         const formalApplicantId = trim(raw.formalApplicantId, 64);
-        if (!formalApplicantId) failQuote(400, 'COT001_FORMAL_APPLICANT_REQUIRED', 'Selecciona un compareciente existente como solicitante formal.');
-        const applicant = await tx.compareciente.findFirst({ where: { id: formalApplicantId, organization_id: actor.organizationId, archived_at: null, estatus: 'ACTIVO' }, select: { id: true, nombre_busqueda: true } });
-        if (!applicant) failQuote(400, 'COT001_FORMAL_APPLICANT_INVALID', 'El solicitante formal no existe o no pertenece a tu organización.');
+        if (formalApplicantId && formalApplicantId !== quote.solicitante_formal_id) permission(actor, 'comparecientes.read');
+        if (formalApplicantId && !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(formalApplicantId)) failQuote(400, 'COT001_FORMAL_APPLICANT_INVALID', 'Selecciona un compareciente válido.');
+        const applicant = formalApplicantId ? await tx.compareciente.findFirst({ where: { id: formalApplicantId, organization_id: actor.organizationId, archived_at: null, estatus: 'ACTIVO' }, select: { id: true, nombre_busqueda: true } }) : quote.solicitante_formal;
+        if (formalApplicantId && !applicant) failQuote(400, 'COT001_FORMAL_APPLICANT_INVALID', 'El solicitante formal no existe o no pertenece a tu organización.');
         const snapshot = await createQuoteOperationalSnapshotInTransaction(tx, {
           organizationId: actor.organizationId, quoteId: id, actorId: actor.id,
           reason: 'aceptación del cliente',
         });
         quoteVersionId = snapshot.id;
         await tx.cotizacionActo.updateMany({ where: { organization_id: actor.organizationId, cotizacion_id: id, id: { in: confirmedActIds } }, data: { confirmed_at: effectiveAt, confirmed_by_id: actor.id } });
-        await tx.cotizacion.update({ where: { id, organization_id: actor.organizationId }, data: { solicitante_formal_id: applicant!.id } });
+        if (applicant && applicant.id !== quote.solicitante_formal_id) await tx.cotizacion.update({ where: { id, organization_id: actor.organizationId }, data: { solicitante_formal_id: applicant.id } });
         evidence = { confirmation: 'Aceptación confirmada por el actor', immutableOperationalSnapshot: snapshot.id,
-          confirmedActIds, formalApplicantId: applicant!.id, formalApplicantName: applicant!.nombre_busqueda };
+          confirmedActIds, formalApplicantId: applicant?.id ?? null, formalApplicantName: applicant?.nombre_busqueda ?? null };
       }
       const event = await recordQuoteTransitionInTransaction(tx, {
         actor, quote, action, next, changesStage, effectiveAt, recordedAt, key, hash, evidence,

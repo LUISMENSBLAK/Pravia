@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mrzCheckDigit, readIneMrz, readInePrintedValidity, readPassportMrz } from './machineReadableIdentity';
+import { mrzCheckDigit, readIneMrz, readInePrintedIssue, readInePrintedValidity, readPassportMrz } from './machineReadableIdentity';
 
 const first = 'P<MEXFICTICIA<<PERSONA<<<<<<<<<<<<<<<<<<<<<<'.padEnd(44,'<');
 const folio = 'Z12345678';
@@ -31,5 +31,9 @@ describe('Lectura mecánica de documentos sin corrección de caracteres', () => 
     expect(readInePrintedValidity('AÑO DE REGISTRO 1999\nVIGENCIA\n2026 – 2036')).toMatchObject({year:'2036'});
     expect(readInePrintedValidity('AÑO DE REGISTRO 2026 – 2036')).toBeUndefined();
     expect(readInePrintedValidity('VIGENCIA 2026 - 2036\nVIGENCIA 2025 - 2035')).toBeUndefined();
+  });
+  it('sólo propone año de expedición con rótulo explícito y no lo confunde con registro o vigencia', () => {
+    expect(readInePrintedIssue('AÑO DE REGISTRO 1999\nAÑO DE EMISIÓN: 2026\nVIGENCIA 2026 - 2036')).toMatchObject({ year: '2026' });
+    for (const text of ['AÑO DE REGISTRO 2026', 'VIGENCIA 2026 - 2036', 'EMISIÓN 2026\nEXPEDICIÓN 2025', 'FECHA DE EXPEDICIÓN 2026-03-10']) expect(readInePrintedIssue(text)).toBeUndefined();
   });
 });

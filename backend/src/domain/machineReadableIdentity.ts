@@ -73,3 +73,10 @@ export function readInePrintedValidity(text: string) {
   if (expiry.size !== 1) return undefined;
   return { year: valid[0][2], fragmento: valid[0][0].replace(/\s+/g,' ') };
 }
+
+export function readInePrintedIssue(text: string) {
+  const plain = text.toUpperCase().normalize('NFD').replace(/\p{M}/gu, '');
+  const rows = [...plain.matchAll(/\b(?:(?:ANO|FECHA)\s+DE\s+)?(?:EMISION|EXPEDICION)\s*[:.]?\s*((?:19|20)\d{2})(?!\d|\s*[-–—/]\s*\d)/g)];
+  const years = new Set(rows.map(row => row[1]));
+  return years.size === 1 ? { year: rows[0][1], fragmento: rows[0][0].replace(/\s+/g, ' ') } : undefined;
+}

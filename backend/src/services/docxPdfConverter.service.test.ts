@@ -36,7 +36,7 @@ describe('DOCX→PDF private converter', () => {
     const parsed = await PDFDocument.load(pdf);
     expect(parsed.getPageCount()).toBeGreaterThan(0);
     expect(pdf.length).toBeGreaterThan(1_000);
-  });
+  }, 30_000);
 
   it.skipIf(!process.env.PRAVIA_DOC_CONVERTER_BIN)('informa con código estable si el ejecutable no está disponible', async () => {
     const previous = process.env.PRAVIA_DOC_CONVERTER_BIN;

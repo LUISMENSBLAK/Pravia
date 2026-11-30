@@ -3,6 +3,7 @@ import path from 'node:path';
 import { PDFParse } from 'pdf-parse';
 import { createWorker } from 'tesseract.js';
 import { FISCAL_UPLOAD_MAX_BYTES } from '../config/uploadLimits';
+import { resolveLiteralSatRegime, satPersonTypeFromRfc, SAT_FISCAL_REGIME_SOURCE } from '../domain/satFiscalRegimes';
 
 export type FiscalDocumentFile = { buffer: Buffer; originalname: string; mimetype: string; size: number };
 export class FiscalExtractionError extends Error {
@@ -63,7 +64,8 @@ export function parseFiscalCsfText(raw: string) {
       fecha_inicio: match[4], fecha_fin: match[5] || null }];
   });
   const regimenesDocumentales = regimeSection.split('\n').map((line) => line.trim())
-    .filter((line) => /^R[eé]gimen\s+(?!Fecha\b)/i.test(line) && !/^R[eé]gimen\s+Fiscal\s*:/i.test(line))
+    .filter((line) => !/^R[eé]gimen\s+(?:Fecha\b|Fiscal\s*:)/i.test(line)
+      && (/^R[eé]gimen\s+/i.test(line) || /^[^\d].+?\s+\d{2}\/\d{2}\/\d{4}(?:\s+\d{2}\/\d{2}\/\d{4})?$/u.test(line)))
     .map((line) => {
       const dates = [...line.matchAll(/\b\d{2}\/\d{2}\/\d{4}\b/g)].map((match) => match[0]);
       return { descripcion: line.replace(/\s+\d{2}\/\d{2}\/\d{4}(?:\s+\d{2}\/\d{2}\/\d{4})?\s*$/, '').trim(),
@@ -164,7 +166,12 @@ export class FiscalDocumentExtractionService {
         descripcion: activity.descripcion, page: pageFor(activity.descripcion),
       })),
     };
-    return { ...parsed, source, sha256: createHash('sha256').update(file.buffer).digest('hex'),
+    const regimenesDocumentales = parsed.regimenes_documentales.map((item, index) => {
+      const resolved = resolveLiteralSatRegime({ literal: item.descripcion, personType: satPersonTypeFromRfc(parsed.rfc), starts: item.fecha_inicio, ends: item.fecha_fin });
+      return { ...item, pagina: source_pages.regimenes_documentales[index]?.page ?? null,
+        match: resolved.match, candidates: resolved.candidates, status: resolved.status, catalog_date: resolved.date };
+    });
+    return { ...parsed, regimenes_documentales: regimenesDocumentales, catalog_source: SAT_FISCAL_REGIME_SOURCE, source, sha256: createHash('sha256').update(file.buffer).digest('hex'),
       source_pages, requiresReview: true, filename: file.originalname, size_bytes: file.size };
   }
 }

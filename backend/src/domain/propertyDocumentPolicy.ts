@@ -1,9 +1,10 @@
 import { isAbsentDocumentValue } from './documentExtraction';
 import { normalizeDocumentText } from './partyDocumentPolicy';
 
-export type PropertyDocumentKind = 'ANTECEDENTE' | 'PREDIAL' | 'CNA' | 'AVALUO' | 'PREAVALUO';
+export type PropertyDocumentKind = 'ANTECEDENTE' | 'PREDIAL' | 'CNA' | 'CLG' | 'AVALUO' | 'PREAVALUO';
 export function propertyDocumentKind(label: string): PropertyDocumentKind | undefined {
   const text = normalizeDocumentText(label);
+  if (/\b(?:CLG|CERTIFICADO (?:DE )?LIBERTAD (?:DE )?GRAVAMEN(?:ES)?)\b/.test(text)) return 'CLG';
   if (/\b(?:PRE ?AVALUO)\b/.test(text)) return 'PREAVALUO';
   if (/\b(?:CNAP?|(?:CERTIFICADO|CONSTANCIA|CARTA) (?:DE )?(?:NO )?ADEUDO (?:DE )?PREDIAL)\b/.test(text)) return 'CNA';
   if (/\b(?:PREDIAL)\b/.test(text)) return 'PREDIAL';
@@ -18,7 +19,7 @@ export const propertyDocumentRules: Record<string, PropertyDocumentKind[]> = {
   ubicacion_texto: ['ANTECEDENTE', 'PREDIAL', 'CNA', 'AVALUO'],
   ...Object.fromEntries(['calle', 'numero_exterior', 'numero_interior', 'colonia', 'localidad', 'municipio', 'estado', 'codigo_postal', 'pais'].map(key => [key, address])),
   clave_catastral: registry, cuenta_predial: registry,
-  folio_real: ['ANTECEDENTE'], datos_registrales: ['ANTECEDENTE'], descripcion: ['ANTECEDENTE'], regimen: ['ANTECEDENTE'], colindancias: ['ANTECEDENTE'],
+  folio_real: ['CLG', 'ANTECEDENTE'], datos_registrales: ['CLG', 'ANTECEDENTE'], descripcion: ['ANTECEDENTE'], regimen: ['ANTECEDENTE'], colindancias: ['ANTECEDENTE'],
   superficie_terreno_m2: measures, superficie_construccion_m2: measures,
   superficie_construccion_comercial_m2: ['AVALUO', 'PREDIAL', 'ANTECEDENTE'],
   valor_catastral: ['PREDIAL'], valor_avaluo: ['AVALUO', 'PREAVALUO'],

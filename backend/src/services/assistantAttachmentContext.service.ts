@@ -1,18 +1,18 @@
 import type { Request } from 'express';
 import { Prisma } from '@prisma/client';
-import path from 'path';
-import JSZip from 'jszip';
 import { serializeAssistantDocumentContext } from '../domain/assistantDocumentContext';
 import { assistantImageForAnalysis } from './assistantImage.service';
 import prisma from '../config/prisma';
 import { assistantConversationService } from './assistantConversation.service';
 import { extraerMultiplesDocumentos, type AIUsageMetrics, type DocumentExtractionResult } from './openaiDocument.service';
+import { CHAT_DOCUMENT_EXTRACTION_REVISION, chatDocumentReuseKey, DocumentarySourceError, verifyDocumentaryBytes } from '../domain/documentarySource';
+import { readDocumentAnalysisZip } from './documentAnalysisZip';
 
 type AuthUser = NonNullable<Request['user']>;
 
 function storedExtraction(result: DocumentExtractionResult, metadata?: Record<string, unknown>) {
   return {
-    schema_version: 'PRAVIA_CHAT_DOCUMENT_V3',
+    schema_version: CHAT_DOCUMENT_EXTRACTION_REVISION,
     proveedor: result.proveedor,
     modelo: result.modelo,
     resumen_ejecutivo: result.resumen_ejecutivo,
@@ -44,42 +44,15 @@ function contextFromExtraction(name: string, extraction: any) {
     })),
     alertas: (Array.isArray(extraction?.alertas) ? extraction.alertas : []).slice(0, 20).map((value: unknown) => String(value).slice(0, 300)),
     errores: (Array.isArray(extraction?.errores) ? extraction.errores : []).slice(0, 20).map((value: any) => ({ archivo: String(value.nombre || '').slice(0,180), aviso: String(value.error || 'Lectura incompleta').slice(0,300) })),
-    trazabilidad: extraction?.trazabilidad || undefined,
+    trazabilidad: extraction?.trazabilidad ? { source: extraction.trazabilidad.source, extracted_at: extraction.trazabilidad.extracted_at,
+      original_checksum_verified: extraction.trazabilidad.original_checksum_verified } : undefined,
   };
 }
 
-const ZIP_ENTRY_LIMIT = 10;
-const ZIP_UNCOMPRESSED_LIMIT = 20 * 1024 * 1024;
-const ZIP_MIME: Record<string, string> = {
-  '.pdf': 'application/pdf', '.doc': 'application/msword',
-  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-  '.xml': 'application/xml',
-};
-
 async function documentsFromZip(buffer: Buffer, attachmentId: string) {
-  const archive = await JSZip.loadAsync(buffer, { checkCRC32: true });
-  const entries = Object.values(archive.files)
-    .filter((entry) => !entry.dir && !entry.name.startsWith('/') && !entry.name.split('/').includes('..'))
-    .filter((entry) => Boolean(ZIP_MIME[path.extname(entry.name).toLowerCase()]))
-    .slice(0, ZIP_ENTRY_LIMIT);
-  if (!entries.length) throw new Error('El ZIP no contiene documentos compatibles para extracción.');
-  const result = [];
-  let total = 0;
-  for (const [index, entry] of entries.entries()) {
-    const content = await entry.async('nodebuffer');
-    total += content.length;
-    if (total > ZIP_UNCOMPRESSED_LIMIT) throw new Error('El contenido descomprimido supera el límite seguro de 20 MB.');
-    const extension = path.extname(entry.name).toLowerCase();
-    result.push({
-      buffer: content,
-      mimeType: ZIP_MIME[extension],
-      tipoDocumento: 'ADJUNTO_ZIP_CONVERSACION',
-      documentoId: `${attachmentId}:${index + 1}`,
-      nombreOriginal: path.basename(entry.name).slice(0, 180),
-    });
-  }
-  return result;
+  const entries = await readDocumentAnalysisZip(buffer);
+  return entries.map(({ buffer: content, mimeType, name }, index) => ({ buffer: content, mimeType,
+    tipoDocumento: 'ADJUNTO_ZIP_CONVERSACION', documentoId: `${attachmentId}:${index + 1}`, nombreOriginal: name }));
 }
 
 export async function prepareAssistantAttachmentContext(
@@ -95,7 +68,14 @@ export async function prepareAssistantAttachmentContext(
   const facts: Array<{ field: string; value: string; confidence?: string; attachmentId: string }> = [];
 
   for (const attachmentId of ids) {
-    const { attachment, buffer } = await assistantConversationService.attachmentBuffer(user, conversationId, attachmentId);
+    let acquired: Awaited<ReturnType<typeof assistantConversationService.attachmentBuffer>>;
+    try { acquired = await assistantConversationService.attachmentBuffer(user, conversationId, attachmentId); }
+    catch (error) {
+      if (!(error instanceof DocumentarySourceError)) throw error;
+      contexts.push({ estado: 'NO_PROCESADO', aviso: `${error.message} No infieras datos de este archivo.` });
+      continue;
+    }
+    const { attachment, buffer } = acquired;
     if (attachment.mime_type.startsWith('audio/')) {
       contexts.push({
         archivo: attachment.original_name,
@@ -105,8 +85,12 @@ export async function prepareAssistantAttachmentContext(
       continue;
     }
 
+    const evidence = acquired.evidence || verifyDocumentaryBytes(buffer, {});
+    const reuseKey = chatDocumentReuseKey({ organizationId: user.organizationId, conversationId, attachmentId: attachment.id,
+      documentId: attachment.documento_id || null, sha256: evidence.sha256, mime: attachment.mime_type, name: attachment.original_name,
+      source: attachment.source || null });
     let extraction = attachment.extraction as any;
-    if (!extraction || extraction.schema_version !== 'PRAVIA_CHAT_DOCUMENT_V3') {
+    if (!extraction || extraction.schema_version !== CHAT_DOCUMENT_EXTRACTION_REVISION || extraction.trazabilidad?.reuse_key !== reuseKey) {
       try {
         const documents = attachment.mime_type === 'application/zip'
           ? await documentsFromZip(buffer, attachment.id)
@@ -133,11 +117,14 @@ export async function prepareAssistantAttachmentContext(
           extracted_at: new Date().toISOString(),
           requested_by: user.id,
           organization_id: user.organizationId,
+          reuse_key: reuseKey,
+          source_sha256: evidence.sha256,
+          original_checksum_verified: evidence.originalChecksumVerified,
           files_analyzed: documents.map((item) => item.nombreOriginal),
           derivatives: analysisDocuments.filter((item, index) => item.mimeType !== documents[index].mimeType).map(item => ({ source: item.nombreOriginal, analysis_mime: item.mimeType, original_preserved: true })),
         });
         if (!result.errores?.length) await prisma.assistantAttachment.update({
-          where: { id: attachment.id },
+          where: { id: attachment.id, organization_id: user.organizationId, conversation_id: conversationId, archived_at: null },
           data: { extraction: extraction as Prisma.InputJsonValue },
         });
       } catch (error: any) {

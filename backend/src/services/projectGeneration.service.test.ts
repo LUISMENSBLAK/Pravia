@@ -383,6 +383,19 @@ describe('EXP-010 · motor DOCX sobre machote real', () => {
     expect(values['notaria.nombre']).toBe('[PENDIENTE: NOTARIA NOMBRE]');
   });
 
+  it('el borrador determinista deja pendientes sujetos no unívocos y no toma valores enviados en la petición', () => {
+    const data = { numero_pravia: 'EXP-QA', descripcion: ' ', cliente_alias: 'Cliente autorizado', actos: [],
+      comparecientes: ['Persona QA A', 'Persona QA B'].map((nombre_busqueda) => ({ caracter: { nombre: 'Comprador' }, compareciente: { nombre_busqueda } })),
+      predios: [{ predio: { clave_catastral: '0001', superficie_construccion_m2: 15 } }, { predio: { clave_catastral: '0002', superficie_terreno_m2: 20 } }],
+    };
+    const values = buildProjectTemplateData(data, { 'expediente.cliente': 'Alterar cliente' }, true);
+    expect(values).toMatchObject({
+      'expediente.cliente': 'Cliente autorizado', 'expediente.descripcion': '[PENDIENTE: EXPEDIENTE DESCRIPCION]',
+      'comprador.nombre': '[PENDIENTE: COMPRADOR NOMBRE]', 'inmueble.clave_catastral': '[PENDIENTE: INMUEBLE CLAVE CATASTRAL]',
+    });
+    expect(buildProjectTemplateData({ ...data, predios: data.predios.slice(0, 1) }, {}, true)['inmueble.superficie']).toBe('[PENDIENTE: INMUEBLE SUPERFICIE]');
+  });
+
   it('expone variantes formales explícitas sin convertir RFC, folios u otros identificadores', () => {
     expect(formatNotarialAmount('1234.50')).toEqual({
       numeric: '1,234.50',

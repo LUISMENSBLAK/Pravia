@@ -1,0 +1,2 @@
+# Keep the official FEP schema byte-for-byte; its fingerprint is part of the adapter contract.
+backend/assets/compliance/fep.xsd -text whitespace=-blank-at-eol

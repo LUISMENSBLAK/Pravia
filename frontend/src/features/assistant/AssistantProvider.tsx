@@ -38,7 +38,7 @@ type AssistantContextValue = {
   transitionAlert(id: string, action: 'ACKNOWLEDGE' | 'SNOOZE' | 'RESOLVE'): Promise<void>;
 };
 
-type Submission = { prompt: string; conversationId: string; clientMessageId: string; attachmentIds: string[]; history: Array<{ role: 'user' | 'assistant'; content: string }>; context: AssistantContext };
+type Submission = { prompt: string; conversationId: string; clientMessageId: string; attemptId?: string; attachmentIds: string[]; history: Array<{ role: 'user' | 'assistant'; content: string }>; context: AssistantContext };
 const AssistantContextStore = createContext<AssistantContextValue | null>(null);
 
 function mapConversationMessages(detail: AssistantConversationDetail): AssistantMessage[] {
@@ -109,7 +109,7 @@ export function AssistantProvider({ children, service = assistantService }: Prop
     setProcessLabel(reply.processLabel); setConfirmation(reply.confirmation ?? null); setCollection(reply.collection ?? null);
     const nextStatus = reply.confirmation ? 'confirmation-required' : reply.status;
     setStatus(nextStatus); if (reply.conversationId) { activeConversationIdRef.current = reply.conversationId; setActiveConversationId(reply.conversationId); }
-    if (reply.message) setMessages((current) => [...current, { id: reply.messageId || messageId(), role: 'assistant', content: reply.message!, timestamp: now(),
+    if (reply.message) setMessages((current) => reply.messageId && current.some(item => item.id === reply.messageId) ? current : [...current, { id: reply.messageId || messageId(), role: 'assistant', content: reply.message!, timestamp: now(),
       ...(reply.sources?.length ? { sources: reply.sources } : {}), ...(reply.confirmation ? { confirmation: reply.confirmation } : {}) }]);
     if (reply.refresh) notifyAssistantDataChange(reply.refresh);
     if (nextStatus === 'success') { if (successTimer.current) window.clearTimeout(successTimer.current); const epoch = conversationSelectionEpoch.current; successTimer.current = window.setTimeout(() => { if (epoch === conversationSelectionEpoch.current) setStatus('idle'); }, 2200); }
@@ -181,10 +181,11 @@ export function AssistantProvider({ children, service = assistantService }: Prop
   }, []);
 
   const closeAssistant = useCallback(() => {
-    setOpen(false); setHistoryOpen(false); setRecording(false); activeRequest.current?.abort(); activeRequest.current = null;
-    if (status === 'thinking' || status === 'processing') setStatus('idle');
+    // Hiding the drawer (including navigation from a result) is not a chat
+    // switch. Keep its in-flight reply and persist it in that conversation.
+    setOpen(false); setHistoryOpen(false); setRecording(false);
     window.setTimeout(() => { const target = lastActivator.current; if (target?.isConnected) target.focus(); else document.querySelector<HTMLElement>('button[aria-label="Abrir PRAVIA IA"]')?.focus(); }, 0);
-  }, [status]);
+  }, []);
 
   const ensureConversation = useCallback(async () => {
     if (selectingConversation.current) throw new DOMException('Conversation still loading', 'AbortError');
@@ -216,10 +217,17 @@ export function AssistantProvider({ children, service = assistantService }: Prop
     }
     setStatus('thinking'); const controller = new AbortController(); activeRequest.current?.abort(); activeRequest.current = controller;
     try { const reply = await service.sendMessage({ message: submission.prompt, context: submission.context, suggestionId: selectedSuggestion?.id, conversationId: submission.conversationId,
-        clientMessageId: submission.clientMessageId, attachmentIds: submission.attachmentIds, history: submission.history }, controller.signal);
+        clientMessageId: submission.clientMessageId, attemptId: submission.attemptId, attachmentIds: submission.attachmentIds, history: submission.history }, controller.signal);
       if (controller.signal.aborted || epoch !== conversationSelectionEpoch.current || activeConversationIdRef.current !== submission.conversationId) return;
+      if (reply.status !== 'error') lastSubmission.current = undefined;
       setPendingAttachments([]); applyReply(reply); void loadConversations('ACTIVE'); }
-    catch (error) { if (controller.signal.aborted || epoch !== conversationSelectionEpoch.current || error instanceof DOMException && error.name === 'AbortError') return; setStatus('error'); setErrorMessage('No pude completar esa consulta.'); }
+    catch (error) {
+      if (controller.signal.aborted || epoch !== conversationSelectionEpoch.current || error instanceof DOMException && error.name === 'AbortError') return;
+      const payload = error instanceof ApiError ? error.payload as { retryAttemptId?: unknown; code?: string } | undefined : undefined;
+      if (typeof payload?.retryAttemptId === 'string') lastSubmission.current = { ...submission, attemptId: payload.retryAttemptId };
+      setStatus('error');
+      setErrorMessage(payload?.code === 'AI_REQUEST_IN_PROGRESS' ? 'La consulta anterior sigue en proceso. Espera un momento y vuelve a intentar en este chat.' : 'No pude completar esa consulta. Tu conversación se conserva.');
+    }
     finally { if (activeRequest.current === controller) activeRequest.current = null; }
   }, [applyReply, loadConversations, pendingAttachments, selectedSuggestion?.id, service]);
 
@@ -231,10 +239,15 @@ export function AssistantProvider({ children, service = assistantService }: Prop
         attachmentIds: pendingAttachments.map((item) => item.id), history: messages.slice(-8).map(({ role, content }) => ({ role, content })),
         context: { ...context, ...(projectDraft.current ? { projectDraft: projectDraft.current } : {}) } };
       lastSubmission.current = submission; await performSubmission(submission, true); }
-    catch { if (epoch === conversationSelectionEpoch.current) { setStatus('error'); setErrorMessage('No pude preparar la conversación.'); } }
+    catch { if (epoch === conversationSelectionEpoch.current) { lastSubmission.current = undefined; setDraft(prompt); setStatus('error'); setErrorMessage('No pude preparar la conversación. El mensaje sigue en el cuadro de texto.'); } }
   }, [context, draft, ensureConversation, messages, pendingAttachments, performSubmission, status]);
 
-  const retry = useCallback(async () => { if (lastSubmission.current) await performSubmission(lastSubmission.current, false); }, [performSubmission]);
+  const retry = useCallback(async () => {
+    if (activeRequest.current || selectingConversation.current) return;
+    const failed = lastSubmission.current;
+    if (failed && failed.conversationId === activeConversationIdRef.current) await performSubmission(failed, false);
+    else if (draft.trim()) await sendMessage();
+  }, [draft, performSubmission, sendMessage]);
   const newConversation = useCallback(() => {
     selectingConversation.current = false;
     activeRequest.current?.abort();
@@ -323,8 +336,8 @@ export function AssistantProvider({ children, service = assistantService }: Prop
   const transitionAlert = useCallback(async (id: string, action: 'ACKNOWLEDGE' | 'SNOOZE' | 'RESOLVE') => {
     if (!service.transitionAlert) return;
     const snoozedUntil = action === 'SNOOZE' ? new Date(Date.now() + 60 * 60 * 1000).toISOString() : undefined;
-    await service.transitionAlert(id, action, snoozedUntil);
-    setAlerts((current) => current.filter((item) => item.id !== id));
+    try { await service.transitionAlert(id, action, snoozedUntil); setAlerts((current) => current.filter((item) => item.id !== id)); }
+    catch { /* Keep the alert visible when the server did not save the change. */ }
   }, [service]);
 
   const value = useMemo<AssistantContextValue>(() => ({ isOpen, viewState: isOpen ? status : 'closed', status, context, messages, suggestion, selectedSuggestion, draft,

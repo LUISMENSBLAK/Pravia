@@ -19,13 +19,57 @@ const qaPdfText = (storageKey: string, fallback: string) => process.env.PDFTOTEX
   : fallback;
 if (enabled) {
   const parsed = new URL(qaUrl);
-  if (parsed.hostname !== '127.0.0.1' || parsed.port !== '55439' || parsed.pathname !== '/postgres' || parsed.searchParams.get('schema') !== 'pravia_os' ||
+  const isolatedTarget = (parsed.port === '55439' && parsed.pathname === '/postgres')
+    || (parsed.port === '55536' && parsed.pathname === '/pravia_release_qa');
+  if (parsed.hostname !== '127.0.0.1' || !isolatedTarget || parsed.searchParams.get('schema') !== 'pravia_os' ||
       process.env.STORAGE_MODE !== 'local' || process.env.PRAVIA_DATABASE_MODE !== 'local') {
     throw new Error('Prefactura PDF integration requires the isolated local PostgreSQL and Storage QA environment.');
   }
 }
 
 describe.runIf(enabled)('prefactura PDF física · PostgreSQL + Storage local aislados', () => {
+  it('conserva el régimen literal y sólo lo persiste como clave SAT tras confirmación', async () => {
+    const db = new PrismaClient({ datasources: { db: { url: qaUrl } } });
+    try {
+      const suffix = randomUUID();
+      const user = await db.user.create({ data: { email: `regimen-qa-${suffix}@pravia.test`, password_hash: 'LOCAL_QA_NO_LOGIN', nombre: 'QA', apellido: 'Régimen', rol: 'DIRECCION' } });
+      const org = await db.organization.create({ data: { name: `QA régimen ${suffix}` } });
+      await db.organizationMembership.create({ data: { organization_id: org.id, user_id: user.id, rol: 'DIRECCION' } });
+      await db.tenantEntitlement.create({ data: { organization_id: org.id, included_storage_bytes: 1024n * 1024n,
+        total_storage_capacity_bytes: 1024n * 1024n } });
+      await db.tenantStorageUsage.create({ data: { organization_id: org.id } });
+      const permissions = ['finanzas.write', 'documentos.write', 'documentos.read'];
+      const actor = { id: user.id, organizationId: org.id, rol: 'DIRECCION' as const, permissions };
+      const asActor = <T>(work: () => T) => runWithActorContext({ userId: user.id, organizationId: org.id,
+        membershipId: 'QA', sessionId: 'QA', role: 'DIRECCION', permissions, scope: 'GLOBAL' }, work);
+      const pdf = await PDFDocument.create();
+      const font = await pdf.embedFont(StandardFonts.Helvetica);
+      const page = pdf.addPage([612, 792]);
+      ['CONSTANCIA DE SITUACION FISCAL SINTETICA SIN VALIDEZ', 'RFC: QAFA010101QA1', 'Nombre completo: PERSONA FISICA SINTETICA',
+        'Codigo Postal: 63735', 'Regimenes:', 'Regimen Simplificado de Confianza 01/01/2024', 'Obligaciones:']
+        .forEach((line, index) => page.drawText(line, { x: 32, y: 740 - index * 30, size: 13, font }));
+      const buffer = Buffer.from(await pdf.save());
+      const file = { buffer, originalname: 'CSF_REGIMEN_LITERAL_QA.pdf', mimetype: 'application/pdf', size: buffer.length };
+      const sha = createHash('sha256').update(buffer).digest('hex');
+      const service = new FinanceFiscalService(db);
+      const input = { rfc: 'QAFA010101QA1', razon_social: 'PERSONA FISICA SINTETICA', codigo_postal: '63735',
+        regimen_fiscal: '626', regimenes_fiscales: [{ clave: '626' }], csf_sha256: sha };
+      await expect(asActor(() => service.createSupplier(actor, input, undefined, file)))
+        .rejects.toMatchObject({ code: 'CFDI_CSF_REVIEW_REQUIRED' });
+      await expect(asActor(() => service.createSupplier(actor, { ...input, csf_reviewed: true, regimenes_fiscales: [] }, undefined, file)))
+        .rejects.toMatchObject({ code: 'CFDI_CSF_REGIMES_INCOMPLETE' });
+      expect(await db.proveedorFiscal.count({ where: { organization_id: org.id } })).toBe(0);
+      const saved = (await asActor(() => service.createSupplier(actor, { ...input, csf_reviewed: true }, undefined, file))).supplier;
+      const reloaded = await db.proveedorFiscal.findUniqueOrThrow({ where: { id: saved.id } });
+      expect(reloaded.regimenes_fiscales).toMatchObject([{ clave: '626' }]);
+      expect(reloaded.csf_extraction).toMatchObject({ sha256: sha, confirmation_status: 'CONFIRMED', confirmed: { regimen_fiscal: '626' },
+        detected: { regimenes_fiscales: [], regimenes_documentales: [{ clave: null, pagina: 1, match: { clave: '626' } }] } });
+      const stored = await db.documento.findUniqueOrThrow({ where: { id: reloaded.csf_documento_id! } });
+      expect(stored.checksum_sha256).toBe(sha);
+      expect(await asActor(() => downloadFile(stored.storage_key))).toEqual(buffer);
+    } finally { await db.$disconnect(); }
+  }, 60_000);
+
   it('crea borrador, conserva v1/v2, bytes/SHA, idempotencia y aislamiento', async () => {
     const db = new PrismaClient({ datasources: { db: { url: qaUrl } } });
     const service = new FinanceFiscalService(db);

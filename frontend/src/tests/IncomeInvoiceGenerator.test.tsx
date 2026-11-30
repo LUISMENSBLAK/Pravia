@@ -10,8 +10,10 @@ vi.mock('../features/finance/finance.service', () => ({ financeService: {
   createFiscalDraft: vi.fn(), updateFiscalDraft: vi.fn(), deleteFiscalDraft: vi.fn(), extractCsf: vi.fn(),
   confirmFiscalReceiver: vi.fn(),
   prefacturaVersions: vi.fn(), prefacturaVersionUrl: vi.fn(), generatePrefactura: vi.fn(),
+  stampSandboxDraft: vi.fn(), fiscalFileUrl: vi.fn(),
 } }));
 vi.mock('../features/comparecientes/comparecientes.service', () => ({ comparecientesService: { uploadDocument: vi.fn() } }));
+vi.mock('../features/auth/AuthProvider', () => ({ useAuth: () => ({ user: { permissions: ['finanzas.validate', 'documentos.write'] } }) }));
 
 const context = {
   income: { id: 'income-1', expediente_id: 'exp-1', concepto_contexto: 'Honorarios', estado: 'PENDIENTE',
@@ -46,6 +48,32 @@ describe('Generador contextual de prefacturas', () => {
         {clave:'MXN',descripcion:'Peso Mexicano'},{clave:'USD',descripcion:'Dólar americano'},{clave:'CAD',descripcion:'Dólar Canadiense'},
       ]});
     vi.mocked(financeService.prefacturaVersions).mockResolvedValue({ draft_id: 'draft-1', internal_folio: 'FAC-BOR-000001', versions: [] });
+  });
+
+  it.each(['TIMBRADO_SANDBOX', 'RECUPERAR_SANDBOX'])('mantiene el mismo registro después de que Facturama cambia el estado a %s', async (estado) => {
+    const draft = { id: 'draft-1', estado: 'DRAFT', total: '1000.00', internal_folio: 'FAC-BOR-000001',
+      entidad_fiscal_id: 'entity-1', emisor_rfc: 'TQA990101QA1', receptor_rfc: 'URE180429TM6', updated_at: '2026-11-30T13:00:00Z' };
+    vi.mocked(financeService.fiscalStatus).mockResolvedValue({ configured: true, environment: 'SANDBOX',
+      sandboxStampingEnabled: true, sandboxIssuerRfcs: [draft.emisor_rfc] } as never);
+    vi.mocked(financeService.fiscalIncomeContext).mockResolvedValueOnce({ ...context, documents: [draft] } as never)
+      .mockResolvedValue({ ...context, documents: [{ ...draft, estado }] } as never);
+    if (estado === 'TIMBRADO_SANDBOX') vi.mocked(financeService.stampSandboxDraft).mockResolvedValueOnce({} as never);
+    else vi.mocked(financeService.stampSandboxDraft).mockRejectedValueOnce(new Error('Falta el CSD del emisor.'));
+    render(<IncomeInvoiceGenerator incomeId="income-1" onClose={vi.fn()} onChanged={vi.fn()}/>);
+    const dialog = await screen.findByRole('dialog', { name: 'Generar factura CFDI' });
+    fireEvent.click(await within(dialog).findByRole('checkbox', { name: /confirmo que es una prueba/i }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Timbrar PRUEBA sandbox' }));
+    if (estado === 'TIMBRADO_SANDBOX') {
+      expect(await within(dialog).findByRole('button', { name: 'Ver PDF de prueba' })).toBeInTheDocument();
+      expect(within(dialog).getByRole('button', { name: 'Descargar XML de Facturama' })).toBeInTheDocument();
+    } else {
+      expect(await within(dialog).findByRole('button', { name: 'Recuperar prueba guardada' })).toBeInTheDocument();
+      expect(within(dialog).getByRole('alert')).toHaveTextContent('Falta el CSD del emisor.');
+    }
+    expect(within(dialog).getByLabelText('Continuar prefactura')).toHaveValue(draft.id);
+    expect(within(dialog).queryByText(/Sin UUID fiscal/)).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole('button', { name: 'Guardar cambios' })).not.toBeInTheDocument();
+    expect(financeService.stampSandboxDraft).toHaveBeenCalledTimes(1);
   });
 
   it('bloquea doble clic inmediato y conserva la clave idempotente al reintentar un error', async () => {

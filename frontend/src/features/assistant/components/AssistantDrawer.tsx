@@ -29,6 +29,14 @@ export function AssistantDrawer() {
   const audioChunksRef = useRef<Blob[]>([]);
   const [viewer, setViewer] = useState<{ source: AssistantSource; url?: string; loading?: boolean; error?: string }>();
   const [dragging, setDragging] = useState(false);
+  const [alertsCollapsed, setAlertsCollapsed] = useState(() => {
+    try { return sessionStorage.getItem('pravia.assistant.alerts-collapsed') === '1'; } catch { return false; }
+  });
+  const toggleAlerts = () => {
+    const next = !alertsCollapsed;
+    setAlertsCollapsed(next);
+    try { sessionStorage.setItem('pravia.assistant.alerts-collapsed', next ? '1' : '0'); } catch { /* The current view still works. */ }
+  };
   const uploadQueue = useRef(false);
 
   useEffect(() => {
@@ -160,11 +168,11 @@ export function AssistantDrawer() {
         </section>
 
         {(assistant.alertsLoading || assistant.alerts.length > 0) && <section className={styles.actionCenter} aria-label="Centro de acción de PRAVIA IA">
-          <header><div><BellRing size={16}/><span><strong>Centro de acción</strong><small>Alertas operativas verificables</small></span></div>{assistant.alertsLoading && <LoaderCircle className={styles.spinner} size={15}/>}</header>
-          {assistant.alerts.map((alert) => <article key={alert.id} data-severity={alert.severity}>
+          <header><div><BellRing size={16}/><span><strong>Centro de acción</strong><small>{assistant.alerts.length} pendientes</small></span></div>{assistant.alertsLoading && <LoaderCircle className={styles.spinner} size={15}/>}<button type="button" className={styles.alertsToggle} aria-expanded={!alertsCollapsed} aria-controls="pravia-assistant-alert-list" onClick={toggleAlerts}>{alertsCollapsed ? 'Mostrar pendientes' : 'Ocultar pendientes'}</button></header>
+          <div id="pravia-assistant-alert-list" hidden={alertsCollapsed}>{assistant.alerts.map((alert) => <article key={alert.id} data-severity={alert.severity}>
             <span><strong>{alert.title}</strong>{alert.body && <small>{alert.body}</small>}</span>
             <div>{alert.href && <a href={alert.href}>Revisar</a>}<button type="button" onClick={() => void assistant.transitionAlert(alert.id, 'ACKNOWLEDGE')}>Entendido</button><button type="button" aria-label={`Posponer ${alert.title}`} onClick={() => void assistant.transitionAlert(alert.id, 'SNOOZE')}><Clock3 size={13}/></button></div>
-          </article>)}
+          </article>)}</div>
         </section>}
 
         <div className={styles.conversation} role="log" aria-live="polite" aria-label="Conversación con PRAVIA IA">
@@ -172,7 +180,7 @@ export function AssistantDrawer() {
             {message.role === 'assistant' && <span className={styles.messageAuthor}>PRAVIA IA</span>}
             {message.role === 'assistant' ? <AssistantMarkdown content={message.content} /> : <p>{message.content}</p>}
             {!!message.attachments?.length && <div className={styles.messageAttachments}>{message.attachments.map((item) => <span key={item.id}><Paperclip size={12}/>{item.original_name}</span>)}</div>}
-            <AssistantSources sources={message.sources} onOpenDocument={(source) => void openDocument(source)} />
+            <AssistantSources sources={message.sources} onOpenDocument={(source) => void openDocument(source)} onNavigate={assistant.closeAssistant} />
           </article>)}
 
           {assistant.status === 'thinking' && <div className={styles.activity} role="status"><AssistantOwl status="thinking" compact /><div><LoaderCircle size={15} className={styles.spinner} /><span>Revisando la información…</span></div></div>}

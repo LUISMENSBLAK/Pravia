@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { SAT_CFDI_CATALOG_SOURCE, SAT_CFDI_USES, SAT_FISCAL_REGIMES, mapLiteralSatRegime, satCfdiUse,
-  satCfdiUseCompatible, satRegime } from './satFiscalRegimes';
+  resolveLiteralSatRegime, satCfdiUseCompatible, satPersonTypeFromRfc, satRegime } from './satFiscalRegimes';
 
 describe('catálogo fiscal verificado para alta de emisor', () => {
   it('mapea una denominación literal exacta sin inventar una clave impresa', () => {
@@ -32,5 +32,22 @@ describe('catálogo fiscal verificado para alta de emisor', () => {
     expect(satCfdiUseCompatible('G03', '605', 'FISICA')).toBe(false);
     expect(satCfdiUseCompatible('G03', '601', 'FISICA')).toBe(false);
     expect(satCfdiUseCompatible('G03', '601', 'MORAL', '2021-12-31')).toBe(false);
+  });
+  it('sólo propone una coincidencia exacta vigente y del tipo de persona comprobado', () => {
+    const literal = '  Régimen de Sueldos y Salarios e Ingresos Asimilados a Salarios  ';
+    const input = { literal, date: '2026-11-30', personType: 'FISICA' as const, starts: '01/01/2024' };
+    expect(resolveLiteralSatRegime(input)).toMatchObject({ status: 'PROPUESTO', match: { clave: '605' } });
+    expect(resolveLiteralSatRegime({ ...input, personType: 'MORAL' })).toMatchObject({ status: 'TIPO_PERSONA_INCOMPATIBLE', match: null });
+    expect(resolveLiteralSatRegime({ ...input, personType: null })).toMatchObject({ status: 'TIPO_PERSONA_PENDIENTE', match: null });
+    expect(resolveLiteralSatRegime({ ...input, literal: 'Sueldos y Salarios' })).toMatchObject({ status: 'SIN_CORRESPONDENCIA', match: null });
+    expect(resolveLiteralSatRegime({ ...input, ends: '30/01/2026' })).toMatchObject({ status: 'NO_VIGENTE', match: null });
+    expect(resolveLiteralSatRegime({ ...input, starts: '31/02/2026' })).toMatchObject({ status: 'FECHA_NO_VERIFICABLE', match: null });
+    expect(satPersonTypeFromRfc('XEXX010101000')).toBeNull();
+  });
+  it('mantiene candidatas ambiguas separadas de la clave propuesta', () => {
+    const entry = SAT_FISCAL_REGIMES.find(item => item.clave === '605')!;
+    expect(resolveLiteralSatRegime({ literal: entry.descripcion, personType: 'FISICA', date: '2026-11-30' }, [entry, { ...entry, clave: '999' }])).toMatchObject({
+      status: 'AMBIGUO', match: null, candidates: [{ clave: '605' }, { clave: '999' }],
+    });
   });
 });

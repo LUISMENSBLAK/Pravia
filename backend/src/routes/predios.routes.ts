@@ -1,6 +1,6 @@
 import express from 'express';
 import {
-  applyPredioProposal, createPredio, getPredio, getPredioDocumentoUrl, listPredios, proposePredioFromDocument,
+  advancePredioPdfIndex, applyPredioProposal, createPredio, getPredio, getPredioDocumentoUrl, getPredioPdfIndex, listPredios, proposePredioFromDocument,
   importPredioExpedienteDocument, listPredioExpedienteDocuments, unlinkPredioDocumento, updatePredio, updatePredioDocumento, uploadPredioDocumento, uploadPredioDocumentoMulter,
 } from '../controllers/predios.controller';
 import { requirePermission } from '../middleware/auth.middleware';
@@ -15,6 +15,8 @@ router.post('/:id/documentos', requirePermission('documentos.write'), requirePre
 router.get('/:id/documentos/:documentoId/url', requirePermission('documentos.read'), requirePredioObjectAccess, getPredioDocumentoUrl);
 router.patch('/:id/documentos/vinculos/:linkId', requirePermission('documentos.write'), requirePredioObjectAccess, updatePredioDocumento);
 router.post('/:id/documentos/:documentoId/desvincular', requirePermission('documentos.unlink'), requirePredioObjectAccess, unlinkPredioDocumento);
+router.get('/:id/documentos/:documentoId/indice', requirePermission('documentos.read'), requirePredioObjectAccess, getPredioPdfIndex);
+router.post('/:id/documentos/:documentoId/indice', requirePermission('documentos.read'), requirePermission('ia.execute'), requirePredioObjectAccess, advancePredioPdfIndex);
 router.get('/:id/expedientes/:expedienteId/documentos', requirePermission('documentos.read'), requirePredioObjectAccess, listPredioExpedienteDocuments);
 router.post('/:id/expedientes/:expedienteId/documentos/importar', requirePermission('documentos.write'), requirePredioObjectAccess, importPredioExpedienteDocument);
 router.post('/:id/extracciones/preview', requirePermission('documentos.read'), requirePermission('ia.execute'), requirePredioObjectAccess, proposePredioFromDocument);

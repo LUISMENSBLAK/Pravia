@@ -1,7 +1,7 @@
 import { Prisma, type PrismaClient } from '@prisma/client';
 import type { Request } from 'express';
 import { cotizacionObjectWhere, cotizacionReadWhere, prospectoObjectWhere, prospectoReadWhere, predioObjectWhere } from './objectAccess.service';
-import { effectiveQuotePropertyValues, quotePropertyValuesPayload, type QuotePropertyRecord } from '../domain/quotePropertyValues';
+import { effectiveQuotePropertyValues, quotePropertyValuesPayload, readQuotePropertySimulation, type QuotePropertyRecord } from '../domain/quotePropertyValues';
 
 type Actor = NonNullable<Request['user']>;
 export type CommercialPropertyKind = 'cotizacion' | 'prospecto';
@@ -44,9 +44,11 @@ export class CommercialPropertyService {
       : this.db.prospecto.findFirst({where:{id,...prospectoObjectWhere(actor)},select:{id:true}}));
     const canWrite = Boolean(writable && actor.permissions.includes(kind === 'cotizacion' ? 'cotizaciones.write' : 'prospectos.write') && !frozen(kind, record.etapa_contractual ?? record.estado));
     const manual: QuotePropertyRecord = kind === 'cotizacion' ? record as QuotePropertyRecord : {};
-    const effective = effectiveQuotePropertyValues({ ...manual, predio_principal: property });
+    const simulation = property && 'valores_simulacion_predio' in record ? readQuotePropertySimulation(record.valores_simulacion_predio) : {};
+    const effective = effectiveQuotePropertyValues({ ...manual, predio_principal: property, valores_simulacion_predio: simulation });
     return { property, source: property ? 'PREDIO_MASTER' : 'MANUAL', expected_updated_at: record.updated_at,
       values: { ...quotePropertyValuesPayload(effective), appraisalValue: effective.valor_avaluo == null ? null : String(effective.valor_avaluo) },
+      simulation: { operationValue: simulation.valor_operacion ?? null, cadastralValue: simulation.valor_catastral ?? null, appraisalValue: simulation.valor_avaluo ?? null },
       capabilities: { canWrite, canCreateProperty: canWrite && actor.permissions.includes('expedientes.read') && actor.permissions.includes('expedientes.write'), canOpenProperty: actor.permissions.includes('expedientes.read') } };
   }
   async options(actor: Actor, kind: CommercialPropertyKind, id: string, search: string) {
@@ -82,7 +84,7 @@ export class CommercialPropertyService {
         if(!Number.isSafeInteger(raw.expected_property_version)||property!.version!==raw.expected_property_version) fail(409,'PROPERTY_SOURCE_STALE','La ficha del inmueble cambió. Vuelve a seleccionarla y revisa sus valores.');
       }
       const data={predio_principal_id:raw.predio_id as string|null,updated_at:new Date(Math.max(Date.now(),current.updated_at.getTime()+1))};
-      if(kind==='cotizacion') await tx.cotizacion.update({where:{id},data});
+      if(kind==='cotizacion') await tx.cotizacion.update({where:{id},data:{...data,...(current.predio_principal_id !== data.predio_principal_id ? { valores_simulacion_predio: Prisma.DbNull } : {})}});
       else await tx.prospecto.update({where:{id},data});
       await tx.auditLog.create({data:{organization_id:actor.organizationId,user_id:actor.id,session_id:actor.sessionId,
         accion:'COMMERCIAL_PROPERTY_SELECTED',entidad:kind==='cotizacion'?'Cotizacion':'Prospecto',entidad_id:id,

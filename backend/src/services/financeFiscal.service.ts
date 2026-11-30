@@ -11,7 +11,7 @@ import { renderClientPrefacturaDocx, validateFiscalLogoImage, ClientInvoiceTempl
 import { convertDocxToPdf } from './docxPdfConverter.service';
 import { formatNotarialAmount } from './projectGeneration.service';
 import { FiscalDocumentExtractionService, FiscalExtractionError } from './fiscalDocumentExtraction.service';
-import { SAT_CFDI_USES, SAT_FISCAL_REGIMES, SAT_FISCAL_REGIME_SOURCE, mapLiteralSatRegime, satCfdiUse, satCfdiUseCompatible, satRegime } from '../domain/satFiscalRegimes';
+import { SAT_CFDI_USES, SAT_FISCAL_REGIMES, SAT_FISCAL_REGIME_SOURCE, resolveLiteralSatRegime, satCfdiUse, satCfdiUseCompatible, satMexicoDate, satPersonTypeFromRfc, satRegime } from '../domain/satFiscalRegimes';
 import { SAT_COMPROBANTE_CATALOG_SOURCE, SAT_ENABLED_CURRENCIES, SAT_EXPORT_CODES, SAT_PAYMENT_FORMS, satEnabledCurrency, satExportCode, satPaymentForm } from '../domain/satCfdiComprobanteCatalog';
 
 type Database = PrismaClient;
@@ -62,6 +62,19 @@ function fiscalRegimeCodes(value: unknown, fallback: string): string[] {
   if (!Array.isArray(value)) return fallback ? [fallback] : [];
   return value.flatMap((item) => item && typeof item === 'object' && !Array.isArray(item)
     ? [clean((item as Record<string, unknown>).clave)] : []).filter((code) => /^\d{3}$/.test(code));
+}
+
+function supportedDocumentaryRegimes(extraction: unknown, fiscalRfc: string, date = satMexicoDate()) {
+  const data = extraction && typeof extraction === 'object' ? extraction as Record<string, unknown> : null;
+  const personType = satPersonTypeFromRfc(fiscalRfc);
+  if (!data || !personType || (data.rfc && upper(data.rfc) !== fiscalRfc)) return [];
+  const printed = fiscalRegimeCodes(data.regimenes_fiscales, '').filter(code => satRegime(code, date)?.tiposPersona.includes(personType));
+  const literal = (Array.isArray(data.regimenes_documentales) ? data.regimenes_documentales : []).flatMap(row => {
+    if (!row || typeof row !== 'object') return [];
+    const { match } = resolveLiteralSatRegime({ literal: clean(row.descripcion), personType, date, starts: clean(row.fecha_inicio), ends: clean(row.fecha_fin) });
+    return match ? [match.clave] : [];
+  });
+  return [...new Set([...printed, ...literal])];
 }
 
 export function validateUseCfdi(useCode: string, receiverRegime: string, receiverRfc: string) {
@@ -319,8 +332,9 @@ export class FinanceFiscalService {
     const sandbox = this.provider.configured && this.provider.id === 'FACTURAMA_SANDBOX';
     return { configured: this.provider.configured, provider: this.provider.configured ? this.provider.id : null, cfdiEnabled: this.provider.configured,
       environment: sandbox ? 'SANDBOX' : 'DISABLED', sandboxStampingEnabled: sandbox,
+      ...(sandbox && this.provider.sandboxIssuerRfcs ? { sandboxIssuerRfcs: this.provider.sandboxIssuerRfcs } : {}),
       manualUploadEnabled: true, localDraftsEnabled: true, realStampingVerified: false,
-      message: sandbox ? 'Facturama sandbox local: sólo RFC públicos de prueba. Sin validez fiscal; timbrado productivo deshabilitado.' : this.provider.configured ? 'Proveedor configurado; requiere certificación externa antes de habilitarse en producción.' : 'PAC no configurado. Borradores y carga manual XML/PDF permanecen disponibles.' };
+      message: sandbox ? 'Facturama sandbox local: emisores autorizados y receptor sintético. Sin validez fiscal; timbrado productivo deshabilitado.' : this.provider.configured ? 'Proveedor configurado; requiere certificación externa antes de habilitarse en producción.' : 'Timbrado real deshabilitado: se requiere una cuenta Facturama de producción habilitada para la API y el CSD del RFC emisor registrado en el PAC. El sandbox no emite CFDI válidos. Puedes guardar la prefactura o importar un CFDI timbrado en otro sistema.' };
   }
 
   fiscalRegimes() {
@@ -379,10 +393,7 @@ export class FinanceFiscalService {
     const buffer = await downloadFile(document.storage_key);
     const result = await new FiscalDocumentExtractionService().extract({ buffer, originalname: document.nombre_original,
       mimetype: document.mime_type, size: buffer.length });
-    const mapped = result.regimenes_documentales.map((item) => ({ ...item,
-      match: mapLiteralSatRegime(item.descripcion) }));
-    const extracted = { ...result, regimenes_documentales: mapped,
-      catalog_source: SAT_FISCAL_REGIME_SOURCE };
+    const extracted = { ...result, catalog_source: SAT_FISCAL_REGIME_SOURCE };
     await this.db.$transaction(async (tx) => {
       await tx.documento.update({ where: { id: document.id }, data: { datos_extraidos: extracted as unknown as Prisma.InputJsonValue } });
       await audit(tx, actor, 'EXTRACT_FISCAL_ENTITY_CSF', 'Documento', document.id,
@@ -486,10 +497,7 @@ export class FinanceFiscalService {
         !Array.isArray(document.datos_extraidos) ? document.datos_extraidos as Record<string, unknown> : null;
       if (document && !extraction && manualReason.length < 20) throw new FinanceFiscalError(422, 'CFDI_CSF_EXTRACTION_REQUIRED',
         'El archivo está guardado, pero falta extraerlo. Reintenta la extracción o justifica la revisión manual.');
-      const numericDetected = Array.isArray(extraction?.regimenes_fiscales) ? extraction.regimenes_fiscales as Array<{ clave?: string }> : [];
-      const literalDetected = Array.isArray(extraction?.regimenes_documentales) ? extraction.regimenes_documentales as Array<{ descripcion?: string }> : [];
-      const mappedCodes = new Set([...numericDetected.map((item) => item.clave || ''),
-        ...literalDetected.map((item) => mapLiteralSatRegime(item.descripcion || '')?.clave || '')].filter(Boolean));
+      const mappedCodes = new Set(supportedDocumentaryRegimes(extraction, fiscalRfc));
       if (document && mappedCodes.size && [...mappedCodes].some((code) => !requestedCodes.includes(code))) {
         throw new FinanceFiscalError(422, 'CFDI_CSF_REGIMES_INCOMPLETE', 'Confirma todos los regímenes identificados en la constancia.');
       }
@@ -609,10 +617,7 @@ export class FinanceFiscalService {
       const extraction = document.datos_extraidos && typeof document.datos_extraidos === 'object' &&
         !Array.isArray(document.datos_extraidos) ? document.datos_extraidos as Record<string, unknown> : null;
       if (!extraction && reason.length < 20) throw new FinanceFiscalError(422, 'CFDI_CSF_EXTRACTION_REQUIRED', 'Extrae la CSF o justifica la revisión manual.');
-      const numeric = Array.isArray(extraction?.regimenes_fiscales) ? extraction.regimenes_fiscales as Array<{ clave?: string }> : [];
-      const literal = Array.isArray(extraction?.regimenes_documentales) ? extraction.regimenes_documentales as Array<{ descripcion?: string }> : [];
-      const mapped = new Set([...numeric.map((item) => item.clave || ''),
-        ...literal.map((item) => mapLiteralSatRegime(item.descripcion || '')?.clave || '')].filter(Boolean));
+      const mapped = new Set(supportedDocumentaryRegimes(extraction, fiscalRfc));
       if ([...mapped].some((code) => !codes.includes(code))) throw new FinanceFiscalError(422, 'CFDI_CSF_REGIMES_INCOMPLETE', 'Confirma todos los regímenes detectados.');
       const corrected = extraction ? (['rfc', 'razon_social', 'codigo_postal'] as const).filter((field) =>
         extraction[field] && upper(extraction[field]) !== upper(field === 'rfc' ? fiscalRfc : field === 'razon_social' ? name : cp)) : [];
@@ -819,15 +824,15 @@ export class FinanceFiscalService {
     if (inputRegimes.length > 20 || inputRegimes.some((item) => !item || !/^\d{3}$/.test(clean(item.clave)))) {
       throw new FinanceFiscalError(400, 'CFDI_REGIMES_INVALID', 'Confirma cada régimen fiscal con una clave de tres dígitos.');
     }
-    if (csfExtraction && inputRegimes.some((item) =>
-      !csfExtraction.regimenes_fiscales.some((detected) => detected.clave === clean(item.clave)))) {
+    const documentedCodes = supportedDocumentaryRegimes(csfExtraction, supplierRfc);
+    const suppliedCodes = [...new Set(inputRegimes.map((item) => clean(item.clave)))];
+    if (csfExtraction && suppliedCodes.some((code) => !documentedCodes.includes(code))) {
       throw new FinanceFiscalError(422, 'CFDI_CSF_REGIME_UNVERIFIED',
         'La clave fiscal no figura en la constancia extraída. Revísala con el catálogo oficial antes de registrar el proveedor.');
     }
-    const confirmedRegimes = [...inputRegimes.map((item) => ({ clave: clean(item.clave), descripcion: clean(item.descripcion) }))];
-    for (const detected of csfExtraction?.regimenes_fiscales || []) {
-      if (!confirmedRegimes.some((item) => item.clave === detected.clave)) confirmedRegimes.push(detected);
-    }
+    if (csfExtraction && documentedCodes.some((code) => !suppliedCodes.includes(code))) throw new FinanceFiscalError(422,
+      'CFDI_CSF_REGIMES_INCOMPLETE', 'Confirma todos los regímenes vigentes y comprobables de la constancia.');
+    const confirmedRegimes = suppliedCodes.map((clave) => ({ clave, descripcion: satRegime(clave, satMexicoDate())?.descripcion || '' }));
     if (csfFile && (!confirmedRegimes.length || !confirmedRegimes.some((item) => item.clave === clean(input.regimen_fiscal)))) {
       throw new FinanceFiscalError(400, 'CFDI_REGIME_SELECTION_INVALID', 'Selecciona un régimen confirmado sin descartar los demás detectados.');
     }
@@ -835,8 +840,7 @@ export class FinanceFiscalService {
       codigo_postal: postalCode(input.codigo_postal, true), regimen_fiscal: clean(input.regimen_fiscal), regimenes_fiscales: confirmedRegimes };
     const correctedFields: string[] = csfExtraction ? (['rfc', 'razon_social', 'codigo_postal'] as const).filter((field) =>
       csfExtraction[field] && upper(csfExtraction[field]) !== upper(confirmed[field])) : [];
-    if (csfExtraction && csfExtraction.regimenes_fiscales.length &&
-      !csfExtraction.regimenes_fiscales.some((item) => item.clave === confirmed.regimen_fiscal)) correctedFields.push('regimen_fiscal');
+    if (csfExtraction && documentedCodes.length && !documentedCodes.includes(confirmed.regimen_fiscal)) correctedFields.push('regimen_fiscal');
     const csfDocumentId = clean(input.csf_documento_id);
     if (csfFile && csfDocumentId) throw new FinanceFiscalError(400, 'CFDI_CSF_SOURCE_AMBIGUOUS', 'Selecciona una sola constancia fiscal.');
     if (csfDocumentId) {
@@ -941,7 +945,7 @@ export class FinanceFiscalService {
     }
     const linked = await tx.documentoCfdi.findMany({
       where: { organization_id: actor.organizationId, ingreso_reportado_id: incomeId, ...(excludeDraftId ? { id: { not: excludeDraftId } } : {}) },
-      select: { id: true, estado: true, total: true, subtotal: true, impuestos_trasladados: true, impuestos_retenidos: true,
+      select: { id: true, estado: true, internal_folio: true, total: true, subtotal: true, impuestos_trasladados: true, impuestos_retenidos: true,
         receptor_compareciente_id: true, receptor_rfc: true, receptor_nombre: true,
         receptor_regimen: true, entidad_fiscal_id: true,
         metodo_pago: true, forma_pago: true, uso_cfdi: true, moneda: true, draft_payload: true, created_at: true, updated_at: true, emisor_rfc: true },
@@ -1027,9 +1031,9 @@ export class FinanceFiscalService {
       actualExtraction = await new FiscalDocumentExtractionService().extract({ buffer: bytes,
         originalname: link.documento.nombre_original, mimetype: link.documento.mime_type || 'application/octet-stream',
         size: bytes.length });
-      for (const found of actualExtraction.regimenes_fiscales) {
-        if (!regimes.some((item) => item.clave === found.clave)) regimes.push(found);
-      }
+      const codesToReview = supportedDocumentaryRegimes(actualExtraction, fiscalRfc);
+      if (codesToReview.some(code => !regimes.some(item => item.clave === code))) throw new FinanceFiscalError(422,
+        'CFDI_CSF_REGIMES_INCOMPLETE', 'Revisa y confirma todos los regímenes vigentes de la constancia; no se aplicaron automáticamente.');
     }
     const cp = postalCode(input.codigo_postal)!;
     return this.db.$transaction(async (tx) => {
@@ -1081,8 +1085,7 @@ export class FinanceFiscalService {
       } : previousLineage?.detected || null;
       const baseline = detected && typeof detected === 'object' && !Array.isArray(detected)
         ? detected as Record<string, unknown> : null;
-      const baselineRegimes = baseline?.regimenes_fiscales;
-      const detectedCodes = fiscalRegimeCodes(baselineRegimes, '');
+      const detectedCodes = supportedDocumentaryRegimes(baseline, fiscalRfc);
       const correctedFields = [
         baseline?.rfc && baseline.rfc !== fiscalRfc ? 'rfc' : null,
         baseline?.razon_social && baseline.razon_social !== fiscalName ? 'razon_social' : null,
@@ -1099,6 +1102,7 @@ export class FinanceFiscalService {
         confirmation_status: correctedFields.length ? 'CORRECTED' : 'CONFIRMED',
         provenance: actualExtraction?.provenance || previousLineage?.provenance || null,
         source_pages: actualExtraction?.source_pages || previousLineage?.source_pages || null,
+        catalog_source: SAT_FISCAL_REGIME_SOURCE,
         confirmed_by_id: actor.id, confirmed_at: new Date().toISOString(),
       };
       const profile = await tx.comparecienteFiscalProfile.upsert({ where: {
@@ -1689,7 +1693,7 @@ export class FinanceFiscalService {
     }
     const row = await this.db.documentoCfdi.findFirst({ where: { id: cfdiId, organization_id: actor.organizationId } });
     if (!row) throw new FinanceFiscalError(404, 'CFDI_NOT_FOUND', 'Documento fiscal no encontrado.');
-    if (!this.provider.configured) throw new FinanceFiscalError(503, 'CFDI_PROVIDER_NOT_CONFIGURED', 'El PAC no está configurado; no se generó timbrado ni UUID.');
+    if (!this.provider.configured) throw new FinanceFiscalError(503, 'CFDI_PROVIDER_NOT_CONFIGURED', this.providerStatus().message);
     try {
       return await this.provider.stamp({ version: '4.0', tipo: row.tipo as 'I', emisorRfc: row.emisor_rfc, receptorRfc: row.receptor_rfc, total: row.total.toFixed(2), metodoPago: row.metodo_pago as 'PUE' | 'PPD' | null });
     } catch (error) {

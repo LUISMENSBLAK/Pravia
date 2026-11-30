@@ -36,7 +36,7 @@ export function QuoteDetailPage() {
   const [delivery, setDelivery] = useState<'NOTARIA' | 'CLIENTE' | null>(null);
   const [contractAction, setContractAction] = useState<ContractDialogAction | null>(null);
   const [acceptanceResume, setAcceptanceResume] = useState<QuoteAcceptanceResume | null>(null);
-  const [convert, setConvert] = useState(false);
+  const [convert, setConvert] = useState(() => new URLSearchParams(location.search).get('convertir') === '1');
   const [viewer, setViewer] = useState<{ document: QuoteDocument; url?: string; loading?: boolean; error?: string; source?: boolean } | null>(null);
   const canWrite = Boolean(user?.permissions?.includes('cotizaciones.write') && quote &&
     (['DIRECCION', 'ADMINISTRACION'].includes(user.role ?? '') || quote.user_id === user.id ||
@@ -223,7 +223,7 @@ export function QuoteDetailPage() {
 
     {delivery && <RegisterDeliveryDialog quote={quote} target={delivery} onClose={() => setDelivery(null)} onDone={() => { setDelivery(null); void load(); notify(canonical && quote.workflow?.stage === 'ENVIADA_CLIENTE' ? 'Reenvío registrado sin cambiar el primer envío.' : 'Envío registrado con evidencia.'); }} />}
     {contractAction && <QuoteContractActionDialog quote={quote} action={contractAction} resume={contractAction === 'ACEPTAR' ? acceptanceResume : null} onClose={() => { setContractAction(null); setAcceptanceResume(null); }} onDone={() => { const completed = contractAction; setContractAction(null); setAcceptanceResume(null); setStatus('loading'); void load(); notify(completed === 'ACEPTAR' ? 'Aceptación registrada.' : completed === 'SUSPENDER' ? 'Cotización suspendida.' : 'Acción registrada.'); }} />}
-    {convert && <ConvertQuoteDialog quote={quote} onClose={() => setConvert(false)} onDone={(result) => { setConvert(false); notify(result.idempotent ? 'La cotización ya tenía expediente.' : 'Expediente creado correctamente.'); navigate(`/expedientes/${result.id}`); }} />}
+    {convert && canConvert && !quote.expediente && <ConvertQuoteDialog quote={quote} onClose={() => { setConvert(false); if (new URLSearchParams(location.search).has('convertir')) navigate(location.pathname, { replace: true }); }} onDone={(result) => { setConvert(false); notify(result.idempotent ? 'La cotización ya tenía expediente.' : 'Expediente creado correctamente.'); navigate(`/expedientes/${result.id}`); }} />}
     {viewer && <DocumentViewer open name={viewer.document.nombre_original} mimeType={viewer.document.mime_type} url={viewer.url} loading={viewer.loading} error={viewer.error} onClose={closeViewer} onDownload={() => void (viewer.source ? downloadSource(viewer.document) : download(viewer.document))} />}
     <div className={`${styles.toast} ${toast ? styles.toastVisible : ''}`} role="status" aria-live="polite">{toast}</div>
   </div>;

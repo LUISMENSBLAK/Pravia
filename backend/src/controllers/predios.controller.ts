@@ -42,6 +42,7 @@ export const updatePredio = async (req: Request, res: Response) => {
 export const uploadPredioDocumento = async (req: Request, res: Response) => {
   let storageKey: string | null = null;
   let documentId: string | null = null;
+  let linked = false;
   try {
     const user = actor(req);
     await service.get(user, req.params.id);
@@ -56,14 +57,16 @@ export const uploadPredioDocumento = async (req: Request, res: Response) => {
     const document = await prisma.documento.create({ data: {
       organization_id: user.organizationId, nombre_original: file.originalname, nombre_interno: storageKey, storage_key: storageKey,
       tipo: String(req.body.tipo || 'DOCUMENTO_INMUEBLE').slice(0, 120), categoria: 'OTROS', mime_type: canonicalMime, size_bytes: file.size,
+      checksum_sha256: crypto.createHash('sha256').update(file.buffer).digest('hex'),
       observaciones: String(req.body.observaciones || '').trim() || null, subido_por_id: user.id,
     } });
     documentId = document.id;
     await service.addDocument(user, req.params.id, document.id, req.body.tipo || 'DOCUMENTO_INMUEBLE', req.body.observaciones, { vigencia: req.body.vigencia === 'HISTORICO' ? 'HISTORICO' : 'VIGENTE', principal: req.body.es_antecedente_principal === 'true' });
+    linked = true;
     return res.status(201).json({ data: await service.get(user, req.params.id) });
   } catch (error) {
-    if (documentId) await prisma.documento.deleteMany({ where: { id: documentId } }).catch(() => undefined);
-    if (storageKey) await deleteFile(storageKey).catch(() => undefined);
+    if (!linked && documentId) await prisma.documento.deleteMany({ where: { id: documentId } }).catch(() => undefined);
+    if (!linked && storageKey) await deleteFile(storageKey).catch(() => undefined);
     return respondError(res, error);
   }
 };
@@ -79,17 +82,7 @@ export const getPredioDocumentoUrl = async (req: Request, res: Response) => {
 
 export const unlinkPredioDocumento = async (req: Request, res: Response) => {
   try {
-    const user = actor(req);
-    await service.get(user, req.params.id);
-    const link = await prisma.predioDocumento.findFirst({ where: { organization_id: user.organizationId, predio_id: req.params.id, documento_id: req.params.documentoId, estatus: 'ACTIVO' } });
-    if (!link) throw new PredioError(404, 'PREDIO_DOCUMENT_NOT_FOUND', 'El documento ya no está vinculado a este inmueble.');
-    const reason = String(req.body?.reason || '').trim();
-    if (!reason) throw new PredioError(400, 'PREDIO_DOCUMENT_REASON_REQUIRED', 'Indica el motivo de la desvinculación.');
-    await prisma.$transaction([
-      prisma.predioDocumento.update({ where: { id: link.id }, data: { estatus: 'INACTIVO', inactivado_at: new Date(), inactivado_por_id: user.id, motivo_inactivacion: reason } }),
-      prisma.auditLog.create({ data: { organization_id: user.organizationId, user_id: user.id, accion: 'UNLINK_PROPERTY_DOCUMENT', entidad: 'PredioDocumento', entidad_id: link.id, valores_nuevos: { predio_id: req.params.id, documento_id: req.params.documentoId, archivo_maestro_conservado: true }, correlation_id: crypto.randomUUID(), session_id: user.sessionId } }),
-    ]);
-    return res.json({ success: true, master_document_preserved: true });
+    return res.json(await service.unlinkDocument(actor(req), req.params.id, req.params.documentoId, String(req.body?.reason || '')));
   } catch (error) { return respondError(res, error); }
 };
 
@@ -97,12 +90,25 @@ export const proposePredioFromDocument = async (req: Request, res: Response) => 
   try {
     const ids = Array.isArray(req.body?.documento_ids) ? req.body.documento_ids.map(String) : [String(req.body?.documento_id || '')];
     const idempotencyKey = String(req.header('Idempotency-Key') || req.body?.idempotency_key || '').trim();
-    return res.json({ data: await service.proposeFromDocument(actor(req), req.params.id, ids, idempotencyKey) });
+    return res.json({ data: await service.proposeFromDocument(actor(req), req.params.id, ids, idempotencyKey, req.body?.page_selection) });
   }
   catch (error) { return respondError(res, error); }
 };
 export const applyPredioProposal = async (req: Request, res: Response) => {
   try { const user = actor(req); await service.applyProposal(user, req.params.id, req.params.extraccionId, req.body || {}); return res.json({ data: await service.get(user, req.params.id) }); }
+  catch (error) { return respondError(res, error); }
+};
+
+export const getPredioPdfIndex = async (req: Request, res: Response) => {
+  try {
+    const after = req.query.after === undefined ? 0 : Number(req.query.after);
+    if (!Number.isInteger(after) || after < 0 || after > 400) throw new PredioError(400, 'PREDIO_INDEX_PAGE_INVALID', 'El cursor de resultados no es válido.');
+    return res.json({ data: await service.getPdfIndex(actor(req), req.params.id, req.params.documentoId, typeof req.query.q === 'string' ? req.query.q : '', after) });
+  } catch (error) { return respondError(res, error); }
+};
+
+export const advancePredioPdfIndex = async (req: Request, res: Response) => {
+  try { return res.json({ data: await service.advancePdfIndex(actor(req), req.params.id, req.params.documentoId, req.body?.retry_page) }); }
   catch (error) { return respondError(res, error); }
 };
 

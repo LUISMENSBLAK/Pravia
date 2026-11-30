@@ -198,6 +198,33 @@ describe('PRAVIA IA global', () => {
     expect(sendMessage.mock.calls[1][0].clientMessageId).toBe(sendMessage.mock.calls[0][0].clientMessageId);
   });
 
+  it('Ver cambios navega al registro y conserva el chat al volver a abrir', async () => {
+    const user = userEvent.setup();
+    renderAssistant(makeService({ sendMessage: vi.fn(async (): Promise<AssistantReply> => ({ status: 'success', message: 'Proyecto listo.', sources: [{ id: 'result', type: 'Resultado', label: 'Ver cambios', reference: '/expedientes/case-1#proyecto' }] })) }), <ContextProbe />);
+    await user.click(screen.getByRole('button', { name: 'Abrir PRAVIA IA' }));
+    await user.type(screen.getByLabelText('Pregúntame algo...'), 'Genera el proyecto');
+    await user.click(screen.getByRole('button', { name: 'Enviar mensaje' }));
+    await user.click(await screen.findByRole('link', { name: 'Ver cambios' }));
+    expect(screen.getByTestId('context')).toHaveTextContent('/expedientes/case-1');
+    expect(screen.queryByRole('dialog', { name: 'PRAVIA IA' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Abrir PRAVIA IA' }));
+    expect(await screen.findByText('Proyecto listo.')).toBeInTheDocument();
+  });
+
+  it('oculta pendientes sin resolverlos y mantiene la preferencia al volver a abrir el Búho', async () => {
+    const user = userEvent.setup();
+    const listAlerts = vi.fn(async () => [{ id: 'alerta', severity: 'IMPORTANT' as const, state: 'OPEN' as const, title: 'Cotejar expediente', source_type: 'QA' }]);
+    renderAssistant(makeService({ listAlerts }));
+    await user.click(screen.getByRole('button', { name: 'Abrir PRAVIA IA' }));
+    expect(await screen.findByText('Cotejar expediente')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Ocultar pendientes' }));
+    expect(screen.getByText('Cotejar expediente')).not.toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Cerrar PRAVIA IA' }));
+    await user.click(screen.getByRole('button', { name: 'Abrir PRAVIA IA' }));
+    await user.click(await screen.findByRole('button', { name: 'Mostrar pendientes' }));
+    expect(await screen.findByText('Cotejar expediente')).toBeVisible();
+  });
+
   it('muestra historial privado archivado y permite restaurarlo', async () => {
     const archived: AssistantConversation = { ...conversation, id: 'conversation-archived', title: 'Revisión de escritura', status: 'ARCHIVED', message_count: 4 };
     const listConversations = vi.fn(async (status = 'ACTIVE') => status === 'ARCHIVED' ? [archived] : []);

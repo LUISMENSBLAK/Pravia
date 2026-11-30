@@ -26,7 +26,7 @@ const quote = (overrides: Partial<Quote> = {}): Quote => ({
 });
 const list = (quotes = [quote()]): QuoteListResult => ({ data: quotes, meta: { page: 1, pageSize: 12, total: quotes.length, totalPages: 1, hasNextPage: false, hasPreviousPage: false, countsByState: { ENVIADA_CLIENTE: quotes.length }, metrics: { sent: quotes.length, accepted: 0, totalAmount: quotes.reduce((sum, item) => sum + Number(item.total_cliente || 0), 0), conversionRate: 0 } }, facets: { acts: ['Compraventa'], responsibles: [{ id: 'user-1', name: 'Andrea Ruiz' }] }, analytics: [{ key: '2026-08', label: 'ago', sentAmount: 120000, acceptedAmount: 0, sentCount: 1, acceptedCount: 0, rate: 0 }] });
 
-type MockOptions = { quotes?: Quote[]; permissions?: string[]; listResult?: QuoteListResult; failList?: boolean; convertError?: boolean };
+type MockOptions = { quotes?: Quote[]; permissions?: string[]; listResult?: QuoteListResult; failList?: boolean; convertError?: boolean; linkedProperty?: boolean };
 const mockApi = (options: MockOptions = {}) => {
   const quotes = options.quotes ?? [quote()]; const result = options.listResult ?? list(quotes);
   return vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -41,7 +41,7 @@ const mockApi = (options: MockOptions = {}) => {
     if (url.endsWith('/auth/me')) return response(session(options.permissions));
     if (/\/cotizaciones\/[^/]+\/inmueble$/.test(url)) {
       const source = quotes.find(item => url.includes(`/${item.id}/`)) ?? quotes[0];
-      return response({ data: { property: null, source: 'MANUAL', expected_updated_at: source?.updated_at,
+      return response({ data: { property: options.linkedProperty ? { id: 'prop-1', apodo: 'Terreno QA', version: 1, valor_operacion: '2000000.00', valor_catastral: '2000000.00' } : null, source: options.linkedProperty ? 'PREDIO_MASTER' : 'MANUAL', expected_updated_at: source?.updated_at,
         values: { operationValue: null, cadastralValue: null, appraisalValue: null },
         capabilities: { canWrite: (options.permissions ?? ['cotizaciones.write']).includes('cotizaciones.write'), canCreateProperty: false, canOpenProperty: false } } });
     }
@@ -123,6 +123,34 @@ describe('Cotizaciones', () => {
     expect(fetch).not.toHaveBeenCalledWith(expect.stringMatching(/\/cotizaciones$/),expect.objectContaining({method:'POST'}));
   });
 
+  it('guarda un nombre escrito en el mismo buscador sin inferir una identidad por coincidencia', async () => {
+    mockApi({ permissions: [...session().user.permissions, 'comparecientes.read'] });
+    const user = userEvent.setup();
+    render(<MemoryRouter initialEntries={['/cotizaciones']}><App /></MemoryRouter>);
+    await screen.findByText('Lista de cotizaciones');
+    await user.click(screen.getByRole('button', { name: 'Nueva cotización' }));
+    await user.type(screen.getByRole('combobox', { name: 'Cliente (opcional)' }), 'CLIENTE FORMAL');
+    await screen.findByRole('option', { name: 'CLIENTE FORMAL' });
+    await user.click(screen.getByRole('button', { name: 'Crear cotización' }));
+    const call = vi.mocked(fetch).mock.calls.find(([url, init]) => String(url).endsWith('/cotizaciones') && init?.method === 'POST');
+    expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({ formalApplicantId: null, provisionalApplicantName: 'CLIENTE FORMAL' });
+  });
+
+  it('vincula un compareciente sólo al elegir explícitamente la opción en el campo Cliente', async () => {
+    mockApi({ permissions: [...session().user.permissions, 'comparecientes.read'] });
+    const user = userEvent.setup();
+    render(<MemoryRouter initialEntries={['/cotizaciones']}><App /></MemoryRouter>);
+    await screen.findByText('Lista de cotizaciones');
+    await user.click(screen.getByRole('button', { name: 'Nueva cotización' }));
+    await user.type(screen.getByRole('combobox', { name: 'Cliente (opcional)' }), 'FORMAL');
+    await user.click(await screen.findByRole('option', { name: 'CLIENTE FORMAL' }));
+    await user.click(screen.getByRole('button', { name: 'Crear cotización' }));
+    const call = vi.mocked(fetch).mock.calls.find(([url, init]) => String(url).endsWith('/cotizaciones') && init?.method === 'POST');
+    const body = JSON.parse(String(call?.[1]?.body));
+    expect(body.formalApplicantId).toBe('party-1');
+    expect(body).not.toHaveProperty('provisionalApplicantName');
+  });
+
   it('alta con prospecto conserva el enlace de origen y no genera presupuesto prematuro', async () => {
     mockApi(); render(<MemoryRouter initialEntries={['/cotizaciones?new=1&prospecto=prospect-1']}><App /></MemoryRouter>);
     expect(await screen.findByRole('link',{name:'Ir al prospecto de origen'})).toHaveAttribute('href','/prospectos/prospect-1');
@@ -131,6 +159,22 @@ describe('Cotizaciones', () => {
 
   it('muestra una sola cotización estructurada editable y actividad real', async () => {
     mockApi(); render(<MemoryRouter initialEntries={['/cotizaciones/quote-1']}><App /></MemoryRouter>); expect(await screen.findByRole('heading', { name: 'COT-2026-001' })).toBeInTheDocument(); expect(screen.getByDisplayValue('Honorarios notariales')).toBeInTheDocument(); expect(screen.queryByText(/v1 · Vigente/i)).not.toBeInTheDocument(); expect(screen.queryByText(/Participación interna PRAVIA/i)).not.toBeInTheDocument(); expect(screen.getByText('Envío a cliente registrado')).toBeInTheDocument();
+  });
+
+  it('envía una simulación separada y deja intacta la ficha del inmueble', async () => {
+    mockApi({ linkedProperty: true });
+    const user = userEvent.setup();
+    render(<MemoryRouter initialEntries={['/cotizaciones/quote-1']}><App /></MemoryRouter>);
+    const values = await screen.findByRole('group', { name: 'Valores de simulación · opcionales' });
+    const operation = within(values).getByLabelText(/Valor de operación/);
+    const cadastral = within(values).getByLabelText(/Valor catastral/);
+    expect(operation).toHaveAttribute('placeholder', '2000000.00');
+    await user.type(operation, '2500000');
+    await user.type(cadastral, '2200000');
+    await user.click(screen.getByRole('button', { name: 'Guardar simulación' }));
+    const call = vi.mocked(fetch).mock.calls.find(([url, init]) => String(url).endsWith('/quote-1/presupuesto') && init?.method === 'PUT');
+    expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({ propertySimulation: { operationValue: '2500000', cadastralValue: '2200000', appraisalValue: null } });
+    expect(vi.mocked(fetch).mock.calls.some(([url, init]) => String(url).includes('/predios/') && init?.method === 'PATCH')).toBe(false);
   });
 
   it('muestra el avance operativo desde la etapa contractual persistida', async () => {
@@ -331,13 +375,37 @@ describe('Cotizaciones', () => {
   });
 
   it('confirma y ejecuta conversión idempotente por endpoint real', async () => {
-    const accepted = quote({ estado: 'ACEPTADA', workflow: workflow('ACEPTO_ANTICIPO', ['CONVERTIR'], 3), transiciones_permitidas: [], conversion: { eligible: true, accepted: true, approvedVersion: true, validatedAdvance: false, validatedAdvanceTotal: 0, notConverted: true, linkedProspect: true, failures: [] } }); mockApi({ quotes: [accepted] }); const user = userEvent.setup(); render(<MemoryRouter initialEntries={['/cotizaciones/quote-1']}><App /></MemoryRouter>); await screen.findByRole('heading', { name: 'COT-2026-001' }); await user.click(screen.getByRole('button', { name: 'Convertir en expediente' })); const dialog = screen.getByRole('dialog'); expect(within(dialog).getByText('Constructora Horizonte')).toBeInTheDocument(); expect(within(dialog).getByText(/sin aplicar movimientos financieros/i)).toBeInTheDocument(); const submit = within(dialog).getByRole('button', { name: 'Convertir en expediente' }); await waitFor(() => expect(within(dialog).getByLabelText('Carácter del solicitante en Compraventa')).toBeEnabled()); expect(submit).toBeDisabled(); await user.selectOptions(within(dialog).getByLabelText('Carácter del solicitante en Compraventa'), 'char-comprador'); await waitFor(() => expect(submit).toBeEnabled()); await user.click(submit); await waitFor(() => expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/cotizaciones/quote-1/convertir'), expect.objectContaining({ method: 'POST' })));
+    const accepted = quote({ solicitante_formal: { id: 'party-1', nombre_busqueda: 'Constructora Horizonte', tipo_persona: 'FISICA' }, estado: 'ACEPTADA', workflow: workflow('ACEPTO_ANTICIPO', ['CONVERTIR'], 3), transiciones_permitidas: [], conversion: { eligible: true, accepted: true, approvedVersion: true, validatedAdvance: false, validatedAdvanceTotal: 0, notConverted: true, linkedProspect: true, failures: [] } }); mockApi({ quotes: [accepted] }); const user = userEvent.setup(); render(<MemoryRouter initialEntries={['/cotizaciones/quote-1']}><App /></MemoryRouter>); await screen.findByRole('heading', { name: 'COT-2026-001' }); await user.click(screen.getByRole('button', { name: 'Convertir en expediente' })); const dialog = screen.getByRole('dialog'); expect(within(dialog).getByText('Cliente', { exact: true }).parentElement).toHaveTextContent('Constructora Horizonte'); expect(within(dialog).getByText(/sin aplicar movimientos financieros/i)).toBeInTheDocument(); const submit = within(dialog).getByRole('button', { name: 'Convertir en expediente' }); await waitFor(() => expect(within(dialog).getByLabelText('Carácter del solicitante en Compraventa')).toBeEnabled()); expect(submit).toBeDisabled(); await user.selectOptions(within(dialog).getByLabelText('Carácter del solicitante en Compraventa'), 'char-comprador'); await waitFor(() => expect(submit).toBeEnabled()); await user.click(submit); await waitFor(() => expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/cotizaciones/quote-1/convertir'), expect.objectContaining({ method: 'POST' })));
     const call = vi.mocked(fetch).mock.calls.find(([input]) => String(input).endsWith('/cotizaciones/quote-1/convertir'));
     expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({ expectedVersion: 3, confirm: true, tipo_acto_id: 'act-compraventa', abogado_id: 'user-1', solicitante_caracter_por_acto: { 'quote-act-1': 'char-comprador' } });
   });
 
+  it('exige seleccionar la ficha formal sólo al convertir una cotización con nombre libre', async () => {
+    const accepted = quote({ estado: 'ACEPTADA', cliente_provisional_nombre: 'Nombre libre QA', solicitante_formal: null,
+      workflow: workflow('ACEPTADA', ['CONVERTIR'], 3), conversion: { eligible: true, accepted: true, approvedVersion: true, validatedAdvance: false, validatedAdvanceTotal: 0, notConverted: true, linkedProspect: false, failures: [] } });
+    mockApi({ quotes: [accepted], permissions: [...session().user.permissions, 'comparecientes.read'] });
+    const user = userEvent.setup();
+    render(<MemoryRouter initialEntries={['/cotizaciones/quote-1']}><App /></MemoryRouter>);
+    await screen.findByRole('heading', { name: 'COT-2026-001' });
+    await user.click(screen.getByRole('button', { name: 'Convertir en expediente' }));
+    const dialog = screen.getByRole('dialog');
+    const submit = within(dialog).getByRole('button', { name: 'Convertir en expediente' });
+    const role = within(dialog).getByLabelText('Carácter del solicitante en Compraventa');
+    await waitFor(() => expect(role).toBeEnabled());
+    await user.selectOptions(role, 'NO_PARTICIPA');
+    expect(submit).toBeDisabled();
+    expect(within(dialog).getByText('Nombre libre QA')).toBeInTheDocument();
+    await user.type(within(dialog).getByRole('combobox', { name: 'Vincular cliente con un compareciente' }), 'FORMAL');
+    await user.click(await within(dialog).findByRole('option', { name: 'CLIENTE FORMAL' }));
+    await user.selectOptions(role, 'NO_PARTICIPA');
+    expect(submit).toBeEnabled();
+    await user.click(submit);
+    const call = vi.mocked(fetch).mock.calls.find(([input]) => String(input).endsWith('/cotizaciones/quote-1/convertir'));
+    expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({ solicitante_formal_id: 'party-1', solicitante_caracter_por_acto: { 'quote-act-1': null } });
+  });
+
   it('permite elegir explícitamente otro responsable autorizado antes de crear el expediente', async () => {
-    const accepted = quote({ estado: 'ACEPTADA', workflow: workflow('ACEPTADA', ['CONVERTIR'], 3), conversion: { eligible: true, accepted: true, approvedVersion: true, validatedAdvance: false, validatedAdvanceTotal: 0, notConverted: true, linkedProspect: true, failures: [] } });
+    const accepted = quote({ solicitante_formal: { id: 'party-1', nombre_busqueda: 'Constructora Horizonte', tipo_persona: 'FISICA' }, estado: 'ACEPTADA', workflow: workflow('ACEPTADA', ['CONVERTIR'], 3), conversion: { eligible: true, accepted: true, approvedVersion: true, validatedAdvance: false, validatedAdvanceTotal: 0, notConverted: true, linkedProspect: true, failures: [] } });
     mockApi({ quotes: [accepted] });
     const user = userEvent.setup();
     render(<MemoryRouter initialEntries={['/cotizaciones/quote-1']}><App /></MemoryRouter>);
@@ -396,7 +464,7 @@ describe('Cotizaciones', () => {
   });
 
   it('explica humanamente el conflicto de conversión duplicada', async () => {
-    const accepted = quote({ estado: 'ACEPTADA', workflow: workflow('ACEPTO_ANTICIPO', ['CONVERTIR'], 3), transiciones_permitidas: [], conversion: { eligible: true, accepted: true, approvedVersion: true, validatedAdvance: false, validatedAdvanceTotal: 0, notConverted: true, linkedProspect: true, failures: [] } }); mockApi({ quotes: [accepted], convertError: true }); const user = userEvent.setup(); render(<MemoryRouter initialEntries={['/cotizaciones/quote-1']}><App /></MemoryRouter>); await screen.findByRole('heading', { name: 'COT-2026-001' }); await user.click(screen.getByRole('button', { name: 'Convertir en expediente' })); const dialog = screen.getByRole('dialog'); const role = within(dialog).getByLabelText('Carácter del solicitante en Compraventa'); await waitFor(() => expect(role).toBeEnabled()); await user.selectOptions(role, 'NO_PARTICIPA'); await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Convertir en expediente' })).toBeEnabled()); await user.click(within(dialog).getByRole('button', { name: 'Convertir en expediente' })); expect(await screen.findByRole('alert')).toHaveTextContent('ya fue convertida');
+    const accepted = quote({ solicitante_formal: { id: 'party-1', nombre_busqueda: 'Constructora Horizonte', tipo_persona: 'FISICA' }, estado: 'ACEPTADA', workflow: workflow('ACEPTO_ANTICIPO', ['CONVERTIR'], 3), transiciones_permitidas: [], conversion: { eligible: true, accepted: true, approvedVersion: true, validatedAdvance: false, validatedAdvanceTotal: 0, notConverted: true, linkedProspect: true, failures: [] } }); mockApi({ quotes: [accepted], convertError: true }); const user = userEvent.setup(); render(<MemoryRouter initialEntries={['/cotizaciones/quote-1']}><App /></MemoryRouter>); await screen.findByRole('heading', { name: 'COT-2026-001' }); await user.click(screen.getByRole('button', { name: 'Convertir en expediente' })); const dialog = screen.getByRole('dialog'); const role = within(dialog).getByLabelText('Carácter del solicitante en Compraventa'); await waitFor(() => expect(role).toBeEnabled()); await user.selectOptions(role, 'NO_PARTICIPA'); await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Convertir en expediente' })).toBeEnabled()); await user.click(within(dialog).getByRole('button', { name: 'Convertir en expediente' })); expect(await screen.findByRole('alert')).toHaveTextContent('ya fue convertida');
     const request = vi.mocked(fetch).mock.calls.find(([input]) => String(input).endsWith('/cotizaciones/quote-1/convertir'));
     expect(JSON.parse(String(request?.[1]?.body)).solicitante_caracter_por_acto).toEqual({ 'quote-act-1': null });
   });

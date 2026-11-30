@@ -1,4 +1,4 @@
-import { apiRequest, tokenStore } from "../../services/api/client";
+import { apiBlobRequest, apiRequest, tokenStore } from "../../services/api/client";
 import { apiUrl } from "../../services/api/config";
 import type {
   ComplianceCatalogs,
@@ -9,6 +9,18 @@ import type {
   ComplianceScreeningOperation,
   H8Panel,
 } from "./compliance.types";
+
+export type H6NoticeFieldSchema = {
+  key: string;
+  label?: string;
+  required?: boolean;
+  type?: string;
+  input_type?: string;
+  max_length?: number;
+  children?: H6NoticeFieldSchema[];
+  options?: Array<string | { value: string | number; label?: string }>;
+  show_when?: { key: string; values: string[] };
+};
 
 export type BeneficialControllerEvaluation = {
   id: string;
@@ -53,8 +65,9 @@ export type H6NoticeWorkspace = {
   obligations: Array<{
     id: string; legal_obligation_key: string | null; channel_code: string | null; obligation_type_code: string | null;
     avi_state: string; freshness: "CURRENT" | "STALE"; review_needed: boolean; due_at: string | null;
-    ficheRevisions: Array<{ id: string; status: "DRAFT" | "VALIDATED"; version: number; revision_number: number; local_values: Record<string, unknown>; source_manifest: Array<Record<string, unknown>>; officialRevision?: { schema_json: { fields: Array<{ key: string; label?: string; authority: "MASTER_SOURCE" | "NOTICE_LOCAL_FIELD"; required?: boolean; path?: string; type?: string; input_type?: string; max_length?: number }> } } }>;
-    officialProducts: Array<{ id: string; documento_id: string; checksum: string; created_at: string }>;
+    ficheRevisions: Array<{ id: string; status: "DRAFT" | "VALIDATED"; version: number; revision_number: number; local_values: Record<string, unknown>; source_manifest: Array<Record<string, unknown>>; officialRevision?: { schema_json: { fields: Array<H6NoticeFieldSchema & { authority: "MASTER_SOURCE" | "NOTICE_LOCAL_FIELD"; path?: string }> } } }>;
+    officialProducts: Array<{ id: string; documento_id: string; fiche_revision_id?: string; checksum: string; created_at: string; requires_presentation_evidence?: boolean; documento?: { nombre_original: string; mime_type: string } }>;
+    presentation_evidence?: Array<{ id: string; nombre_original: string }>;
     presentations: Array<{
       id: string; kind: "NORMAL" | "COMPLEMENTARIA" | "CORRECCION"; presented_at: string; external_folio: string | null;
       previous_presentation_id: string | null;
@@ -132,6 +145,10 @@ export const complianceService = {
   h6SaveFiche: async (obligationId: string, ficheId: string, body: any) => apiRequest<{ success: boolean; data: any }>(`/cumplimiento/avisos/${encodeURIComponent(obligationId)}/fichas/${encodeURIComponent(ficheId)}`, { method: "PUT", body: JSON.stringify(body) }).then((response) => response.data),
   h6FinalizeFiche: async (obligationId: string, ficheId: string, body: any) => apiRequest<{ success: boolean; data: any }>(`/cumplimiento/avisos/${encodeURIComponent(obligationId)}/fichas/${encodeURIComponent(ficheId)}/validar`, { method: "POST", body: JSON.stringify(body) }).then((response) => response.data),
   h6GenerateProduct: async (obligationId: string, body: any) => apiRequest<{ success: boolean; data: any }>(`/cumplimiento/avisos/${encodeURIComponent(obligationId)}/productos`, { method: "POST", body: JSON.stringify(body) }).then((response) => response.data),
+  h6PreviewProduct: async (obligationId: string, productId: string, signal?: AbortSignal) =>
+    apiRequest<{ success: boolean; data: { file_name: string; checksum: string; text: string } }>(`/cumplimiento/avisos/${encodeURIComponent(obligationId)}/productos/${encodeURIComponent(productId)}/archivo?format=preview`, { signal }).then((response) => response.data),
+  h6DownloadProduct: async (obligationId: string, productId: string, signal?: AbortSignal) =>
+    apiBlobRequest(`/cumplimiento/avisos/${encodeURIComponent(obligationId)}/productos/${encodeURIComponent(productId)}/archivo`, { signal }),
   h6RegisterPresentation: async (obligationId: string, body: any) => apiRequest<{ success: boolean; data: any }>(`/cumplimiento/avisos/${encodeURIComponent(obligationId)}/presentaciones`, { method: "POST", body: JSON.stringify(body) }).then((response) => response.data),
   h6RegisterAcknowledgement: async (presentationId: string, body: any) => apiRequest<{ success: boolean; data: any }>(`/cumplimiento/avisos/presentaciones/${encodeURIComponent(presentationId)}/acuses`, { method: "POST", body: JSON.stringify(body) }).then((response) => response.data),
   h6PrepareAcknowledgementProposal: async (presentationId: string, body: any) => apiRequest<{ success: boolean; data: any }>(`/cumplimiento/avisos/presentaciones/${encodeURIComponent(presentationId)}/acuses/propuestas`, { method: "POST", body: JSON.stringify(body) }).then((response) => response.data),

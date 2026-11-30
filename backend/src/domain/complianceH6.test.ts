@@ -27,6 +27,9 @@ describe('H6 canonical domain', () => {
   it('serializa y hashea objetos sin depender del orden de propiedades', () => {
     expect(canonicalJson({ b: 2, a: 1 })).toBe(canonicalJson({ a: 1, b: 2 }));
     expect(semanticHash({ b: 2, a: 1 })).toBe(semanticHash({ a: 1, b: 2 }));
+    const sourceDate = { fecha: new Date('2026-11-30T00:00:00Z') };
+    expect(semanticHash(sourceDate)).toBe(semanticHash({ fecha: '2026-11-30T00:00:00.000Z' }));
+    expect(semanticHash(sourceDate)).not.toBe(semanticHash({ fecha: new Date('2026-11-29T00:00:00Z') }));
   });
 
   it('serializa los cuatro scopes cerrados, normaliza orden y deduplica ACT_SET', () => {

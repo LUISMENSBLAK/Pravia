@@ -85,7 +85,22 @@ export const expedientesService = {
   generateProject(id: string, input: { templateVersionId?: string; instructions?: string; sourceDocumentIds?: string[]; templatePurpose?: 'SAME_ACT' | 'STYLE_REFERENCE'; templateSourceAct?: string } = {}) { const idempotencyKey = crypto.randomUUID(); return apiRequest<ProjectGenerationResult>(`/expedientes/${encodeURIComponent(id)}/proyecto/generar`, { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify({ template_version_id: input.templateVersionId || null, instructions: input.instructions?.trim() || null, source_document_ids: input.sourceDocumentIds || [], template_purpose: input.templatePurpose || 'SAME_ACT', template_source_act: input.templateSourceAct?.trim() || null, origin: 'UI', idempotency_key: idempotencyKey }) }); },
   generateProjectFromTemplate(id: string, file: File, input: { instructions?: string; sourceDocumentIds?: string[]; templatePurpose?: 'SAME_ACT' | 'STYLE_REFERENCE'; templateSourceAct?: string } = {}) { const idempotencyKey = crypto.randomUUID(); const body = new FormData(); body.set('file', file); body.set('metadata', JSON.stringify({ instructions: input.instructions?.trim() || null, source_document_ids: input.sourceDocumentIds || [], template_purpose: input.templatePurpose || 'SAME_ACT', template_source_act: input.templateSourceAct?.trim() || null, origin: 'UI', idempotency_key: idempotencyKey })); return apiRequest<ProjectGenerationResult>(`/expedientes/${encodeURIComponent(id)}/proyecto/generar-desde-machote`, { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body }); },
   applyProjectInstructions(id: string, input: { instructions: string; patches: Array<{ find: string; replace: string }>; authorize_learning?: boolean; learning_scope?: 'EXPEDIENTE' | 'TIPO_ACTO' | 'NOTARIA' | 'BANCO' | 'JURISDICCION' | 'ORGANIZACION'; learning_content?: string }) { const key = globalThis.crypto?.randomUUID?.() || `project-instructions-${Date.now()}`; return apiRequest(`/expedientes/${encodeURIComponent(id)}/proyecto/aplicar-indicaciones`, { method: 'POST', headers: { 'Idempotency-Key': key }, body: JSON.stringify({ ...input, idempotency_key: key }) }); },
-  reviewProject(id: string) { const idempotencyKey = crypto.randomUUID(); return apiRequest(`/expedientes/${encodeURIComponent(id)}/proyecto/analizar-ia`, { method: 'POST', headers: { 'Idempotency-Key': idempotencyKey }, body: JSON.stringify({ idempotency_key: idempotencyKey }) }); },
+  generateProjectDraft(id: string, input: { templateVersionId?: string; sourceDocumentIds: string[]; file?: File }) {
+    const key = crypto.randomUUID();
+    const metadata = { template_version_id: input.templateVersionId || null, source_document_ids: input.sourceDocumentIds };
+    const body = input.file ? new FormData() : null;
+    if (body && input.file) { body.set('file', input.file); body.set('metadata', JSON.stringify(metadata)); }
+    return apiRequest<ProjectGenerationResult>(`/expedientes/${encodeURIComponent(id)}/proyecto/${body ? 'borrador-desde-machote' : 'borrador'}`, {
+      method: 'POST', headers: { 'Idempotency-Key': key }, body: body || JSON.stringify(metadata),
+    });
+  },
+  reviewProject(id: string, input: { versionId?: string; instructions?: string; sourceDocumentIds?: string[] } = {}) {
+    const idempotencyKey = crypto.randomUUID();
+    return apiRequest(`/expedientes/${encodeURIComponent(id)}/proyecto/analizar-ia`, {
+      method: 'POST', headers: { 'Idempotency-Key': idempotencyKey },
+      body: JSON.stringify({ idempotency_key: idempotencyKey, project_version_id: input.versionId, instructions: input.instructions, source_document_ids: input.sourceDocumentIds }),
+    });
+  },
   downloadProjectReport(id: string, name = 'revision-proyecto.docx') { return downloadBlob(`/expedientes/${encodeURIComponent(id)}/proyecto/reporte-ia/descargar`, name); },
   async projectPreviewUrl(id: string, versionId: string) { return URL.createObjectURL(await apiBlobRequest(`/expedientes/${encodeURIComponent(id)}/proyecto/versions/${encodeURIComponent(versionId)}/visualizar`)); },
   documentAppendix(id: string, signal?: AbortSignal) { return apiRequest<ExpedienteDocumentAppendix>(`/expedientes/${encodeURIComponent(id)}/documentos/apendice`, { signal }); },

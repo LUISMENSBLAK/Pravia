@@ -21,10 +21,17 @@ describe('Alta directa de Cotización', () => {
   });
   it('busca y relaciona el cliente canónico por ID, no por nombre libre', async () => {
     mount(); const user = userEvent.setup();
-    await screen.findByRole('option', { name: 'CLIENTE SINTÉTICO' });
-    await user.selectOptions(screen.getByLabelText('Cliente / solicitante (opcional)'), 'party');
+    await user.type(screen.getByRole('combobox', { name: 'Cliente (opcional)' }), 'SINTÉTICO');
+    await user.click(await screen.findByRole('option', { name: 'CLIENTE SINTÉTICO' }));
     await user.click(screen.getByRole('button', { name: 'Crear cotización' }));
     await waitFor(() => expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({ formalApplicantId: 'party' })));
+    expect(mocks.create.mock.calls[0][0]).not.toHaveProperty('provisionalApplicantName');
+  });
+  it('conserva el nombre escrito sin vincular una ficha por coincidencia de texto', async () => {
+    mount(); const user = userEvent.setup();
+    await user.type(screen.getByRole('combobox', { name: 'Cliente (opcional)' }), 'CLIENTE SINTÉTICO');
+    await user.click(screen.getByRole('button', { name: 'Crear cotización' }));
+    expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({ formalApplicantId: null, provisionalApplicantName: 'CLIENTE SINTÉTICO' }));
   });
   it('doble click no duplica y retry después de error conserva idempotency key y datos', async () => {
     mount(); const user = userEvent.setup(); mocks.create.mockRejectedValueOnce(new Error('Fallo transitorio'));

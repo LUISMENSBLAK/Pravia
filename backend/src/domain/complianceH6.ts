@@ -21,6 +21,8 @@ export class ComplianceH6Error extends Error {
 }
 
 export function canonicalJson(value: unknown): string {
+  // The database exposes dates as Date objects, but frozen evidence stores their ISO values.
+  if (value instanceof Date) return JSON.stringify(value.toJSON());
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   if (value && typeof value === 'object') {
     return `{${Object.entries(value as Record<string, unknown>)
@@ -123,13 +125,13 @@ export type OfficialRevisionCandidate = {
   adapter_version: string;
 };
 
-export function selectOfficialRevision(candidates: OfficialRevisionCandidate[], input: {
+export function selectOfficialRevision<T extends OfficialRevisionCandidate>(candidates: T[], input: {
   stableDefinitionKey: string;
   channelCode: string;
   productType: string;
   effectiveDate: Date;
   effectiveDateBasis: OfficialRevisionCandidate['effective_date_basis'];
-  hasAdapter(candidate: OfficialRevisionCandidate): boolean;
+  hasAdapter(candidate: T): boolean;
 }) {
   const matches = candidates.filter((candidate) => candidate.active && candidate.status === 'VERIFIED'
     && candidate.stable_definition_key === input.stableDefinitionKey

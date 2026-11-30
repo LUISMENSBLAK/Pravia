@@ -6,7 +6,7 @@ import { KnowledgeService, splitLegalArticles } from '../services/knowledge.serv
 const url = process.env.KNOWLEDGE_VALIDITY_QA_DATABASE_URL;
 if (url) {
   const u = new URL(url);
-  if (u.hostname !== '127.0.0.1' || !['55521/pravia_client_qa', '55529/pravia_knowledge_qa'].includes(`${u.port}${u.pathname}`) || u.searchParams.get('schema') !== 'pravia_os') throw Error('KNOWLEDGE_RETRIEVAL_LOCAL_ONLY');
+  if (u.hostname !== '127.0.0.1' || !['55521/pravia_client_qa', '55529/pravia_knowledge_qa', '55533/pravia_client_qa'].includes(`${u.port}${u.pathname}`) || u.searchParams.get('schema') !== 'pravia_os') throw Error('KNOWLEDGE_RETRIEVAL_LOCAL_ONLY');
 }
 
 describe.runIf(Boolean(url))('Biblioteca — consulta literal y fundamento, en PostgreSQL local', () => {
@@ -44,6 +44,14 @@ describe.runIf(Boolean(url))('Biblioteca — consulta literal y fundamento, en P
         expect((await service.retrieve(actor,{...query,query:'artículo 18 Ley de Ingresos',legal_date:'2025-12-31'})).evidence).toEqual([]);
         const unreadable = await service.retrieve(actor,{...query,query:'qué dice la Ley del Notariado',include_document_reading:true});
         expect(unreadable.document_readings).toEqual([expect.objectContaining({reading_status:'ORIGINAL CARGADO SIN TEXTO RECUPERABLE',normative_use:false})]);
+        const freshQuery = { query:'criterio de resguardo tramitobulario', jurisdiction:'NAYARIT', legal_date:'2026-11-27' };
+        expect((await service.retrieve(actor,{ ...freshQuery, include_document_reading:true })).document_readings).toEqual([]);
+        const newSource = await create(one.id, 'Documento recién incorporado QA', 'NAYARIT', 'PENDIENTE', 'Artículo 3. Resguardo tramitobulario propio.');
+        await create(two.id, 'Documento ajeno recién incorporado QA', 'NAYARIT', 'PENDIENTE', 'Artículo 3. Resguardo tramitobulario privado.');
+        const refreshed = await service.retrieve(actor,{ ...freshQuery, include_document_reading:true });
+        expect(refreshed.evidence).toEqual([]);
+        expect(refreshed.document_readings).toEqual([expect.objectContaining({ source_id:newSource, normative_use:false })]);
+        expect((await service.retrieve(actor,freshQuery)).document_readings).toEqual([]);
         throw rollback;
       }, { timeout:20_000 });
     } catch (error) { if (error !== rollback) throw error; }

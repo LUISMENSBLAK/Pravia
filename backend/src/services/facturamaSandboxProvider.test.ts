@@ -23,9 +23,54 @@ describe('Facturama sandbox · frontera aislada sin resultados fabricados', () =
     expect(http.mock.calls[0][1].body).not.toContain('DO-NOT-SEND'); expect(http.mock.calls[0][1].body).not.toContain('LogoUrl');
     expect(JSON.parse(http.mock.calls[0][1].body)).toMatchObject({ Folio: 'QA-001', Date: '2026-11-21T10:00:00' });
   });
-  it.each(['total', 'receiver', 'date', 'tax', 'currency', 'method', 'quantity', 'missing'])('rechaza %s antes de invocar proveedor', async (kind) => {
+  it('envía el emisor autorizado sin sustituirlo y devuelve exactamente los archivos del PAC', async () => {
+    const data = draft();
+    data.emisorRfc = 'TQA990101QA1';
+    data.facturamaPayload.Issuer = { Rfc: data.emisorRfc, Name: 'EMISOR SINTÉTICO QA', FiscalRegime: '601' };
+    data.facturamaPayload.ExpeditionPlace = '63735';
+    const issuedXml = Buffer.from(xml().toString().replace('Rfc="EKU9003173C9" Nombre="ESCUELA KEMPER URGATE"', 'Rfc="TQA990101QA1" Nombre="EMISOR SINTÉTICO QA"'));
+    const issuedPdf = Buffer.from('%PDF-1.7 PAC representation');
+    const http = vi.fn().mockResolvedValueOnce(json({ Id: 'configured-issuer-id', XmlBase64: issuedXml.toString('base64'), TaxStamp: { Uuid: uuid } }))
+      .mockResolvedValueOnce(json({ Content: issuedPdf.toString('base64') }));
+    await expect(new FacturamaSandboxProvider(credentials, http).stamp(data)).rejects.toMatchObject({ code: 'FACTURAMA_DRAFT_INVALID', status: 422 });
+    expect(http).not.toHaveBeenCalled();
+    const logo = 'https://example.test/brand/approved-logo.png';
+    (data.facturamaPayload as any).LogoUrl = 'https://do-not-use.example/other.png';
+    const result = await new FacturamaSandboxProvider({ ...credentials, issuerRfc: data.emisorRfc, issuerLogoUrl: logo }, http).stamp(data);
+    expect(JSON.parse(http.mock.calls[0][1].body)).toMatchObject({ Issuer: data.facturamaPayload.Issuer, ExpeditionPlace: '63735', LogoUrl: logo });
+    expect(http.mock.calls[1][0]).toBe('https://apisandbox.facturama.mx/cfdi/pdf/issuedLite/configured-issuer-id');
+    expect(result).toEqual({ uuid, xml: issuedXml, pdf: issuedPdf, providerReference: 'configured-issuer-id' });
+  });
+  it('mantiene el logo corporativo fuera del comprobante del emisor público', async () => {
+    const http = vi.fn().mockResolvedValueOnce(success()).mockResolvedValueOnce(json({ Content: Buffer.from('%PDF-1.7 synthetic').toString('base64') }));
+    await new FacturamaSandboxProvider({ ...credentials, issuerRfc: 'TQA990101QA1', issuerLogoUrl: 'https://example.test/logo.jpg' }, http).stamp(draft());
+    expect(JSON.parse(http.mock.calls[0][1].body)).not.toHaveProperty('LogoUrl');
+  });
+  it('señala la falta de CSD de forma accionable sin exponer la respuesta del PAC', async () => {
+    const http = vi.fn().mockResolvedValue(json({ Message: 'No se encontró un certificado para el RFC emisor', Password: 'DO-NOT-EXPOSE' }, 400));
+    await expect(new FacturamaSandboxProvider(credentials, http).stamp(draft())).rejects.toMatchObject({ code: 'FACTURAMA_ISSUER_CSD_REQUIRED', message: expect.stringContaining('e.firma no lo sustituye') });
+    expect(http).toHaveBeenCalledTimes(1);
+  });
+  it('distingue el rechazo del RFC del padrón sandbox de un CSD faltante, sin reintentar ni sustituir al emisor', async () => {
+    const data = draft(); data.emisorRfc = data.facturamaPayload.Issuer.Rfc = 'TQA990101QA1';
+    const http = vi.fn().mockResolvedValue(json({ ModelState: { 'cfdiToCreate.Issuer.Rfc': ['DETALLE_PRIVADO_DEL_PAC'] } }, 400));
+    const result = await new FacturamaSandboxProvider({ ...credentials, issuerRfc: data.emisorRfc }, http).stamp(data).catch(error => error);
+    expect(result).toMatchObject({ status: 422, code: 'FACTURAMA_SANDBOX_ISSUER_REJECTED' });
+    expect(result.message).not.toContain('DETALLE_PRIVADO_DEL_PAC');
+    expect(http).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(http.mock.calls[0][1].body).Issuer.Rfc).toBe(data.emisorRfc);
+  });
+  it('rechaza un XML del PAC que sustituye al emisor autorizado por el RFC público', async () => {
+    const data = draft();
+    data.emisorRfc = data.facturamaPayload.Issuer.Rfc = 'TQA990101QA1';
+    const http = vi.fn().mockResolvedValueOnce(success());
+    await expect(new FacturamaSandboxProvider({ ...credentials, issuerRfc: data.emisorRfc }, http).stamp(data)).rejects.toMatchObject({ code: 'FACTURAMA_XML_MISMATCH' });
+    expect(http).toHaveBeenCalledTimes(1);
+  });
+  it.each(['total', 'receiver', 'receiver name', 'date', 'tax', 'currency', 'method', 'quantity', 'missing'])('rechaza %s antes de invocar proveedor', async (kind) => {
     const data = draft(); const p = data.facturamaPayload;
     if (kind === 'total') data.total = '1.00'; if (kind === 'receiver') p.Receiver.Rfc = 'REAL010101AA1';
+    if (kind === 'receiver name') p.Receiver.Name = 'NOMBRE AJENO AL PERFIL DE PRUEBA';
     if (kind === 'date') p.Date = '2026-02-30T10:00:00'; if (kind === 'tax') p.Items[0].Taxes![0].Total = 15;
     if (kind === 'currency') p.Currency = 'CAD'; if (kind === 'method') p.PaymentForm = '03';
     if (kind === 'quantity') p.Items[0].Quantity = 0; if (kind === 'missing') p.Receiver.TaxZipCode = '';

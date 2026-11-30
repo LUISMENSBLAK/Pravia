@@ -224,9 +224,8 @@ async function replaceLogo(doc: Document, zip: PizZip, bytes: Buffer, mimeType: 
 
 function removeOptionalFields(doc: Document, snapshot: PrefacturaSnapshot) {
   const blankMarkers = new Set<string>();
-  // The current issuer master stores postal code, not a confirmed street address.
-  // Do not leave an empty address label suggesting that one was verified.
-  blankMarkers.add('EMISOR_DOMICILIO');
+  // Only render contact details when the snapshot supplies them explicitly.
+  if (!snapshot.emitter.address && !snapshot.emitter.phone) blankMarkers.add('EMISOR_DOMICILIO');
   if (!snapshot.export_code) blankMarkers.add('EXPORTACION');
   if (!snapshot.exchange_rate) blankMarkers.add('TIPO_CAMBIO');
   if (!snapshot.payment.terms) blankMarkers.add('CONDICIONES_PAGO');
@@ -286,6 +285,14 @@ export async function renderClientPrefacturaDocx(snapshot: PrefacturaSnapshot, l
   removeFiscalStamping(doc);
   if (logo) await replaceLogo(doc, zip, logo.bytes, logo.mimeType);
   else removeOriginalLogo(doc);
+  // Adapt the static labels before inserting any data. In particular, PRAVIA
+  // in a folio, concept or party name is business data, not template branding.
+  replaceLiteral(doc.documentElement!, 'PRAVIA', snapshot.emitter.name);
+  replaceLiteral(doc.documentElement!, 'LEGAL PATRIMONIAL GROUP', '');
+  replaceLiteral(doc.documentElement!, 'FACTURA ELECTRÓNICA', 'PREFACTURA — SIN VALIDEZ FISCAL');
+  replaceLiteral(doc.documentElement!, 'VALORES DEL XML', 'DATOS DEL BORRADOR');
+  replaceLiteral(doc.documentElement!, 'FILAS DINÁMICAS · AGREGAR SEGÚN XML', 'CONCEPTOS DEL BORRADOR');
+  replaceLiteral(doc.documentElement!, 'FOLIO FISCAL / UUID', 'ESTADO DEL DOCUMENTO');
   expandConceptRows(doc, snapshot);
   removeOptionalFields(doc, snapshot);
   addCurrencyNote(doc, snapshot);
@@ -296,7 +303,7 @@ export async function renderClientPrefacturaDocx(snapshot: PrefacturaSnapshot, l
     TIPO_COMPROBANTE: 'I — Ingreso (borrador)', SERIE: '', FOLIO: snapshot.folio,
     UUID: 'SIN TIMBRAR', FECHA_EMISION: displayDate, LUGAR_EXPEDICION: snapshot.issue_place,
     EMISOR_NOMBRE: snapshot.emitter.name, EMISOR_RFC: snapshot.emitter.rfc, EMISOR_REGIMEN: snapshot.emitter.regimen,
-    EMISOR_DOMICILIO: '', RECEPTOR_NOMBRE: snapshot.receiver.name, RECEPTOR_RFC: snapshot.receiver.rfc,
+    EMISOR_DOMICILIO: [snapshot.emitter.address, snapshot.emitter.phone ? `Tel. ${snapshot.emitter.phone}` : ''].filter(Boolean).join(' · '), RECEPTOR_NOMBRE: snapshot.receiver.name, RECEPTOR_RFC: snapshot.receiver.rfc,
     RECEPTOR_REGIMEN: snapshot.receiver.regimen, RECEPTOR_CP: snapshot.receiver.postal_code,
     USO_CFDI: snapshot.receiver.uso_cfdi, EXPORTACION: snapshot.export_code || '', MONEDA: snapshot.currency,
     TIPO_CAMBIO: snapshot.exchange_rate || '', METODO_PAGO: snapshot.payment.method,
@@ -309,12 +316,6 @@ export async function renderClientPrefacturaDocx(snapshot: PrefacturaSnapshot, l
     IMP_OTROS: '', TOTAL: snapshot.amounts.total, TOTAL_EN_LETRA: snapshot.total_in_words || '',
   };
   replaceMarkers(doc.documentElement!, values);
-  replaceLiteral(doc.documentElement!, 'PRAVIA', snapshot.emitter.name);
-  replaceLiteral(doc.documentElement!, 'LEGAL PATRIMONIAL GROUP', '');
-  replaceLiteral(doc.documentElement!, 'FACTURA ELECTRÓNICA', 'PREFACTURA — SIN VALIDEZ FISCAL');
-  replaceLiteral(doc.documentElement!, 'VALORES DEL XML', 'DATOS DEL BORRADOR');
-  replaceLiteral(doc.documentElement!, 'FILAS DINÁMICAS · AGREGAR SEGÚN XML', 'CONCEPTOS DEL BORRADOR');
-  replaceLiteral(doc.documentElement!, 'FOLIO FISCAL / UUID', 'ESTADO DEL DOCUMENTO');
   const output = new XMLSerializer().serializeToString(doc);
   if (/\{\{[A-Z0-9_]+\}\}/.test(output)) throw new ClientInvoiceTemplateError('INVOICE_TEMPLATE_UNRESOLVED', 'El machote conserva campos sin resolver.');
   pruneExampleImages(zip, Boolean(logo), output);

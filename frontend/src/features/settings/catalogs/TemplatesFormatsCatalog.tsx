@@ -38,6 +38,7 @@ import type {
 } from "./catalogs.types";
 import { CatalogModal } from "./CatalogModal";
 import styles from "./Catalogs.module.css";
+import { OperationalMappingEditor, operationalMappings } from './OperationalMappingEditor';
 
 type Selection = {
   ownerType: OwnerType;
@@ -133,6 +134,7 @@ export function TemplatesFormatsCatalog() {
   const [manageFolderId, setManageFolderId] = useState("");
   const [destinationDraft, setDestinationDraft] = useState<ArtifactDestination[]>([]);
   const [quoteMappingVersionId, setQuoteMappingVersionId] = useState("");
+  const [expedienteMappingVersionId, setExpedienteMappingVersionId] = useState("");
   const [importFiles, setImportFiles] = useState<File[]>([]);
   const [preview, setPreview] = useState<CatalogImportPreview | null>(null);
   const [viewer, setViewer] = useState<{ version: ArtifactVersion; url?: string; loading?: boolean; error?: string } | null>(null);
@@ -400,6 +402,20 @@ export function TemplatesFormatsCatalog() {
     event.preventDefault();
     if (!modal || typeof modal === "string" || !("destinations" in modal)) return;
     void run(() => settingsService.assignFunctionalDestinations(modal.destinations.id, destinationDraft), "Conexiones funcionales actualizadas.");
+  };
+  const updateExpedienteMapping = (placeholders: Record<string, string> | null) => {
+    if (!expedienteMappingVersionId) return;
+    setDestinationDraft(current => current.map(item => {
+      if (item.destino !== 'EXPEDIENTE_DOCUMENTO_GENERICO') return item;
+      const original = item.mapeo_datos_json && typeof item.mapeo_datos_json === 'object' && !Array.isArray(item.mapeo_datos_json)
+        ? item.mapeo_datos_json as Record<string, unknown> : {};
+      const versions = { ...operationalMappings(original) };
+      if (placeholders) versions[expedienteMappingVersionId] = { placeholders };
+      else delete versions[expedienteMappingVersionId];
+      const { operational_format: _previous, ...other } = original;
+      return { ...item, mapeo_datos_json: Object.keys(versions).length ? { ...other, operational_format: { schema_version: 1, versions } }
+        : Object.keys(other).length ? other : null };
+    }));
   };
   const updateQuoteMapping = (value: QuoteEconomicMappingDraft | null) => {
     if (!quoteMappingVersionId) return;
@@ -931,7 +947,7 @@ export function TemplatesFormatsCatalog() {
               <FolderInput />
               Organizar
             </button>
-            <button type="button" onClick={() => { setDestinationDraft(artifact.destinosFuncionales || []); setQuoteMappingVersionId(artifact.versiones[0]?.id || ""); setModal({ destinations: artifact }); }}>
+            <button type="button" onClick={() => { setDestinationDraft(artifact.destinosFuncionales || []); setQuoteMappingVersionId(artifact.versiones[0]?.id || ""); setExpedienteMappingVersionId(artifact.versiones[0]?.id || ""); setModal({ destinations: artifact }); }}>
               Conectar a módulos
             </button>
             {projectAssignment && <button type="button" onClick={() => {
@@ -1098,6 +1114,15 @@ export function TemplatesFormatsCatalog() {
                 </div>;
               })}
             </fieldset>
+            {destinationDraft.some(item => item.destino === 'EXPEDIENTE_DOCUMENTO_GENERICO') && <fieldset className={styles.choiceList}>
+              <legend>Mapeo para el expediente</legend>
+              <label>Versión del documento de expediente<select value={expedienteMappingVersionId} onChange={event => setExpedienteMappingVersionId(event.target.value)}>
+                {modal.destinations.versiones.map(version => <option key={version.id} value={version.id}>Versión {version.version} · {version.nombre_original}</option>)}
+              </select></label>
+              {expedienteMappingVersionId && <OperationalMappingEditor key={expedienteMappingVersionId}
+                stored={operationalMappings(destinationDraft.find(item => item.destino === 'EXPEDIENTE_DOCUMENTO_GENERICO')?.mapeo_datos_json)[expedienteMappingVersionId]}
+                apply={updateExpedienteMapping} />}
+            </fieldset>}
             {destinationDraft.some((item) => item.destino === "COTIZACION_SERVICIOS") && <fieldset className={styles.choiceList}>
               <legend>Tabla económica de Cotización</legend>
               <p>El mapeo se guarda por versión del Word. Indica la tabla, la fila modelo de partidas, la fila del total y sus columnas; todos los números comienzan en 1. Si el ADM-001 histórico funciona, puedes conservar su detección automática.</p>

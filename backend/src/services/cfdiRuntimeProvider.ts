@@ -25,18 +25,24 @@ export function sandboxRuntimeAllowed(env: NodeJS.ProcessEnv = process.env): boo
 export function configuredCfdiProvider(env: NodeJS.ProcessEnv = process.env): CfdiProvider {
   if (!sandboxRuntimeAllowed(env)) return new DisabledCfdiProvider();
   let username = env.FACTURAMA_SANDBOX_USERNAME, password = env.FACTURAMA_SANDBOX_PASSWORD;
+  let issuerRfc = env.FACTURAMA_SANDBOX_ISSUER_RFC?.trim() || undefined;
+  let issuerLogoUrl = env.FACTURAMA_SANDBOX_ISSUER_LOGO_URL?.trim() || undefined;
   // Optional private local file is never loaded before the isolation guard and
   // never changes DB/Storage config. Keep it out of Git with owner-only access.
-  if (env === process.env && (!username || !password)) {
+  if (env === process.env && (!username || !password || issuerRfc === undefined || issuerLogoUrl === undefined)) {
     try {
       const filename = path.resolve(__dirname, '../../.env.facturama.sandbox.local');
       const stat = lstatSync(filename);
-      if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0) return new DisabledCfdiProvider();
-      const values = parse(readFileSync(filename));
-      username = username || values.FACTURAMA_SANDBOX_USERNAME;
-      password = password || values.FACTURAMA_SANDBOX_PASSWORD;
-    } catch { return new DisabledCfdiProvider(); }
+      if (stat.isFile() && !stat.isSymbolicLink() && (stat.mode & 0o077) === 0) {
+        const values = parse(readFileSync(filename));
+        username = username || values.FACTURAMA_SANDBOX_USERNAME;
+        password = password || values.FACTURAMA_SANDBOX_PASSWORD;
+        issuerRfc ??= values.FACTURAMA_SANDBOX_ISSUER_RFC;
+        issuerLogoUrl ??= values.FACTURAMA_SANDBOX_ISSUER_LOGO_URL;
+      }
+    } catch { /* an absent optional file must not override explicit env config */ }
   }
   if (!username || !password) return new DisabledCfdiProvider();
-  return new FacturamaSandboxProvider({ username, password });
+  try { return new FacturamaSandboxProvider({ username, password, issuerRfc, issuerLogoUrl }); }
+  catch { return new DisabledCfdiProvider(); }
 }

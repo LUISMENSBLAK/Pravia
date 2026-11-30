@@ -36,6 +36,7 @@ export const apiOperationUrl = (path: string, method = 'GET') => {
     || /\/(?:extraer(?:-ia)?|extract|interpret-operation|interpretar(?:-operacion)?|analizar-ia)$/.test(route)
     || /\/proyecto\/(?:generar|aplicar-indicaciones)$/.test(route)
     || /\/predios\/[^/]+\/extracciones\/preview$/.test(route)
+    || /\/predios\/[^/]+\/documentos\/[^/]+\/indice$/.test(route)
   );
   return longRunning ? apiUploadUrl(path) : apiUrl(path);
 };

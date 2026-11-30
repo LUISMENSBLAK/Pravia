@@ -3,13 +3,13 @@ import { Link } from 'react-router-dom';
 import type { AssistantSource } from '../assistant.types';
 import styles from './AssistantDrawer.module.css';
 
-export function AssistantSources({ sources, onOpenDocument }: { sources?: AssistantSource[]; onOpenDocument?(source: AssistantSource): void }) {
+export function AssistantSources({ sources, onOpenDocument, onNavigate }: { sources?: AssistantSource[]; onOpenDocument?(source: AssistantSource): void; onNavigate?(): void }) {
   if (!sources?.length) return null;
   const results = sources.filter(source => source.type === 'Resultado' && /^\/(?:cotizaciones|prospectos|comparecientes|predios|expedientes|agenda)(?:\/|#)/.test(source.reference || '') && !/[\\\r\n]/.test(source.reference || ''));
   const references = sources.filter(source => source.type !== 'Resultado');
   return (
     <>
-    {!!results.length && <div className={styles.resultLinks}>{results.map(source => <Link key={source.id} to={source.reference!}><Eye size={16}/>Ver cambios</Link>)}</div>}
+    {!!results.length && <div className={styles.resultLinks}>{results.map(source => <Link key={source.id} to={source.reference!} onClick={event => { if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) onNavigate?.(); }}><Eye size={16}/>Ver cambios</Link>)}</div>}
     {!!references.length &&
     <details className={styles.sources}>
       <summary>Fuentes ({references.length}) <ChevronDown size={14} aria-hidden="true" /></summary>

@@ -16,6 +16,11 @@ export function CatalogCombobox({
   error,
   legacyValue,
   compact = false,
+  freeText,
+  onQueryChange,
+  disabled,
+  remoteOptions = false,
+  maxLength,
   onChange,
 }: {
   label: string;
@@ -27,6 +32,11 @@ export function CatalogCombobox({
   error?: string;
   legacyValue?: string | null;
   compact?: boolean;
+  freeText?: { value: string; onChange: (value: string) => void };
+  onQueryChange?: (query: string) => void;
+  disabled?: boolean;
+  remoteOptions?: boolean;
+  maxLength?: number;
   onChange: (value: string) => void;
 }) {
   const inputId = useId();
@@ -34,19 +44,21 @@ export function CatalogCombobox({
   const errorId = useId();
   const blurTimer = useRef<number>();
   const selected = options.find((option) => option.code === value);
-  const [query, setQuery] = useState(selected?.label ?? '');
+  const committed = selected?.label ?? (value ? legacyValue : freeText?.value) ?? '';
+  const [query, setQuery] = useState(committed);
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
   const filtered = useMemo(() => {
     const term = searchable(query);
-    return term ? options.filter((option) => searchable(option.label).includes(term)) : options;
-  }, [options, query]);
-  useEffect(() => { if (!open) setQuery(selected?.label ?? ''); }, [open, selected?.label]);
+    return term && !remoteOptions ? options.filter((option) => searchable(option.label).includes(term)) : options;
+  }, [options, query, remoteOptions]);
+  useEffect(() => { if (!open) setQuery(committed); }, [open, committed]);
   useEffect(() => { setActiveIndex(-1); }, [query]);
 
   const choose = (option?: Option) => {
     window.clearTimeout(blurTimer.current);
     onChange(option?.code ?? '');
+    freeText?.onChange('');
     setQuery(option?.label ?? '');
     setOpen(false);
   };
@@ -65,16 +77,18 @@ export function CatalogCombobox({
         aria-invalid={Boolean(error)}
         aria-describedby={error ? errorId : undefined}
         autoComplete="off"
+        disabled={disabled}
+        maxLength={maxLength}
         placeholder={placeholder}
         value={query}
-        onChange={(event) => { setQuery(event.target.value); onChange(''); setOpen(true); }}
-        onFocus={(event) => { event.currentTarget.select(); setOpen(true); }}
-        onBlur={() => { blurTimer.current = window.setTimeout(() => { setOpen(false); setQuery(selected?.label ?? ''); }, 120); }}
+        onChange={(event) => { const next = event.target.value; setQuery(next); onChange(''); freeText?.onChange(next); onQueryChange?.(next); setOpen(true); }}
+        onFocus={(event) => { window.clearTimeout(blurTimer.current); event.currentTarget.select(); setOpen(true); }}
+        onBlur={() => { blurTimer.current = window.setTimeout(() => setOpen(false), 120); }}
         onKeyDown={(event) => {
           if (event.key === 'ArrowDown') { event.preventDefault(); setOpen(true); setActiveIndex((index) => Math.min(index + 1, Math.max(filtered.length - 1, 0))); }
           if (event.key === 'ArrowUp') { event.preventDefault(); setOpen(true); setActiveIndex((index) => index < 0 ? Math.max(filtered.length - 1, 0) : Math.max(index - 1, 0)); }
           if (event.key === 'Enter' && open && filtered[activeIndex]) { event.preventDefault(); choose(filtered[activeIndex]); }
-          if (event.key === 'Escape') { event.preventDefault(); setOpen(false); setQuery(selected?.label ?? ''); }
+          if (event.key === 'Escape') { event.preventDefault(); setOpen(false); setQuery(committed); }
         }}
       />
       <ChevronDown size={16} aria-hidden="true" />

@@ -6,6 +6,7 @@ import prisma from '../config/prisma';
 import { expedienteAccessWhere } from '../middleware/auth.middleware';
 import { deleteFile, downloadFile, uploadFile } from './supabase.service';
 import { extraerMultiplesDocumentos, getOpenAIModelName, type DocumentoParaExtraccion } from './openaiDocument.service';
+import { assertDocumentarySourceScope, DocumentarySourceError, verifyDocumentaryBytes } from '../domain/documentarySource';
 import { calculateISR, ISRCalculationInput, ISRRateBracket, ISRRuleSetSnapshot, ISRValidationError } from '../domain/isrTaxEngine';
 import { buildISRV3RuleSnapshot, calculateISRV3, ISR_V3_CALCULATION_REVISION, type ISRV3Input, type ISRV3Result } from '../domain/isrV3Engine';
 import { applyISRProposal, describeISRProposal, normalizeISRExtractionFields } from '../domain/isrProposal';
@@ -704,7 +705,15 @@ export class ISRService {
     }
     const readable: DocumentoParaExtraccion[] = [];
     for (const link of current.documentos) {
-      const file = await downloadFile(link.documento.storage_key);
+      let file: Buffer;
+      try {
+        assertDocumentarySourceScope(user.organizationId, link.documento.organization_id);
+        file = await downloadFile(link.documento.storage_key);
+        verifyDocumentaryBytes(file, { sha256: link.documento.checksum_sha256, sizeBytes: link.documento.size_bytes });
+      } catch (error) {
+        if (error instanceof DocumentarySourceError) throw new ISRValidationError(error.code, error.message);
+        throw error;
+      }
       readable.push({ buffer: file, mimeType: link.documento.mime_type, tipoDocumento: link.documento.tipo, documentoId: link.documento.id, nombreOriginal: link.documento.nombre_original });
     }
     if (!readable.length) throw new ISRValidationError('DOCUMENT_REQUIRED', 'Carga al menos un documento antes de extraer información.');

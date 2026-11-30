@@ -5,6 +5,7 @@ const previous = apiConfig.uploadBaseUrl;
 afterEach(() => { apiConfig.uploadBaseUrl = previous; tokenStore.clear(); vi.restoreAllMocks(); });
 describe('Operaciones largas reutilizan Render y no el proxy de 26 segundos', () => {
   it.each(['/comparecientes/altas/source/extraer', '/comparecientes/party/extraer-ia', '/predios/property/extracciones/preview',
+    '/predios/property/documentos/deed/indice',
     '/ia/assistant/messages', '/isr/case/extract', '/isr/case/interpret-operation', '/expedientes/case/proyecto/generar',
     '/expedientes/case/proyecto/aplicar-indicaciones', '/expedientes/case/proyecto/analizar-ia',
     '/expedientes/case/finanzas/ia/proponer', '/cotizaciones/quote/propuestas-ia',

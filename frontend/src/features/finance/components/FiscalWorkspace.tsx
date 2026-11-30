@@ -7,6 +7,7 @@ import { DocumentViewer } from '../../../components/documents/DocumentViewer';
 import styles from '../Finance.module.css';
 import { SandboxStampAction } from './SandboxStampAction';
 import { financeService } from '../finance.service';
+import { csfRegimeCandidates } from '../csfRegimeCandidates';
 import { FiscalEntityDialog, FiscalEntityDetailDialog } from './FiscalEntityDialog';
 import type { FiscalAccounts, FiscalConcept, FiscalDocument, FiscalEntity, FiscalProviderStatus, FiscalSupplier } from '../finance.types';
 
@@ -118,7 +119,8 @@ export function fiscalStampBlockReason(item:FiscalDocument,provider:FiscalProvid
     Number(item.total)<=0&&'importe mayor que cero',item.moneda!=='MXN'&&!fiscal?.tipo_cambio&&'tipo de cambio',
   ].filter((value):value is string=>typeof value==='string');
   if(missing.length)return `Faltan datos del borrador: ${missing.join(', ')}.`;
-  if(!provider?.configured)return 'PAC no configurado.';
+  if(!provider)return 'No se pudo confirmar el estado del proveedor fiscal.';
+  if(!provider.configured)return provider.message || 'El timbrado real no está habilitado en este entorno.';
   if(!entity?.csd_key_configured||!entity.csd_password_configured)return 'CSD incompleto.';
   if(!provider.realStampingVerified)return 'PAC no certificado para timbrado real en este entorno.';
   return 'Timbrado real no habilitado en este entorno.';
@@ -136,8 +138,8 @@ function DraftPdfActions({item,entity,provider,canGenerate,onChanged}:{item:Fisc
   const download=async(version:number)=>{try{const file=await financeService.prefacturaVersionUrl(item.id,version);const response=await fetch(file.url);if(!response.ok)throw new Error('El PDF no está disponible.');const blob=await response.blob();if(blob.type&&blob.type!=='application/pdf')throw new Error('El archivo recibido no es un PDF.');const url=URL.createObjectURL(blob);const link=document.createElement('a');link.href=url;link.download=file.filename;document.body.append(link);link.click();link.remove();window.setTimeout(()=>URL.revokeObjectURL(url),60_000);}catch(reason){setError(reason instanceof Error?reason.message:'No pudimos descargar el PDF.');}};
   const stampReason=fiscalStampBlockReason(item,provider,entity);
   return <section className={styles.fiscalPdfActions} aria-label={`Prefactura PDF de ${item.internal_folio||item.id}`}>
-    <div><button type="button" disabled={busy} onClick={()=>void refresh().catch(reason=>setError(reason instanceof Error?reason.message:'No pudimos consultar las versiones.'))}><FileText/>Versiones PDF</button>{canGenerate&&['DRAFT','BORRADOR','PREFACTURA'].includes(item.estado)&&<button type="button" disabled={busy} onClick={()=>void generate()}>{busy?<LoaderCircle className={styles.invoiceSpinner}/>:<FilePlus2/>}Generar nueva versión PDF</button>}</div>
-    {provider?.sandboxStampingEnabled ? <SandboxStampAction item={item} provider={provider} onChanged={onChanged}/> : <div><button type="button" disabled title={stampReason}>Timbrar CFDI</button><p className={styles.fiscalHint}>Timbrado no disponible: {stampReason}</p></div>}
+    <div><button type="button" disabled={busy} onClick={()=>void refresh().catch(reason=>setError(reason instanceof Error?reason.message:'No pudimos consultar las versiones.'))}><FileText/>Versiones de prefactura PDF</button>{canGenerate&&['DRAFT','BORRADOR','PREFACTURA'].includes(item.estado)&&<button type="button" disabled={busy} onClick={()=>void generate()}>{busy?<LoaderCircle className={styles.invoiceSpinner}/>:<FilePlus2/>}Generar nueva versión PDF</button>}</div>
+    {provider && (provider.sandboxStampingEnabled || item.estado === 'TIMBRADO_SANDBOX') ? <SandboxStampAction item={item} provider={provider} onChanged={onChanged}/> : <div><button type="button" disabled title={stampReason}>Timbrar CFDI</button><p className={styles.fiscalHint}>Timbrado no disponible: {stampReason}</p></div>}
     {error&&<p role="alert" className={styles.fiscalError}>{error}</p>}
     {expanded&&<>{versions.length?<ul className={styles.invoicePdfVersions}>{versions.map(version=><li key={version.id}><div><strong>v{version.version} · {version.documento.nombre_original}</strong><small>SHA-256 {version.pdf_sha256.slice(0,12)}… · {new Date(version.created_at).toLocaleString('es-MX')}</small></div><div><button type="button" onClick={()=>void open(version.version,version.documento.nombre_original)}><Eye/>Ver</button><button type="button" onClick={()=>void download(version.version)}><Download/>Descargar</button></div></li>)}</ul>:<p className={styles.fiscalHint}>Aún no hay PDF. Completa y guarda el borrador antes de generarlo.</p>}</>}
     <DocumentViewer open={Boolean(viewer)} name={viewer?.name||'Prefactura'} mimeType="application/pdf" url={viewer?.url} loading={viewer?.loading} error={viewer?.error} onClose={()=>setViewer(null)} onDownload={viewer?()=>void download(viewer.version):undefined}/>
@@ -338,8 +340,8 @@ function SupplierDialog({onClose,onSaved}:{onClose:()=>void;onSaved:(message:str
     try{
       const result=await financeService.extractCsf(file);
       if(revision!==extractionRevision.current)return;
-      setRegimes(result.regimenes_fiscales||[]);
-      setUnmappedRegimes(result.regimenes_documentales||[]);
+      setRegimes(csfRegimeCandidates(result));
+      setUnmappedRegimes((result.regimenes_documentales||[]).filter(regime => !regime.match));
       setExtractionStatus(result.status==='EXTRACTED'?'Datos detectados':result.status==='PARTIALLY_EXTRACTED'?'Datos parciales':'Revisión requerida');
       setCsfSha256(result.sha256);
       setFields(previous=>({
@@ -363,7 +365,7 @@ function SupplierDialog({onClose,onSaved}:{onClose:()=>void;onSaved:(message:str
         <Field label="Régimen fiscal"><select required value={fields.regimen_fiscal} disabled={!regimes.length} onChange={event=>update('regimen_fiscal',event.target.value)}><option value="">{regimes.length?'Seleccionar':'Sin clave fiscal verificada'}</option>{regimes.map(item=><option key={item.clave} value={item.clave}>{item.clave} — {item.descripcion||'Descripción no detectada'}</option>)}</select></Field>
         <Field label="Correo (opcional)"><input type="email" value={fields.correo} onChange={event=>update('correo',event.target.value)}/></Field>
       </div>
-      <p className={styles.fiscalHint} role="status">{extracting?'Extrayendo datos del archivo con el motor local…':extractionStatus?`Extracción: ${extractionStatus}. ${regimes.length} régimen(es) con clave detectada(s); se conservarán todos. Confirma los datos antes de guardar.`:'Carga un PDF o imagen. La extracción no sustituye la revisión fiscal humana.'}</p>
+      <p className={styles.fiscalHint} role="status">{extracting?'Extrayendo datos del archivo con el motor local…':extractionStatus?`Extracción: ${extractionStatus}. ${regimes.length} régimen(es) para revisar; se conservarán después de tu confirmación.`:'Carga un PDF o imagen. La extracción no sustituye la revisión fiscal humana.'}</p>
       {unmappedRegimes.length>0&&<p className={styles.fiscalHint} role="alert">La constancia menciona {unmappedRegimes.length} régimen(es) sin clave SAT explícita. Confirma la clave con el catálogo oficial antes de guardar; PRAVIA no la asigna por semejanza de nombre.</p>}
       {error&&csf&&!csfSha256&&<button type="button" disabled={extracting||busy} onClick={()=>void choose(csf)}>Reintentar extracción del archivo seleccionado</button>}
       <label className={styles.fiscalField}><span><input type="checkbox" checked={reviewed} onChange={event=>setReviewed(event.target.checked)}/> Confirmé los datos fiscales con el documento</span></label>

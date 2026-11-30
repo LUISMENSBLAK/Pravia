@@ -133,7 +133,7 @@ describe('Finanzas',()=>{beforeEach(()=>vi.restoreAllMocks());
   it('explica el motivo concreto que bloquea timbrado sin abrir una llamada al PAC',()=>{
     const complete={...fiscalDocument,entidad_fiscal_id:'entity-1',receptor_regimen:'601',receptor_codigo_postal:'63735',uso_cfdi:'G03',forma_pago:'99',draft_payload:{fiscal_comprobante:{lugar_expedicion:'63735'},concepts:[{concepto_fiscal_id:'concept-1'}]}} as FiscalDocument;
     const unavailable={configured:false,realStampingVerified:false} as FiscalProviderStatus;
-    expect(fiscalStampBlockReason(complete,unavailable,fiscalEntity as FiscalEntity)).toBe('PAC no configurado.');
+    expect(fiscalStampBlockReason(complete,unavailable,fiscalEntity as FiscalEntity)).toBe('El timbrado real no está habilitado en este entorno.');
     expect(fiscalStampBlockReason({...complete,uso_cfdi:null},unavailable,fiscalEntity as FiscalEntity)).toContain('Uso CFDI');
     const configured={configured:true,realStampingVerified:false} as FiscalProviderStatus;
     expect(fiscalStampBlockReason(complete,configured,fiscalEntity as FiscalEntity)).toBe('CSD incompleto.');

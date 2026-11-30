@@ -1,7 +1,7 @@
-import { createCanvas } from '@napi-rs/canvas';
+import { createCanvas, loadImage } from '@napi-rs/canvas';
 import { readFileSync } from 'node:fs';
 import JSZip from 'jszip';
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, rgb } from 'pdf-lib';
 import { consolidateExtractedFields } from '../domain/documentExtraction';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ActorContext } from '../auth/actorContext';
@@ -24,21 +24,41 @@ const field = (id: string, campo: string, valor: string, confianza: string) => (
 afterEach(() => vi.unstubAllEnvs());
 
 describe('Contrato de visión documental · Gateway simulado, no proveedor real', () => {
-  it('no envía una escritura de condominio sin identificador guardado y aísla las páginas de la unidad al analizar', async () => {
+  it('bloquea un condominio de 97 páginas sin unidad o selección y transmite sólo los rásteres escogidos', async () => {
     const pdf = await PDFDocument.create();
-    for (let i=0;i<8;i+=1) pdf.addPage();
+    for (let i=1;i<=97;i+=1) {
+      const page = pdf.addPage([180, 90]);
+      page.drawRectangle({ x: 0, y: 0, width: 180, height: 90, color: i === 4 ? rgb(1, 0, 0) : i === 91 ? rgb(0, 0, 1) : rgb(0, 1, 0) });
+    }
     const doc = { buffer: Buffer.from(await pdf.save()), mimeType: 'application/pdf', nombreOriginal:'Escritura de condominio QA.pdf', tipoDocumento:'ANTECEDENTE', documentoId:'unit-qa' };
-    const execute = vi.fn().mockResolvedValue(reply({tipo_documental:'ANTECEDENTE',objeto:{alcance:'MULTIPLE',campo:'folio_real',valor:'QA123',fragmento:'Folio real: QA-123',pagina:4,paginas_unidad:[4,5]},
-      campos:[{campo:'folio_real',valor:'QA-123',pagina:4,fragmento:'Folio real: QA-123',confianza:'LECTURA_CLARA'},{campo:'regimen',valor:'Unidad ajena',pagina:8,fragmento:'Otra unidad',confianza:'LECTURA_CLARA'}],
-      colindancias:[{referencia:'Norte',pagina:5,fragmento:'Norte con pasillo'},{referencia:'Sur',pagina:8,fragmento:'En otra unidad'}],alertas:[]}));
+    const execute = vi.fn().mockResolvedValue(reply({tipo_documental:'ANTECEDENTE',objeto:{alcance:'MULTIPLE',campo:'folio_real',valor:'QA123',fragmento:'Folio real: QA-123',pagina:1,paginas_unidad:[1,2]},
+      campos:[{campo:'folio_real',valor:'QA-123',pagina:1,fragmento:'Folio real: QA-123',confianza:'LECTURA_CLARA'},{campo:'regimen',valor:'Unidad ajena',pagina:8,fragmento:'Otra unidad',confianza:'LECTURA_CLARA'}],
+      colindancias:[{referencia:'Norte',pagina:2,fragmento:'Norte con pasillo'},{referencia:'Sur',pagina:8,fragmento:'En otra unidad'}],alertas:[]}));
     const context={actor,idempotencyKey:'property-unit',traceId:'property-unit',gateway:{execute}};
     const blocked=await extraerPredioDesdeDocumento(doc,context);
     expect(execute).not.toHaveBeenCalled();
     expect(blocked).toMatchObject({proveedor:'LOCAL',campos:[],colindancias:[]});
-    const scoped=await extraerPredioDesdeDocumento(doc,{...context,propertyTarget:{folio_real:'QA-123'}});
-    expect(scoped.campos).toEqual([expect.objectContaining({campo:'folio_real',confianza:'LECTURA_DUDOSA'})]);
-    expect(scoped.colindancias).toEqual([expect.objectContaining({referencia:'Norte'})]);
-    const outOfScope=await extraerPredioDesdeDocumento(doc,{...context,propertyTarget:{folio_real:'QA-999'}});
+    const noPages = await extraerPredioDesdeDocumento(doc,{...context,propertyTarget:{folio_real:'QA-123'}});
+    expect(noPages.alertas.join(' ')).toContain('97 páginas');
+    await expect(extraerPredioDesdeDocumento(doc,{...context,propertyTarget:{folio_real:'QA-123'},pdfPages:'98'})).rejects.toMatchObject({ code: 'PREDIO_PDF_PAGES_INVALID' });
+    await expect(extraerPredioDesdeDocumento(doc,{...context,propertyTarget:{folio_real:'QA-123'},pdfPages:'1-13'})).rejects.toMatchObject({ code: 'PREDIO_PDF_PAGES_INVALID' });
+    expect(execute).not.toHaveBeenCalled();
+    const scoped=await extraerPredioDesdeDocumento(doc,{...context,propertyTarget:{folio_real:'QA-123'},pdfPages:'91, 4'});
+    expect(scoped.campos).toEqual([expect.objectContaining({campo:'folio_real',pagina:4,confianza:'LECTURA_DUDOSA'})]);
+    expect(scoped.colindancias).toEqual([expect.objectContaining({referencia:'Norte',pagina:91})]);
+    const content = execute.mock.calls[0][0].payload.body.input[0].content;
+    expect(content.some((item: any) => item.type === 'input_file')).toBe(false);
+    const images = content.filter((item: any) => item.type === 'input_image');
+    expect(images).toHaveLength(2);
+    const colors = await Promise.all(images.map(async (item: any) => {
+      const image = await loadImage(Buffer.from(item.image_url.split(',')[1], 'base64'));
+      const canvas = createCanvas(1, 1);
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(image, 0, 0, 1, 1);
+      return [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3);
+    }));
+    expect(colors).toEqual([[255, 0, 0], [0, 0, 255]]);
+    const outOfScope=await extraerPredioDesdeDocumento(doc,{...context,propertyTarget:{folio_real:'QA-999'},pdfPages:'4,91'});
     expect(outOfScope).toMatchObject({campos:[],colindancias:[]});
   });
   it.each([

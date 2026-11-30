@@ -134,7 +134,9 @@ export type Quote = {
   correo_cc?: string | null;
   correo_asunto?: string | null;
   actos?: Array<{ id: string; tipo_acto_id: string; orden: number; confirmed_at?: string | null; tipo_acto: { id: string; nombre: string; codigo_catalogo?: string | null } }>;
-  solicitante_formal?: { id: string; nombre_busqueda: string; tipo_persona: 'FISICA' | 'MORAL' } | null;
+  solicitante_formal?: { id: string; nombre_busqueda: string; tipo_persona: 'FISICA' | 'MORAL'; estatus?: string; archived_at?: string | null } | null;
+  cliente_provisional_nombre?: string | null;
+  valores_simulacion_predio?: { valor_operacion?: string; valor_catastral?: string; valor_avaluo?: string } | null;
 };
 
 export type QuoteAIProposal = {

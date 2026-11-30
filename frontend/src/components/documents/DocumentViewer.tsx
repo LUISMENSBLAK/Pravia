@@ -10,6 +10,7 @@ type Props = {
   url?: string;
   loading?: boolean;
   error?: string;
+  initialPdfFit?: 'page' | 'width';
   onClose(): void;
   onDownload?(): void;
   onAsk?(): void;
@@ -34,13 +35,13 @@ function PreviewFallback({ onDownload }: { onDownload?: () => void }) {
   </div>;
 }
 
-function PdfPreview({ url, name, onDownload }: { url: string; name: string; onDownload?: () => void }) {
+function PdfPreview({ url, name, onDownload, initialFit = 'page' }: { url: string; name: string; onDownload?: () => void; initialFit?: 'page' | 'width' }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [pages, setPages] = useState<Array<{ number: number; page: any; text: string }>>([]);
   const [totalPages, setTotalPages] = useState(0);
-  const [zoom, setZoom] = useState<{ mode: 'page' | 'width' | 'manual'; scale: number }>({ mode: 'page', scale: 1 });
+  const [zoom, setZoom] = useState<{ mode: 'page' | 'width' | 'manual'; scale: number }>({ mode: initialFit, scale: 1 });
   const [space, setSpace] = useState({ width: 796, height: 570, top: 76 });
   const [currentPage, setCurrentPage] = useState(1);
   const [query, setQuery] = useState('');
@@ -79,7 +80,7 @@ function PdfPreview({ url, name, onDownload }: { url: string; name: string; onDo
       setPages([]);
       setTotalPages(0);
       setCurrentPage(1);
-      setZoom({ mode: 'page', scale: 1 });
+      setZoom({ mode: initialFit, scale: 1 });
       setSearchMessage('');
       try {
         const [pdfjs, worker] = await Promise.all([
@@ -118,7 +119,7 @@ function PdfPreview({ url, name, onDownload }: { url: string; name: string; onDo
       active = false;
       void loadingTask?.destroy();
     };
-  }, [url]);
+  }, [url, initialFit]);
 
   const goToPage = (page: number) => {
     const next = Math.min(Math.max(page, 1), totalPages || 1);
@@ -321,7 +322,7 @@ function ImagePreview({ url, name, onDownload }: { url: string; name: string; on
   </div>;
 }
 
-export function DocumentViewer({ open, name, mimeType, url, loading, error, onClose, onDownload, onAsk }: Props) {
+export function DocumentViewer({ open, name, mimeType, url, loading, error, initialPdfFit, onClose, onDownload, onAsk }: Props) {
   const dialogRef = useRef<HTMLElement>(null);
   useEffect(() => {
     if (!open) return;
@@ -349,7 +350,7 @@ export function DocumentViewer({ open, name, mimeType, url, loading, error, onCl
       <div className={styles.canvas}>
         {loading && <p className={styles.previewLoading} role="status"><LoaderCircle aria-hidden="true" />Preparando vista previa…</p>}
         {error && <PreviewFallback onDownload={onDownload} />}
-        {!loading && !error && url && kind === 'pdf' && <PdfPreview url={url} name={name} onDownload={onDownload} />}
+        {!loading && !error && url && kind === 'pdf' && <PdfPreview url={url} name={name} onDownload={onDownload} initialFit={initialPdfFit} />}
         {!loading && !error && url && kind === 'docx' && <DocxPreview url={url} name={name} onDownload={onDownload} />}
         {!loading && !error && url && kind === 'image' && <ImagePreview url={url} name={name} onDownload={onDownload} />}
         {!loading && !error && kind === 'legacy-doc' && <div className={styles.unsupported} role="alert"><strong>El archivo usa el formato antiguo .DOC</strong><p>PRAVIA conserva el original y su trazabilidad, pero no puede extraerlo ni mostrarlo de forma fiable. Descárgalo para revisión manual o guarda una copia como .DOCX o PDF.</p>{onDownload && <button type="button" onClick={onDownload}><Download />Descargar documento</button>}</div>}

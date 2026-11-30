@@ -26,7 +26,8 @@ const row={id:'party-1',tipo_persona:'FISICA',nombre:'MARÍA FERNANDA LÓPEZ RAM
 const list={success:true,data:[row],metrics:{total:5,physical:3,legal:2},meta:{total:1,page:1,limit:20,pageSize:20,totalPages:1,hasPreviousPage:false,hasNextPage:false},definitions:{documents:'Documentos activos'}};
 const detail:any={...row,nombre_busqueda:row.nombre,estatus:'ACTIVO',created_at:'2026-07-01T10:00:00.000Z',updated_at_material:row.updated_at,observaciones:'Revisión notarial pendiente',creado_por:{id:'user-1',nombre:'Andrea',apellido:'Ruiz'},personaFisica:{nombre:'MARÍA FERNANDA',apellido_paterno:'LÓPEZ',apellido_materno:'RAMÍREZ',nombre_completo_calculado:row.nombre,nacionalidad:'Mexicana',pep_estado:'NO',rfc:row.rfc,curp:row.curp},personaMoral:null,aliases:[],domicilios:[{id:'address-1',tipo:'PARTICULAR',calle:'Av. México',exterior:'120',colonia:'Centro',municipio:'Tepic',localidad:'Tepic',estado:'Nayarit',codigo_postal:'63000',pais:'México'}],contactos:[{id:'email-1',tipo:'CORREO',valor:'maria@example.mx'},{id:'phone-1',tipo:'TELEFONO',valor:'3111234567'}],identificaciones:[{id:'identity-1',principal:true,tipo_identificacion:'INE',numero:'4401',pais_emisor:'México'}],documentos:[{id:'link-1',categoria:'IDENTIFICACION',vigencia:'VIGENTE',documento:{id:'doc-1',nombre_original:'INE.pdf',mime_type:'application/pdf',size_bytes:22000,fecha_carga:'2026-08-01T10:00:00.000Z'}},{id:'link-2',categoria:'DOMICILIO',vigencia:'HISTORICO',documento:{id:'doc-2',nombre_original:'domicilio.png',mime_type:'image/png',size_bytes:12000,fecha_carga:'2026-08-02T10:00:00.000Z'}}],datosFuente:[],expedientes:[{id:'link-exp-1',expediente:{id:'exp-1',numero_pravia:'EXP-2026-0041',complianceReviews:[]}}],representacionesComoRepresentante:[],representacionesComoRepresentado:[],complianceSnapshots:[],actividad:[],health:[],capabilities:{canEdit:true,canUploadDocuments:true,canReadDocuments:true,canDeleteDocuments:true,canExtractWithAI:true,canArchive:true,allowsSoftDuplicateOverride:true,blocksExactIdentityDuplicate:true}};
 
-function mockApi(options:{empty?:boolean;fail?:boolean;permissions?:string[]}={}){
+function mockApi(options:{empty?:boolean;fail?:boolean;permissions?:string[];failUploadOnce?:string}={}){
+  let uploadFailed = false;
   return vi.stubGlobal('fetch',vi.fn(async(input:RequestInfo|URL,init?:RequestInit)=>{const url=String(input);
     if(url.endsWith('/auth/me'))return json({user:{...session.user,permissions:options.permissions||grants}});
     if(url.includes('/comparecientes/duplicados?'))return json({success:true,data:[]});
@@ -40,7 +41,11 @@ function mockApi(options:{empty?:boolean;fail?:boolean;permissions?:string[]}={}
     if(url.includes('/comparecientes/party-1/documentos/')&&url.endsWith('/descargar'))return new Response(new Blob(['download'],{type:'application/pdf'}),{status:200,headers:{'Content-Disposition':'attachment; filename="documento.pdf"'}});
     if(url.endsWith('/comparecientes/party-1')&&init?.method==='PATCH')return json({success:true,data:{}});
     if(url.endsWith('/comparecientes/party-1')){const permissions=options.permissions||grants;return json({success:true,data:{...detail,capabilities:{...detail.capabilities,canEdit:permissions.includes('comparecientes.write'),canUploadDocuments:permissions.includes('documentos.write'),canDeleteDocuments:permissions.includes('documentos.unlink'),canExtractWithAI:permissions.includes('ia.execute')}}})}
-    if(url.endsWith('/comparecientes/party-1/documentos')&&init?.method==='POST')return json({success:true,data:{}},201);
+    if(url.endsWith('/comparecientes/party-1/documentos')&&init?.method==='POST') {
+      const file = (init.body as FormData).get('file') as File;
+      if (file.name === options.failUploadOnce && !uploadFailed) { uploadFailed = true; return json({error:'Carga interrumpida'}, 503); }
+      return json({success:true,data:{}},201);
+    }
     if(url.includes('/comparecientes/party-1/documentos/')&&url.endsWith('/vigencia')&&init?.method==='PATCH')return json({success:true,data:{}});
     if(url.includes('/comparecientes/party-1/documentos/doc-1')&&init?.method==='DELETE')return json({success:true,data:{}});
     return json({},200);
@@ -49,6 +54,22 @@ function mockApi(options:{empty?:boolean;fail?:boolean;permissions?:string[]}={}
 const renderPath=(path:string)=>render(<MemoryRouter initialEntries={[path]}><App/></MemoryRouter>);
 
 describe('Comparecientes client workspace',()=>{
+  it('carga un lote, reintenta sólo documentos fallidos y conserva campos editados', async () => {
+    mockApi({failUploadOnce:'segundo.pdf'});
+    const user = userEvent.setup();
+    renderPath('/comparecientes/party-1');
+    const name = await screen.findByLabelText(/Nombre\(s\)/);
+    await user.clear(name);
+    await user.type(name, 'Cambio local QA');
+    const input = screen.getByLabelText(/Arrastra archivos aquí/);
+    await user.upload(input, [new File(['uno'], 'primero.pdf', {type:'application/pdf'}), new File(['dos'], 'segundo.pdf', {type:'application/pdf'})]);
+    await user.click(await screen.findByRole('button', {name:'Reintentar archivos pendientes (1)'}));
+    await waitFor(() => expect(screen.queryByRole('button', {name:/Reintentar archivos pendientes/})).not.toBeInTheDocument());
+    const filenames = vi.mocked(fetch).mock.calls.filter(([url, init]) => String(url).endsWith('/party-1/documentos') && init?.method === 'POST')
+      .map(([, init]) => ((init?.body as FormData).get('file') as File).name);
+    expect(filenames).toEqual(['primero.pdf', 'segundo.pdf', 'segundo.pdf']);
+    expect(name).toHaveValue('Cambio local QA');
+  });
   it('muestra una etiqueta IA ambigua en el selector y no guarda hasta su revisión', async () => {
     mockApi(); const normalFetch = fetch;
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {

@@ -11,6 +11,7 @@ import prisma from '../config/prisma';
 import { CotizacionConversionService } from '../services/cotizacionConversion.service';
 import { CotizacionBusinessError, evaluateConversionEligibility } from '../domain/cotizacionWorkflow';
 import { QuoteContractError } from '../domain/cotizacionContract';
+import { quoteClientName } from '../domain/quoteIdentity';
 import {
   EXPEDIENTE_STATUS_LABELS,
   ExpedienteWorkflowError,
@@ -117,6 +118,8 @@ export const getEligibleCotizacionesForExpediente = async (req: Request, res: Re
       where: { ...cotizacionObjectWhere(req.user), expediente: null },
       include: {
         prospecto: { select: { id: true, nombre: true, tipo_acto: true, email: true, telefono: true } },
+        solicitante_formal: { select: { nombre_busqueda: true } },
+        actos: { select: { tipo_acto: { select: { nombre: true } } }, orderBy: { orden: 'asc' } },
         notaria: { select: { id: true, nombre: true, numero_notaria: true, municipio: true } },
         creada_por: { select: { id: true, nombre: true, apellido: true } },
         versiones: { orderBy: { version: 'desc' } },
@@ -140,6 +143,9 @@ export const getEligibleCotizacionesForExpediente = async (req: Request, res: Re
         total_cliente: cotizacion.total_cliente,
         updated_at: cotizacion.updated_at,
         prospecto: cotizacion.prospecto,
+        cliente: quoteClientName(cotizacion) || null,
+        actos: cotizacion.actos.map((row) => row.tipo_acto.nombre),
+        requires_review: Boolean(cotizacion.etapa_contractual),
         notaria: cotizacion.notaria,
         creada_por: cotizacion.creada_por,
         conversion,

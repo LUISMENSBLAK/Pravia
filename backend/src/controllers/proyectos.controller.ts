@@ -15,9 +15,10 @@ import prisma from '../config/prisma';
 import { projectRepository } from '../services/projectRepository.service';
 import { ComplianceH6Service } from '../services/complianceH6.service';
 import { configurationCatalogV4Service } from '../services/configurationCatalogV4.service';
-import { isDefaultProjectSource, ProjectGenerationError, projectGenerationService, reviewProjectAgainstTemplate, verifyLiteralProjectTemplateIntegrity } from '../services/projectGeneration.service';
+import { isDefaultProjectSource, ProjectGenerationError, projectGenerationService, resolveProjectInstructions, reviewProjectAgainstTemplate, verifyLiteralProjectTemplateIntegrity } from '../services/projectGeneration.service';
 import { projectInstructionService } from '../services/projectInstruction.service';
-import { INSUFFICIENT_LEGAL_FOUNDATION, knowledgeService } from '../services/knowledge.service';
+import { INSUFFICIENT_LEGAL_FOUNDATION } from '../services/knowledge.service';
+import { retrieveProjectLegalEvidence } from '../services/projectLegalEvidence.service';
 import { PlatformDomainError } from '../platform/platform.errors';
 import { buildProjectionReviewReport, normalizeProjectionObservations } from '../services/projectReviewReport.service';
 
@@ -47,7 +48,7 @@ export const getProyectoWorkspace = async (req: Request, res: Response) => {
   }
 };
 
-export const generarProyectoContractual = async (req: Request, res: Response) => {
+const generateProject = (draftOnly: boolean) => async (req: Request, res: Response) => {
   try {
     if (!req.user) return res.status(401).json({ error: 'Usuario autenticado requerido.', code: 'AUTH_REQUIRED' });
     const input = {
@@ -55,13 +56,13 @@ export const generarProyectoContractual = async (req: Request, res: Response) =>
       idempotency_key: req.get('Idempotency-Key') || req.body?.idempotency_key,
       __trace_id: req.correlationId || req.get('X-Correlation-Id'),
     };
-    return res.status(201).json(await projectGenerationService.generate(req.user, req.params.id, input));
+    return res.status(201).json(await projectGenerationService.generate(req.user, req.params.id, input, { draftOnly }));
   } catch (error: any) {
     return res.status(error instanceof ProjectGenerationError ? error.status : Number(error?.status || 500)).json({ error: error?.message || 'No fue posible generar el proyecto.', code: error?.code || 'PROJECT_GENERATION_FAILED' });
   }
 };
 
-export const generarProyectoDesdeMachoteExcepcional = async (req: Request, res: Response) => {
+const generateFromManualTemplate = (draftOnly: boolean) => async (req: Request, res: Response) => {
   try {
     if (!req.user) return res.status(401).json({ error: 'Usuario autenticado requerido.', code: 'AUTH_REQUIRED' });
     if (!req.file) return res.status(400).json({ error: 'Carga el machote DOCX.', code: 'PROJECT_TEMPLATE_DOCX_REQUIRED' });
@@ -71,11 +72,16 @@ export const generarProyectoDesdeMachoteExcepcional = async (req: Request, res: 
       idempotency_key: req.get('Idempotency-Key') || metadata?.idempotency_key,
       __trace_id: req.correlationId || req.get('X-Correlation-Id'),
     };
-    return res.status(201).json(await projectGenerationService.generateFromManualTemplate(req.user, req.params.id, input, req.file));
+    return res.status(201).json(await projectGenerationService.generateFromManualTemplate(req.user, req.params.id, input, req.file, draftOnly));
   } catch (error: any) {
     return res.status(error instanceof ProjectGenerationError ? error.status : Number(error?.status || 500)).json({ error: error?.message || 'No fue posible generar el proyecto.', code: error?.code || 'PROJECT_GENERATION_FAILED' });
   }
 };
+
+export const generarProyectoContractual = generateProject(false);
+export const generarProyectoDesdeMachoteExcepcional = generateFromManualTemplate(false);
+export const generarBorradorProyecto = generateProject(true);
+export const generarBorradorDesdeMachote = generateFromManualTemplate(true);
 
 export const aplicarIndicacionesProyecto = async (req: Request, res: Response) => {
   try {
@@ -124,6 +130,7 @@ interface ProyectoVersionRecord {
   template_name?: string | null;
   template_use?: { purpose: 'SAME_ACT' | 'STYLE_REFERENCE'; source_act: string; target_act: string } | null;
   generation_mode?: string;
+  review_status?: 'PENDING' | 'COMPLETED';
   generation_origin?: string;
   instructions?: string | null;
   instructions_consumed?: boolean;
@@ -194,6 +201,7 @@ const projectTemplateLineage = (metadata: Record<string, any>) => Object.fromEnt
   'generation_mode',
   'source_document_ids',
   'source_selection_explicit',
+  'review_required_for_approval',
 ].filter((key) => metadata[key] !== undefined).map((key) => [key, metadata[key]]));
 
 async function loadProjectTemplateBaseline(organizationId: string, expedienteId: string, projectVersionId: string) {
@@ -260,6 +268,7 @@ const mapDocumentProjectVersion = (document: any): ProyectoVersionRecord => {
     generation_origin: typeof meta.generation_origin === 'string' ? meta.generation_origin : undefined,
     instructions: typeof meta.instructions === 'string' ? meta.instructions : null,
     instructions_consumed: Boolean(meta.instructions_consumed),
+    review_status: meta.review_required_for_approval === true ? (meta.review_status === 'COMPLETED' ? 'COMPLETED' : 'PENDING') : undefined,
     validation_cycle: Number(meta.validation_cycle || 1),
     validated_by_id: typeof meta.validated_by_id === 'string' ? meta.validated_by_id : null,
     validated_at: typeof meta.validated_at === 'string' ? meta.validated_at : null,
@@ -426,6 +435,7 @@ export const uploadProyectoVersion = async (req: Request, res: Response) => {
           datos_extraidos: {
             proyecto: {
               ...inheritedLineage,
+              ...(inheritedLineage.review_required_for_approval === true ? { review_status: 'PENDING', mandatory_review_completed: false } : {}),
               version_numero: newVersionNum,
               es_version_final: false,
               nota_version: req.body.nota_version?.trim() || `Versión V${newVersionNum}`,
@@ -504,7 +514,7 @@ export const updateProyectoVersion = async (req: Request, res: Response) => {
       if (!actorId) return res.status(401).json({ error: 'Tu sesión no es válida.', code: 'AUTH_REQUIRED' });
       const actor = await prisma.user.findFirst({ where: { id: actorId, activo: true }, select: { id: true } });
       if (!actor) return res.status(403).json({ error: 'Usuario activo requerido para actualizar el proyecto.' });
-      const currentMeta = projectMeta(databaseDocument);
+      let currentMeta = projectMeta(databaseDocument);
 
       if (accion === 'REABRIR') {
         const activeLink = databaseDocument.expedienteVinculos.find((link) => link.estatus === 'ACTIVO');
@@ -522,6 +532,7 @@ export const updateProyectoVersion = async (req: Request, res: Response) => {
             await tx.expedienteDocumento.update({ where: { id: locked.id }, data: { estatus: 'SUSTITUIDO', inactivado_at: new Date(), inactivado_por_id: actor.id, motivo_inactivacion: `Reabierto en ciclo V${versionNumber}`, document_role: 'DEFINITIVE_DEED' } });
             const metadata = {
               ...currentMeta,
+              ...(currentMeta.review_required_for_approval === true ? { review_status: 'PENDING', mandatory_review_completed: false, reviewed_checksum: null, review_report_document_id: null } : {}),
               version_numero: versionNumber,
               es_version_final: false,
               validation_cycle: Number(currentMeta.validation_cycle || 1) + 1,
@@ -559,6 +570,9 @@ export const updateProyectoVersion = async (req: Request, res: Response) => {
 
       await prisma.$transaction(async (tx) => {
         await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`pravia:proyecto-version:${id}`}))`);
+        const latest = await tx.documento.findFirst({ where: { id: versionId, organization_id: req.user!.organizationId, expediente_id: id, tipo: 'PROYECTO_ESCRITURA' } });
+        if (!latest) throw new ProjectGenerationError(404, 'PROJECT_VERSION_NOT_FOUND', 'No se encontró la versión del proyecto.');
+        currentMeta = projectMeta(latest);
         if (accion === 'RESTAURAR_VIGENTE') {
           await tx.expedienteDocumento.updateMany({
             where: { expediente_id: id, tipo_vinculo: 'PROYECTO_ESCRITURA', estatus: 'ACTIVO' },
@@ -571,6 +585,9 @@ export const updateProyectoVersion = async (req: Request, res: Response) => {
         }
 
         if (accion === 'MARCAR_FINAL') {
+          if (currentMeta.review_required_for_approval === true && (currentMeta.review_status !== 'COMPLETED' || !currentMeta.review_report_document_id || !latest.checksum_sha256 || currentMeta.reviewed_checksum !== latest.checksum_sha256)) {
+            throw new ProjectGenerationError(409, 'PROJECT_REVIEW_REQUIRED_FOR_APPROVAL', 'La revisión IA de esta versión sigue pendiente. Completa la revisión antes de validar el borrador.');
+          }
           await tx.expedienteDocumento.updateMany({
             where: { organization_id: req.user!.organizationId, expediente_id: id, tipo_vinculo: 'PROYECTO_ESCRITURA', estatus: 'ACTIVO' },
             data: { document_role: 'PROJECT_DRAFT' },
@@ -637,6 +654,7 @@ export const updateProyectoVersion = async (req: Request, res: Response) => {
     saveProyectosState(state);
     res.json(version);
   } catch (error: any) {
+    if (error instanceof ProjectGenerationError) return res.status(error.status).json({ error: error.message, code: error.code });
     res.status(500).json({ error: 'Error al actualizar versión', detail: error.message });
   }
 };
@@ -713,6 +731,8 @@ export const analizarProyectoConIA = async (req: Request, res: Response) => {
     if (!await hasProjectCaseAccess(req, id)) return res.status(404).json({ error: 'Expediente no encontrado.' });
     const idempotencyKey = String(req.body?.idempotency_key || req.get('Idempotency-Key') || '').trim();
     if (!idempotencyKey || idempotencyKey.length > 140) return res.status(400).json({ error: 'La revisión con IA requiere una clave de idempotencia válida.', code: 'PROJECT_REVIEW_IDEMPOTENCY_INVALID' });
+    const requestedVersion = typeof req.body?.project_version_id === 'string' ? req.body.project_version_id : undefined;
+    const reviewInstructions = resolveProjectInstructions(req.body?.instructions).text;
     if (idempotencyKey) {
       const existing = await prisma.expedienteDocumento.findFirst({
         where: { organization_id: req.user!.organizationId, expediente_id: id, tipo_vinculo: 'REPORTE_IA_PROYECTO', idempotency_key: idempotencyKey },
@@ -720,7 +740,10 @@ export const analizarProyectoConIA = async (req: Request, res: Response) => {
       });
       if (existing) {
         const report = await projectRepository.getReport(id, existing.documento_id);
-        if (report) return res.status(200).json({ ...report.record, idempotent: true });
+        if (report) {
+          if (requestedVersion && report.record.proyecto_version_id !== requestedVersion) throw new ProjectGenerationError(409, 'PROJECT_CURRENT_VERSION_CHANGED', 'La clave de revisión corresponde a una versión diferente.');
+          return res.status(200).json({ ...report.record, idempotent: true });
+        }
       }
     }
     let userName = 'Usuario no identificado';
@@ -758,13 +781,30 @@ export const analizarProyectoConIA = async (req: Request, res: Response) => {
     if (!vigente) {
       return res.status(400).json({ error: 'Debe existir un proyecto vigente para ejecutar el análisis con IA' });
     }
+    if (requestedVersion && vigente.id !== requestedVersion) throw new ProjectGenerationError(409, 'PROJECT_CURRENT_VERSION_CHANGED', 'La versión vigente cambió. Recarga antes de revisar.');
+    const currentProjectLink = exp.expedienteDocumentos.find((link) => link.tipo_vinculo === 'PROYECTO_ESCRITURA' && link.documento_id === vigente.id);
+    const currentProjectMeta = projectMeta(currentProjectLink?.documento);
+    const draftReview = currentProjectMeta.review_required_for_approval === true;
+    if (draftReview && vigente.es_version_final) throw new ProjectGenerationError(409, 'PROJECT_VALIDATED_REOPEN_REQUIRED', 'El proyecto ya está aprobado. Reabre un ciclo antes de iniciar otra revisión.');
+    const requestedSources: unknown = req.body?.source_document_ids;
+    if (draftReview && requestedSources !== undefined && (!Array.isArray(requestedSources) || requestedSources.length > 50 || requestedSources.some((value) => typeof value !== 'string'))) {
+      throw new ProjectGenerationError(400, 'PROJECT_SOURCES_INVALID', 'Elige hasta 50 documentos fuente vigentes del expediente.');
+    }
+    const sourceIds = draftReview && Array.isArray(requestedSources) ? new Set<string>(requestedSources) : null;
+    const reviewableSource = (link: typeof exp.expedienteDocumentos[number]) =>
+      link.documento.estatus !== 'RECHAZADO' && !['PROYECTO_ESCRITURA', 'REPORTE_IA_PROYECTO', 'MACHOTE_PROYECTO_EXCEPCIONAL'].includes(link.documento.tipo);
+    if (sourceIds && [...sourceIds].some((sourceId) => !exp.expedienteDocumentos.some((link) => link.documento_id === sourceId && reviewableSource(link)))) {
+      throw new ProjectGenerationError(403, 'PROJECT_SOURCE_ACCESS_DENIED', 'La revisión sólo admite documentos fuente vigentes de este expediente.');
+    }
 
-    const docsActivos = exp.expedienteDocumentos
-      .filter(isDefaultProjectSource)
+    const reviewLinks = sourceIds
+      ? exp.expedienteDocumentos.filter((link) => sourceIds.has(link.documento_id) && reviewableSource(link))
+      : exp.expedienteDocumentos.filter(isDefaultProjectSource);
+    const docsActivos = reviewLinks
       .map(vinculo => vinculo.documento)
       .filter(documento => documento.estatus !== 'RECHAZADO');
     if (docsActivos.length === 0) {
-      return res.status(400).json({ error: 'Se requiere al menos un documento activo cargado en el expediente' });
+      return res.status(400).json({ error: 'La revisión requiere al menos un documento fuente vigente. Vincula una fuente de respaldo antes de intentar nuevamente.', code: 'PROJECT_REVIEW_SOURCE_REQUIRED' });
     }
 
     const [projectBuffer, templateBaseline] = await Promise.all([
@@ -773,6 +813,10 @@ export const analizarProyectoConIA = async (req: Request, res: Response) => {
         ? loadProjectTemplateBaseline(req.user!.organizationId, id, vigente.id)
         : Promise.resolve(null),
     ]);
+    const projectChecksum = createHash('sha256').update(projectBuffer).digest('hex');
+    if (draftReview && (!currentProjectLink?.documento.checksum_sha256 || currentProjectLink.documento.checksum_sha256 !== projectChecksum)) {
+      throw new ProjectGenerationError(409, 'PROJECT_REVIEW_CHECKSUM_MISMATCH', 'No se pudo verificar la integridad del borrador; no se inició la revisión.');
+    }
 
     const documentosParaIA: DocumentoParaExtraccion[] = [];
     const documentosNoDescargados: string[] = [];
@@ -800,10 +844,9 @@ export const analizarProyectoConIA = async (req: Request, res: Response) => {
       });
     }
 
-    const knowledgeQuery = [exp.actos.map((acto) => acto.tipo_acto.nombre).join(' '), exp.descripcion || '', 'proyecto escritura notarial'].filter(Boolean).join(' ');
-    const legalEvidence = await knowledgeService.retrieve(
+    const legalEvidence = await retrieveProjectLegalEvidence(
       { id: userId, organizationId: req.user!.organizationId },
-      { query: knowledgeQuery, legal_date: new Date().toISOString().slice(0, 10), limit: 8 },
+      exp.actos, exp.descripcion, new Date().toISOString().slice(0, 10),
     ).catch(() => ({ status: 'INSUFFICIENT_FOUNDATION', message: INSUFFICIENT_LEGAL_FOUNDATION, evidence: [], internal_reasoning: null }));
     const resultadoIA = await analizarProyectoNotarialConOpenAI(
       {
@@ -838,6 +881,7 @@ export const analizarProyectoConIA = async (req: Request, res: Response) => {
           colindancias: link.predio.colindancias,
         })),
         biblioteca_juridica: legalEvidence,
+        indicaciones: reviewInstructions,
       },
       templateBaseline ? {
         buffer: templateBaseline.buffer,
@@ -849,7 +893,7 @@ export const analizarProyectoConIA = async (req: Request, res: Response) => {
       {
         actor: { userId: req.user!.id, organizationId: req.user!.organizationId, membershipId: req.user!.membershipId,
           role: req.user!.rol, permissions: req.user!.permissions, scope: req.user!.scope, sessionId: req.user!.sessionId },
-        idempotencyKey: `project-review:${id}:${idempotencyKey}`,
+        idempotencyKey: `project-review:${createHash('sha256').update(JSON.stringify([id, vigente.id, idempotencyKey])).digest('hex')}`,
         traceId: req.correlationId || idempotencyKey,
       },
     );
@@ -897,13 +941,26 @@ export const analizarProyectoConIA = async (req: Request, res: Response) => {
     await uploadFile(reportBuffer, uploadedReportKey, 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
     const reportName = `Observaciones IA - Expediente ${exp.numero_pravia.replace('EXP-', '')} - Proyecto V${vigente.version_numero}.docx`;
     const persistedResult = await prisma.$transaction(async (tx) => {
-      await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`pravia:project-review:${id}`}))`);
+      await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`pravia:proyecto-version:${id}`}))`);
       if (idempotencyKey) {
         const existing = await tx.expedienteDocumento.findFirst({
           where: { organization_id: req.user!.organizationId, expediente_id: id, tipo_vinculo: 'REPORTE_IA_PROYECTO', idempotency_key: idempotencyKey },
           include: { documento: true },
         });
-        if (existing) return { document: existing.documento, idempotent: true };
+        if (existing) {
+          if ((existing.documento.datos_extraidos as any)?.reporte_ia_proyecto?.proyecto_version_id !== vigente.id) throw new ProjectGenerationError(409, 'PROJECT_CURRENT_VERSION_CHANGED', 'La clave de revisión corresponde a otra versión.');
+          return { document: existing.documento, idempotent: true };
+        }
+      }
+      const activeProject = vigente.storage_backend === 'SUPABASE' ? await tx.expedienteDocumento.findFirst({
+        where: { organization_id: req.user!.organizationId, expediente_id: id, documento_id: vigente.id, tipo_vinculo: 'PROYECTO_ESCRITURA', estatus: 'ACTIVO' },
+        include: { documento: true },
+      }) : null;
+      if (vigente.storage_backend === 'SUPABASE' && (!activeProject || (draftReview && activeProject.documento.checksum_sha256 !== projectChecksum))) {
+        throw new ProjectGenerationError(409, 'PROJECT_CURRENT_VERSION_CHANGED', 'La versión vigente cambió durante la revisión. No se aplicó el reporte a otra versión.');
+      }
+      if (draftReview && activeProject?.document_role === 'DEFINITIVE_DEED') {
+        throw new ProjectGenerationError(409, 'PROJECT_VALIDATED_REOPEN_REQUIRED', 'La versión ya se aprobó; el reporte no se sustituyó.');
       }
       await tx.expedienteDocumento.updateMany({
         where: { organization_id: req.user!.organizationId, expediente_id: id, tipo_vinculo: 'REPORTE_IA_PROYECTO', estatus: 'ACTIVO' },
@@ -918,6 +975,7 @@ export const analizarProyectoConIA = async (req: Request, res: Response) => {
         categoria: 'PROYECTO',
         mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
         size_bytes: reportBuffer.length,
+        checksum_sha256: createHash('sha256').update(reportBuffer).digest('hex'),
         subido_por_id: userId,
         expediente_id: id,
         estatus: 'VIGENTE',
@@ -925,7 +983,8 @@ export const analizarProyectoConIA = async (req: Request, res: Response) => {
         datos_extraidos: { reporte_ia_proyecto: {
           proyecto_version_id: vigente.id,
           proyecto_version_numero: vigente.version_numero,
-          documentos_analizados_count: documentosParaIA.length,
+          project_checksum: projectChecksum,
+          documentos_analizados_count: Math.max(0, documentosParaIA.length - resultadoIA.documentos_no_leidos.length),
           documentos_totales_count: docsActivos.length,
           documentos_no_leidos: documentosNoLeidos,
           areas_revision: JSON.parse(JSON.stringify(resultadoIA.areas_revision)) as Prisma.InputJsonValue,
@@ -941,9 +1000,23 @@ export const analizarProyectoConIA = async (req: Request, res: Response) => {
         origen: 'EXPEDIENTE', source_entity_type: 'EXPEDIENTE', source_entity_id: id,
         source_context: 'REPORTE_IA_PROYECTO', source_key: `EXPEDIENTE:EXPEDIENTE:${id}:${document.id}:REPORTE_IA_PROYECTO`,
         document_version: `REPORTE_IA_PROYECTO:V${vigente.version_numero}`,
-        provenance: { origin: 'EXPEDIENTE', project_version: vigente.version_numero, ai_report: true },
+        provenance: { origin: 'EXPEDIENTE', project_version: vigente.version_numero, project_document_id: vigente.id, project_checksum: projectChecksum, ai_report: true },
         idempotency_key: idempotencyKey || null,
       } });
+      if (draftReview && activeProject) {
+        const existingMetadata = activeProject.documento.datos_extraidos as Prisma.JsonObject;
+        const nextMetadata = {
+          ...projectMeta(activeProject.documento),
+          nota_version: `V${vigente.version_numero} · revisión IA completada; requiere confirmación humana`,
+          review_status: 'COMPLETED', mandatory_review_completed: true,
+          reviewed_checksum: projectChecksum, review_report_document_id: document.id,
+          critical_count: observaciones.filter((item) => item.categoria === 'CRÍTICAS').length,
+        };
+        await tx.documento.update({
+          where: { id: vigente.id },
+          data: { datos_extraidos: { ...existingMetadata, proyecto: nextMetadata } },
+        });
+      }
       return { document, idempotent: false };
     }, { maxWait: 10_000, timeout: 30_000 });
     const reportDocument = persistedResult.document;
@@ -979,7 +1052,7 @@ export const analizarProyectoConIA = async (req: Request, res: Response) => {
       error_code: error?.code || 'AI_PROJECT_REVIEW_FAILED',
       error_message: error instanceof Error ? error.message : 'Fallo desconocido en revisión de proyecto',
     }));
-    const status = error instanceof PlatformDomainError ? error.status : 500;
+    const status = error instanceof PlatformDomainError || error instanceof ProjectGenerationError ? error.status : 500;
     res.status(status).json({ error: status >= 500 ? 'Error al ejecutar análisis de IA' : error.message, detail: error.message, code: error.code || 'AI_PROJECT_REVIEW_FAILED' });
   }
 };

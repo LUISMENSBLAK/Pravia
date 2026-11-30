@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import styles from '../Finance.module.css';
 import { SandboxStampAction } from './SandboxStampAction';
 import { financeService } from '../finance.service';
+import { csfRegimeCandidates } from '../csfRegimeCandidates';
 import { comparecientesService } from '../../comparecientes/comparecientes.service';
 import type { FiscalConcept, FiscalEntity, FiscalIncomeContext, FiscalProviderStatus } from '../finance.types';
 import { DocumentViewer } from '../../../components/documents/DocumentViewer';
@@ -11,6 +12,10 @@ type Line = { key: string; conceptId: string; description: string; quantity: str
 type FiscalUse = { clave:string; descripcion:string; tiposPersona:string[]; regimenesReceptor:string[];
   vigenteDesde:string; vigenteHasta:string|null };
 type SatOption = { clave: string; descripcion: string };
+const editableDraft = (state: string) => ['DRAFT', 'BORRADOR', 'PREFACTURA'].includes(state);
+const sandboxReceipt = (state: string) => ['TIMBRANDO_SANDBOX', 'RECUPERAR_SANDBOX', 'TIMBRADO_SANDBOX'].includes(state);
+const invoiceOptionLabel = (state: string, index: number) => state === 'TIMBRADO_SANDBOX'
+  ? 'CFDI Facturama · prueba' : sandboxReceipt(state) ? 'Timbrado Facturama pendiente' : `Prefactura ${index + 1}`;
 const issuerRegimes = (entity?: FiscalEntity): SatOption[] => {
   if (!entity) return [];
   return (entity.regimenes_fiscales ?? [{ clave: entity.regimen_fiscal, descripcion: 'Régimen histórico' }])
@@ -142,8 +147,9 @@ export function IncomeInvoiceGenerator({ incomeId, onClose, onChanged }: { incom
         setStatus('ready');
         return;
       }
-      const draft = nextContext.documents.find((item) => item.id === preferredDraftId && (item.estado === 'PREFACTURA' || item.estado === 'DRAFT'))
-        || nextContext.documents.find((item) => item.estado === 'PREFACTURA' || item.estado === 'DRAFT');
+      const draft = nextContext.documents.find((item) => item.id === preferredDraftId && (editableDraft(item.estado) || sandboxReceipt(item.estado)))
+        || nextContext.documents.find((item) => editableDraft(item.estado))
+        || nextContext.documents.find((item) => sandboxReceipt(item.estado));
       setDraftId(draft?.id || '');
       const initialEntityId = draft?.entidad_fiscal_id || nextEntities.find((item) => item.activa)?.id || '';
       setEntityId(initialEntityId);
@@ -196,11 +202,16 @@ export function IncomeInvoiceGenerator({ incomeId, onClose, onChanged }: { incom
     (!item.tipo_acto_id || context?.acts.some((act) => act.tipo_acto_id === item.tipo_acto_id)));
   const totals = useMemo(() => totalsFor(lines, availableConcepts), [lines, availableConcepts]);
   const currentDraft = context?.documents.find((item) => item.id === draftId);
+  const lockedByStamp = Boolean(currentDraft && sandboxReceipt(currentDraft.estado));
+  const refreshStamp = async () => {
+    try { setContext(await financeService.fiscalIncomeContext(incomeId)); onChanged(); }
+    catch { setError('No se pudo actualizar el estado del timbrado. Consulta el mismo folio en Documentos fiscales.'); }
+  };
   const savedIssuerRegime = currentDraft?.draft_payload?.fiscal_comprobante?.regimen_emisor || '';
   const issuerRegimeReady = Boolean(issuerRegime &&
     (issuerRegime === savedIssuerRegime || (!savedIssuerRegime && issuerOptions.length === 1)));
-  const savedDrafts = context?.documents.filter((item) => item.estado === 'PREFACTURA' || item.estado === 'DRAFT' || item.estado === 'BORRADOR') || [];
-  const currentReserved = cents(currentDraft?.total || '0.00') || 0n;
+  const savedDrafts = context?.documents.filter((item) => editableDraft(item.estado) || sandboxReceipt(item.estado)) || [];
+  const currentReserved = !lockedByStamp ? cents(currentDraft?.total || '0.00') || 0n : 0n;
   const availableCents = (cents(context?.remainingInvoiceableAmount || '0.00') || 0n) + currentReserved;
   const exceeds = Boolean(totals && cents(totals.total)! > availableCents);
   const ratedDraftReady = Boolean(entity && profile && invoiceRegime && totals && selectedUseCompatible && availableConcepts.length && !exceeds);
@@ -209,7 +220,7 @@ export function IncomeInvoiceGenerator({ incomeId, onClose, onChanged }: { incom
     !issuerRegimeReady&&'régimen emisor confirmado',!invoiceRegime&&'régimen receptor',!selectedUseCompatible&&'Uso CFDI compatible',!totals&&'concepto e importe',
     !form&&'forma de pago',!issuePlace&&'lugar de expedición',currency!=='MXN'&&!exchangeRate&&'tipo de cambio']
     .filter((value):value is string=>typeof value==='string');
-  const stampReason = stampMissing.length ? `Faltan: ${stampMissing.join(', ')}.` : !provider?.configured ? 'PAC no configurado.' :
+  const stampReason = stampMissing.length ? `Faltan: ${stampMissing.join(', ')}.` : !provider ? 'No se pudo confirmar el estado del proveedor fiscal.' : !provider.configured ? provider.message || 'El timbrado real no está habilitado en este entorno.' :
     !entity?.csd_key_configured||!entity.csd_password_configured ? 'CSD incompleto.' :
       !provider.realStampingVerified ? 'PAC no certificado en este entorno.' :
         'La operación de timbrado real aún no está implementada ni certificada.';
@@ -242,7 +253,7 @@ export function IncomeInvoiceGenerator({ incomeId, onClose, onChanged }: { incom
     setError(''); setNotice('');
   };
   const save = async () => {
-    if (saveInFlightRef.current || !context || !receiver || exceeds || (!ratedDraftReady && !incompleteDraftAllowed)) return;
+    if (saveInFlightRef.current || lockedByStamp || !context || !receiver || exceeds || (!ratedDraftReady && !incompleteDraftAllowed)) return;
     const incomplete = !ratedDraftReady;
     saveInFlightRef.current = true;
     setBusy(true); setError(''); setNotice('');
@@ -331,13 +342,16 @@ export function IncomeInvoiceGenerator({ incomeId, onClose, onChanged }: { incom
       if(result.sha256!==uploadedHash){
         throw new Error('La extracción no coincide con el archivo cargado. Vuelve a revisar la constancia.');
       }
-      setDetectedRegimes(result.regimenes_fiscales);
+      const candidates = csfRegimeCandidates(result);
+      setDetectedRegimes(candidates);
       setFiscalForm({ rfc: result.rfc || '', razon_social: result.razon_social || receiver?.nombre_busqueda || '',
         regimen_fiscal: result.regimenes_fiscales.length===1?result.regimenes_fiscales[0].clave:'', codigo_postal: result.codigo_postal || '' });
       setCsfState('complete');
-      setNotice((result.regimenes_documentales?.length||0)>0 && result.regimenes_fiscales.length===0
+      setNotice(result.regimenes_documentales?.some(regime=>!regime.match) && result.regimenes_fiscales.length===0
         ? 'CSF conservada. El régimen aparece sin clave SAT explícita: confirma su clave contra el catálogo antes de guardar; PRAVIA no la asigna automáticamente.'
-        : 'CSF conservada en el archivo del compareciente. Datos extraídos como sugerencia: revisa y confirma.');
+        : candidates.length > result.regimenes_fiscales.length
+          ? 'CSF conservada. El catálogo SAT propone una clave por denominación; selecciónala y confirma los datos antes de guardar.'
+          : 'CSF conservada en el archivo del compareciente. Datos extraídos como sugerencia: revisa y confirma.');
     } catch {
       setCsfState('processing-error');
       setError('La CSF se cargó y permanece disponible, pero no pudimos extraer sus datos. Revisa el documento y captura los datos fiscales manualmente.');
@@ -369,7 +383,7 @@ export function IncomeInvoiceGenerator({ incomeId, onClose, onChanged }: { incom
       {status === 'ready' && context && <div className={styles.invoiceGeneratorBody}>
         <div className={styles.invoiceContext}><strong>{context.income.expediente.numero_pravia}</strong><span>{context.income.expediente.cliente_alias || 'Expediente'}</span><span>Ingreso facturable {money(context.facturableAmount)}</span><span>Facturado {money(context.invoicedAmount)}</span><span>Reservado en prefacturas {money(context.reservedDraftAmount)}</span><b>Disponible para esta prefactura {money(fixed(availableCents))}</b></div>
         <div className={styles.invoiceProvenanceSummary}><span>Acto: {context.acts.map((item) => item.tipo_acto.nombre).join(', ') || 'sin acto activo'}</span><span>Responsable: {context.income.expediente.abogado ? `${context.income.expediente.abogado.nombre} ${context.income.expediente.abogado.apellido || ''}`.trim() : 'sin dato confirmado'}</span><span>Presupuesto: {context.income.expediente.presupuesto ? `${money(context.income.expediente.presupuesto.total)} · v${context.income.expediente.presupuesto.version}` : 'sin presupuesto estructurado'}</span><span>Concepto reportado: {context.income.concepto_contexto || 'sin dato confirmado'}</span><span>Fecha del ingreso: {context.income.fecha_ingreso ? new Date(context.income.fecha_ingreso).toLocaleDateString('es-MX') : 'sin dato confirmado'}</span></div>
-        {savedDrafts.length > 0 && <div className={styles.invoiceDraftPicker}><label>Continuar prefactura<select value={draftId} onChange={(event) => selectDraft(event.target.value)}><option value="">Nueva prefactura</option>{savedDrafts.map((draft, index) => <option key={draft.id} value={draft.id}>Prefactura {index + 1} · {money(draft.total)} · {draft.created_at ? new Date(draft.created_at).toLocaleDateString('es-MX') : 'sin fecha'}</option>)}</select></label><small>Una prefactura reserva saldo, pero todavía no es un CFDI timbrado.</small></div>}
+        {savedDrafts.length > 0 && <div className={styles.invoiceDraftPicker}><label>Continuar prefactura<select value={draftId} onChange={(event) => selectDraft(event.target.value)}><option value="">Nueva prefactura</option>{savedDrafts.map((draft, index) => <option key={draft.id} value={draft.id}>{invoiceOptionLabel(draft.estado, index)} · {money(draft.total)} · {draft.created_at ? new Date(draft.created_at).toLocaleDateString('es-MX') : 'sin fecha'}</option>)}</select></label><small>Una prefactura reserva saldo, pero todavía no es un CFDI timbrado.</small></div>}
         <section className={styles.invoiceGeneratorSection}><header><span>1</span><h3>Receptor</h3><small>Autocargado desde expediente</small></header>
           <label>Compareciente del expediente<select value={receiverId} disabled={Boolean(draftId) || busy} onChange={(event) => { setReceiverId(event.target.value); setEditingFiscalProfile(false); setCsfState('idle'); setDetectedRegimes([]); setFiscalForm({ rfc: '', razon_social: '', regimen_fiscal: '', codigo_postal: '' }); const nextProfile=context.receivers.find((item)=>item.compareciente.id===event.target.value)?.compareciente.fiscalProfile;setInvoiceRegime(nextProfile?.regimenes_fiscales?.length===1?nextProfile.regimenes_fiscales[0].clave:!nextProfile?.regimenes_fiscales?nextProfile?.regimen_fiscal||'':''); }}><option value="">Seleccionar receptor</option>{context.receivers.map((item) => <option key={item.id} value={item.compareciente.id}>{item.compareciente.nombre_busqueda}</option>)}</select></label>
           {profile && !editingFiscalProfile ? <div className={styles.invoiceAutofill}><strong>{profile.razon_social}</strong><span>RFC {profile.rfc} · {confirmedRegimes.length} régimen(es) conservados · CP {profile.codigo_postal}</span><small>Perfil fiscal confirmado · versión {profile.version}</small><button type="button" disabled={busy} onClick={() => { setFiscalForm({ rfc: profile.rfc, razon_social: profile.razon_social, regimen_fiscal: profile.regimen_fiscal, codigo_postal: profile.codigo_postal }); setDetectedRegimes(confirmedRegimes.map((item) => ({ clave: item.clave, descripcion: item.descripcion || '' }))); setEditingFiscalProfile(true); }}>Editar datos fiscales</button><label>Régimen para esta factura<select value={invoiceRegime} onChange={event=>setInvoiceRegime(event.target.value)}><option value="">Seleccionar régimen confirmado</option>{confirmedRegimes.map(item=><option key={item.clave} value={item.clave}>{item.clave} — {item.descripcion||'Descripción pendiente de catálogo'}</option>)}</select></label></div> : receiver && <div className={styles.invoiceFiscalReview}><p>{profile ? 'Corrige los datos fiscales confirmados. La versión anterior y el historial de auditoría se conservan.' : 'Faltan datos fiscales confirmados para este compareciente. La extracción de CSF exige revisión humana.'}</p><label className={styles.invoiceFile}><UploadCloud/> Cargar CSF para extraer datos<input type="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" onChange={(event) => void extract(event.target.files?.[0])}/></label>{(csfState === 'uploading' || csfState === 'extracting') && <small role="status">{csfState === 'uploading' ? 'Cargando CSF…' : 'CSF cargada · extrayendo datos…'}</small>}{uploadedCsfReceiverId === receiver.id && <small role="status">{csfState === 'processing-error' ? 'CSF cargada — error de extracción. El documento sigue disponible.' : 'CSF guardada en documentos del compareciente.'}</small>}<div className={styles.invoiceFieldGrid}><label>RFC<input value={fiscalForm.rfc} onChange={(event) => setFiscalForm({ ...fiscalForm, rfc: event.target.value })}/></label><label>Nombre fiscal<input value={fiscalForm.razon_social} onChange={(event) => setFiscalForm({ ...fiscalForm, razon_social: event.target.value })}/></label><label>Régimen<select value={fiscalForm.regimen_fiscal} onChange={event=>setFiscalForm({...fiscalForm,regimen_fiscal:event.target.value})}><option value="">Seleccionar régimen SAT verificado</option>{(detectedRegimes.length ? reviewRegimes.filter(item=>detectedRegimes.some(found=>found.clave===item.clave)) : reviewRegimes).map(item=><option key={item.clave} value={item.clave}>{item.clave} — {item.descripcion}</option>)}</select></label><label>CP fiscal<input value={fiscalForm.codigo_postal} onChange={(event) => setFiscalForm({ ...fiscalForm, codigo_postal: event.target.value })}/></label></div>{detectedRegimes.length>1&&<p>Se conservarán los {detectedRegimes.length} regímenes detectados; después elegirás uno para esta factura.</p>}<button type="button" disabled={busy} onClick={() => void confirmProfile()}>{profile ? 'Guardar corrección fiscal' : 'Confirmar y guardar datos fiscales'}</button>{profile && <button type="button" disabled={busy} onClick={() => setEditingFiscalProfile(false)}>Cancelar edición fiscal</button>}</div>}
@@ -394,17 +408,17 @@ export function IncomeInvoiceGenerator({ incomeId, onClose, onChanged }: { incom
         <section className={styles.invoiceGeneratorSection}><header><span>4</span><h3>Conceptos</h3><small>Claves e impuestos configurados por la Notaría</small></header>{!availableConcepts.length && <p className={styles.invoiceWarning}>No hay conceptos fiscales activos para este emisor y los actos del expediente. Configúralos con el responsable fiscal antes de generar.</p>}{lines.map((line, index) => <div className={styles.invoiceConceptLine} key={line.key}><div className={styles.invoiceFieldGrid}><label>Concepto {index + 1}<select value={line.conceptId} onChange={(event) => { const selected = availableConcepts.find((item) => item.id === event.target.value); changeLine(line.key, { conceptId: event.target.value, description: selected?.descripcion || "" }); }}><option value="">Seleccionar concepto configurado</option>{availableConcepts.map((item) => <option key={item.id} value={item.id}>{item.descripcion} · {item.clave_prod_serv}</option>)}</select></label><label>Descripción para esta factura<input value={line.description} maxLength={1000} onChange={(event) => changeLine(line.key, { description: event.target.value })} placeholder="Describe el servicio de esta factura" /></label><label>Cantidad<input inputMode="decimal" value={line.quantity} onChange={(event) => changeLine(line.key, { quantity: event.target.value })}/></label><label>Valor unitario sin impuestos<input inputMode="decimal" value={line.unitPrice} onChange={(event) => changeLine(line.key, { unitPrice: event.target.value })} placeholder="0.00"/></label></div>{line.conceptId && <p>Clave SAT {availableConcepts.find((item) => item.id === line.conceptId)?.clave_prod_serv} · Unidad {availableConcepts.find((item) => item.id === line.conceptId)?.clave_unidad} · Tasas según configuración.</p>}{lines.length > 1 && <button type="button" aria-label={`Quitar concepto ${index + 1}`} onClick={() => setLines((current) => current.filter((item) => item.key !== line.key))}><Trash2/> Quitar</button>}</div>)}<button type="button" className={styles.invoiceSecondary} disabled={lines.length >= 20} onClick={() => setLines((current) => [...current, emptyLine()])}><Plus/> Agregar concepto</button></section>
         <section className={styles.invoiceGeneratorSection}><header><span>5</span><h3>Totales</h3><small>Derivados, no editables</small></header>{totals ? <dl className={styles.invoiceTotals}><div><dt>Subtotal</dt><dd>{money(totals.subtotal)}</dd></div><div><dt>Impuestos trasladados</dt><dd>{money(totals.transferred)}</dd></div><div><dt>Retenciones</dt><dd>−{money(totals.retained)}</dd></div><div><dt>Total prefactura</dt><dd>{money(totals.total)}</dd></div></dl> : <p>Selecciona concepto, cantidad y valor unitario para calcular importes.</p>}{exceeds && <p className={styles.invoiceWarning} role="alert">El total excede el saldo disponible de {money(fixed(availableCents))}.</p>}</section>
         <section className={styles.invoiceGeneratorSection}><header><span>6</span><h3>Prefactura PDF y timbrado</h3><small>Documento de trabajo sin validez fiscal</small></header>
-          <div className={styles.invoicePreview}><FileText/><div><strong>{currentDraft?.internal_folio || (draftId ? 'Borrador guardado' : 'Todavía no hay prefactura')}</strong><p>{receiver?.nombre_busqueda || 'Receptor pendiente'} · {entity?.razon_social || 'Emisor pendiente'} · {totals ? money(totals.total) : 'Total pendiente'}</p><small>Sin UUID fiscal · Sin XML timbrado · Sin PDF fiscal definitivo</small></div></div>
-          {draftId && !issuerRegimeReady && <p className={styles.invoiceWarning}>Selecciona y guarda el régimen del emisor antes de generar el PDF.</p>}
-          {draftId && <button type="button" className={styles.invoiceSecondary} disabled={busy || !issuerRegimeReady || currentDraft?.draft_payload?.incomplete_income === true} onClick={() => void generatePdf()}>{busy ? <LoaderCircle className={styles.invoiceSpinner}/> : <FileText/>}{versions.length ? 'Regenerar PDF (nueva versión)' : 'Generar prefactura PDF'}</button>}
+          {!lockedByStamp && <div className={styles.invoicePreview}><FileText/><div><strong>{currentDraft?.internal_folio || (draftId ? 'Borrador guardado' : 'Todavía no hay prefactura')}</strong><p>{receiver?.nombre_busqueda || 'Receptor pendiente'} · {entity?.razon_social || 'Emisor pendiente'} · {totals ? money(totals.total) : 'Total pendiente'}</p><small>Sin UUID fiscal · Sin XML timbrado · Sin PDF fiscal definitivo</small></div></div>}
+          {draftId && !lockedByStamp && !issuerRegimeReady && <p className={styles.invoiceWarning}>Selecciona y guarda el régimen del emisor antes de generar el PDF.</p>}
+          {draftId && !lockedByStamp && <button type="button" className={styles.invoiceSecondary} disabled={busy || !issuerRegimeReady || currentDraft?.draft_payload?.incomplete_income === true} onClick={() => void generatePdf()}>{busy ? <LoaderCircle className={styles.invoiceSpinner}/> : <FileText/>}{versions.length ? 'Regenerar PDF (nueva versión)' : 'Generar prefactura PDF'}</button>}
           {currentDraft?.draft_payload?.incomplete_income && <p className={styles.invoiceWarning}>Borrador incompleto: todavía no reserva saldo ni puede generar PDF. Los conceptos e importes se guardarán al completar la prefactura.</p>}
-          {!draftId && <p>Guarda primero el borrador. Después podrás generar el PDF real, verlo y descargarlo.</p>}
-          {versions.length > 0 && <ul className={styles.invoicePdfVersions}>{versions.map((item) => <li key={item.id}><div><strong>{item.documento.nombre_original}</strong><small>v{item.version} · {new Date(item.created_at).toLocaleString('es-MX')} · SHA-256 {item.pdf_sha256.slice(0, 12)}…</small></div><div><button type="button" aria-label={`Ver PDF versión ${item.version}`} onClick={() => void openPdf(item.version, item.documento.nombre_original)}><Eye/>Ver PDF</button><button type="button" aria-label={`Descargar PDF versión ${item.version}`} onClick={() => void downloadPdf(item.version)}><Download/>Descargar</button></div></li>)}</ul>}
-          {provider?.sandboxStampingEnabled && currentDraft ? <SandboxStampAction item={currentDraft} provider={provider} onChanged={() => void load()}/> : <><button type="button" disabled title={stampReason}>Timbrar CFDI</button><p className={styles.invoiceWarning}>Timbrado no disponible: {stampReason}</p></>}
+          {!draftId && <p>Guarda primero el borrador. La prefactura PDF sirve para revisar datos; el XML y el PDF definitivos se obtienen de Facturama al timbrar.</p>}
+          {!lockedByStamp && versions.length > 0 && <ul className={styles.invoicePdfVersions}>{versions.map((item) => <li key={item.id}><div><strong>{item.documento.nombre_original}</strong><small>v{item.version} · {new Date(item.created_at).toLocaleString('es-MX')} · SHA-256 {item.pdf_sha256.slice(0, 12)}…</small></div><div><button type="button" aria-label={`Ver PDF versión ${item.version}`} onClick={() => void openPdf(item.version, item.documento.nombre_original)}><Eye/>Ver PDF</button><button type="button" aria-label={`Descargar PDF versión ${item.version}`} onClick={() => void downloadPdf(item.version)}><Download/>Descargar</button></div></li>)}</ul>}
+          {provider && currentDraft && (provider.sandboxStampingEnabled || currentDraft.estado === 'TIMBRADO_SANDBOX') ? <SandboxStampAction key={currentDraft.id} item={currentDraft} provider={provider} onChanged={() => void refreshStamp()}/> : <><button type="button" disabled title={stampReason}>Timbrar CFDI</button><p className={styles.invoiceWarning}>Timbrado no disponible: {stampReason}</p></>}
         </section>
         {error && <p className={styles.invoiceError} role="alert">{error}</p>}{notice && <p className={styles.invoiceNotice} role="status">{notice}</p>}
       </div>}
-      {status === 'ready' && <footer className={styles.invoiceGeneratorFooter}><button type="button" onClick={onClose}>Cerrar</button>{draftId && !versions.length && <button type="button" disabled={busy} onClick={() => void remove()}><Trash2/>Eliminar borrador</button>}<button type="button" className={styles.invoiceSave} disabled={busy || !context || !receiver || exceeds || (!ratedDraftReady && !incompleteDraftAllowed)} onClick={() => void save()}>{busy ? 'Guardando…' : ratedDraftReady ? draftId ? 'Guardar cambios' : 'Guardar borrador' : 'Guardar borrador incompleto'}</button></footer>}
+      {status === 'ready' && <footer className={styles.invoiceGeneratorFooter}><button type="button" onClick={onClose}>Cerrar</button>{!lockedByStamp && <>{draftId && !versions.length && <button type="button" disabled={busy} onClick={() => void remove()}><Trash2/>Eliminar borrador</button>}<button type="button" className={styles.invoiceSave} disabled={busy || !context || !receiver || exceeds || (!ratedDraftReady && !incompleteDraftAllowed)} onClick={() => void save()}>{busy ? 'Guardando…' : ratedDraftReady ? draftId ? 'Guardar cambios' : 'Guardar borrador' : 'Guardar borrador incompleto'}</button></>}</footer>}
       <DocumentViewer open={Boolean(viewer)} name={viewer?.name || 'Prefactura'} mimeType="application/pdf" url={viewer?.url} loading={viewer?.loading} error={viewer?.error} onClose={() => setViewer(null)} onDownload={viewer ? () => void downloadPdf(viewer.version) : undefined} />
     </aside>
   </div>;

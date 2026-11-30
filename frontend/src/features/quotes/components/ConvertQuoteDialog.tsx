@@ -5,6 +5,9 @@ import { quotesService } from '../quotes.service';
 import type { Quote, QuoteActTypeOption } from '../quotes.types';
 import { QuoteActionDialog } from './QuoteActionDialog';
 import { useAuth } from '../../auth/AuthProvider';
+import { ComparecientePicker } from '../../comparecientes/components/ComparecientePicker';
+import type { ComparecienteListItem } from '../../comparecientes/comparecientes.types';
+import { quoteClientName } from '../quoteFormatters';
 import styles from '../Quotes.module.css';
 
 type Result = { id: string; numero_pravia?: string; idempotent?: boolean };
@@ -13,6 +16,9 @@ export function ConvertQuoteDialog({ quote, onClose, onDone }: { quote: Quote; o
   const { user } = useAuth();
   const localNow = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 23);
   const canonical = Boolean(quote.workflow?.stage);
+  const existingApplicant = quote.solicitante_formal;
+  const needsApplicant = canonical && (!existingApplicant || Boolean(existingApplicant.archived_at) || (Boolean(existingApplicant.estatus) && existingApplicant.estatus !== 'ACTIVO'));
+  const [newApplicant, setNewApplicant] = useState<ComparecienteListItem | null>(null);
   const [effectiveAt, setEffectiveAt] = useState(localNow);
   const [key] = useState(() => crypto.randomUUID());
   const [saving, setSaving] = useState(false);
@@ -89,6 +95,7 @@ export function ConvertQuoteDialog({ quote, onClose, onDone }: { quote: Quote; o
     if (!selectedActId) { setError('Selecciona el tipo de acto que tendrá el expediente.'); return; }
     if (!responsibles.some((row) => row.id === responsibleId)) { setError('Selecciona un responsable activo de esta Notaría.'); return; }
     if (!rolesConfirmed) { setError('Confirma la participación del solicitante formal en cada acto.'); return; }
+    if (needsApplicant && !newApplicant) { setError('Vincula un compareciente activo como cliente.'); return; }
     setSaving(true);
     setError('');
     try {
@@ -98,7 +105,7 @@ export function ConvertQuoteDialog({ quote, onClose, onDone }: { quote: Quote; o
       onDone(await quotesService.convert(quote.id, canonical
         ? { expectedVersion: quote.workflow!.version, idempotencyKey: key, confirm: true,
           effectiveAt: new Date(effectiveAt).toISOString(), tipoActoId: selectedActId, abogadoId: responsibleId,
-          folioSeries: selectedSeries || undefined, solicitanteCaracterPorActo }
+          folioSeries: selectedSeries || undefined, formalApplicantId: newApplicant?.id, solicitanteCaracterPorActo }
         : { tipoActoId: selectedActId, abogadoId: responsibleId, folioSeries: selectedSeries || undefined }));
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'No se pudo crear el expediente.');
@@ -110,17 +117,20 @@ export function ConvertQuoteDialog({ quote, onClose, onDone }: { quote: Quote; o
 
   return <QuoteActionDialog title="Convertir a expediente" description="Se creará un expediente con todos los actos aceptados, sin aplicar movimientos financieros." onClose={onClose} footer={<>
     <button type="button" className={styles.secondaryButton} onClick={onClose}>Cancelar</button>
-    <button type="button" className={styles.primaryButton} disabled={saving || actsStatus !== 'ready' || responsibleStatus !== 'ready' || !responsibleId || !selectedActId || !rolesConfirmed || !quote.conversion?.eligible || (canonical && !effectiveAt)} onClick={convert}>
+    <button type="button" className={styles.primaryButton} disabled={saving || actsStatus !== 'ready' || responsibleStatus !== 'ready' || !responsibleId || !selectedActId || !rolesConfirmed || !quote.conversion?.eligible || (canonical && !effectiveAt) || (needsApplicant && !newApplicant)} onClick={convert}>
       {saving && <LoaderCircle className={styles.spin} size={17} />}Convertir en expediente
     </button>
   </>}>
     <dl className={styles.confirmationList}>
-      <div><dt>Cliente</dt><dd>{quote.solicitante_formal?.nombre_busqueda || quote.prospecto?.nombre || 'Sin cliente seleccionado'}</dd></div>
+      <div><dt>Cliente</dt><dd>{quoteClientName(quote)}</dd></div>
       <div><dt>Actos</dt><dd>{actTypes.length ? actTypes.map((item) => item.nombre).join(' · ') : quote.prospecto?.tipo_acto || 'Sin especificar'}</dd></div>
       <div><dt>Solicitante formal</dt><dd>{quote.solicitante_formal?.nombre_busqueda || 'Sin confirmar'}</dd></div>
       <div><dt>Cotización</dt><dd>{quote.numero_cotizacion || quote.numero_solicitud}</dd></div>
       <div><dt>Responsable de cotización</dt><dd>{quote.creada_por?.nombre || 'Sin responsable visible'}</dd></div>
     </dl>
+    {needsApplicant && (user?.permissions?.includes('comparecientes.read')
+      ? <ComparecientePicker label="Vincular cliente con un compareciente" value={newApplicant} onChange={(next) => { setNewApplicant(next); setApplicantRoles({}); }} disabled={saving} />
+      : <p role="note">Se necesita permiso de lectura de Comparecientes para vincular al cliente.</p>)}
     <label className={styles.confirmDate}><span>Responsable del expediente</span><select aria-label="Responsable del expediente" value={responsibleId} onChange={(event) => setResponsibleId(event.target.value)} disabled={responsibleStatus !== 'ready'}>
       <option value="">{responsibleStatus === 'loading' ? 'Cargando responsables…' : 'Seleccionar responsable autorizado'}</option>
       {responsibles.map((row) => <option key={row.id} value={row.id}>{[row.nombre, row.apellido].filter(Boolean).join(' ')}</option>)}
@@ -140,7 +150,7 @@ export function ConvertQuoteDialog({ quote, onClose, onDone }: { quote: Quote; o
     {canonical && quote.actos?.map((act) => {
       const type = actTypes.find((item) => item.id === act.tipo_acto_id);
       return <label className={styles.confirmDate} key={act.id}>
-        <span>Carácter de {quote.solicitante_formal?.nombre_busqueda || 'solicitante formal'} en {act.tipo_acto.nombre}</span>
+        <span>Carácter de {newApplicant?.nombre || (!needsApplicant && existingApplicant?.nombre_busqueda) || 'solicitante formal'} en {act.tipo_acto.nombre}</span>
         <select aria-label={`Carácter del solicitante en ${act.tipo_acto.nombre}`} value={applicantRoles[act.id] || ''} onChange={(event) => setApplicantRoles((current) => ({ ...current, [act.id]: event.target.value }))} disabled={actsStatus !== 'ready'}>
           <option value="">Selecciona su participación</option>
           <option value="NO_PARTICIPA">No participa como compareciente en este acto</option>

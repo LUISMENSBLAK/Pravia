@@ -20,6 +20,16 @@ describe('Timbrado sandbox visible and explicit',()=>{
     auth.permissions=[];render(<SandboxStampAction item={{...item,receptor_rfc:'REAL010101AA1'}} provider={provider} onChanged={()=>{}}/>);expect(screen.getByRole('button')).toBeDisabled();
   });
   it('does not expose sandbox action when disabled',()=>{const {container}=render(<SandboxStampAction item={item} provider={{...provider,sandboxStampingEnabled:false}} onChanged={()=>{}}/>);expect(container).toBeEmptyDOMElement();});
+  it('does not substitute the issuer; accepts the one explicitly authorized by the API',async()=>{
+    const branded={...item,emisor_rfc:'TQA990101QA1'};
+    const {rerender}=render(<SandboxStampAction item={branded} provider={provider} onChanged={()=>{}}/>);
+    expect(screen.getByRole('checkbox')).toBeDisabled();
+    vi.mocked(financeService.stampSandboxDraft).mockResolvedValueOnce({} as any);
+    rerender(<SandboxStampAction item={branded} provider={{...provider,sandboxIssuerRfcs:[item.emisor_rfc,branded.emisor_rfc]}} onChanged={()=>{}}/>);
+    fireEvent.click(screen.getByRole('checkbox'));fireEvent.click(screen.getByRole('button'));
+    expect(await screen.findByRole('status')).toHaveTextContent('XML y PDF de Facturama');
+    expect(financeService.stampSandboxDraft).toHaveBeenCalledWith(branded.id,branded.updated_at);
+  });
   it('marks completed test distinctly and never offers another stamp',()=>{render(<SandboxStampAction item={{...item,estado:'TIMBRADO_SANDBOX'}} provider={provider} onChanged={()=>{}}/>);expect(screen.queryByRole('button',{name:'Timbrar PRUEBA sandbox'})).not.toBeInTheDocument();expect(screen.getByRole('button',{name:'Ver PDF de prueba'})).toBeInTheDocument();expect(screen.getByRole('status')).toHaveTextContent('Prueba terminada');});
   it('shows actual failure instead of success and reloads persisted status',async()=>{
     vi.mocked(financeService.stampSandboxDraft).mockRejectedValue(new Error('Resultado desconocido; conciliar'));const changed=vi.fn();render(<SandboxStampAction item={item} provider={provider} onChanged={changed}/>);fireEvent.click(screen.getByRole('checkbox'));fireEvent.click(screen.getByRole('button'));expect(await screen.findByRole('alert')).toHaveTextContent('Resultado desconocido');expect(changed).toHaveBeenCalled();

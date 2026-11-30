@@ -28,14 +28,14 @@ describe('OCR local de identificaciones', () => {
     const result = await extractCurpPdf(pdf, 'curp-qa');
     expect(result).toMatchObject({ source: 'LOCAL_OCR_PDF', requires_human_confirmation: true,
       fields: { curp: { normalized: curp, page: 1, document_id: 'curp-qa', block: null, status: 'DETECTED_UNCONFIRMED' } } });
-  }, 25_000);
+  }, 90_000);
 
   it('deja para revisión la CURP si no puede distinguir 0 de O en la posición variable', async () => {
     const pdf = await scannedPdf([scanLabel, 'Clave Unica de Registro de Poblacion', 'Clave:', 'GARA900101HDFRBC09']);
     const result = await extractCurpPdf(pdf, 'curp-ambiguo-qa');
     expect(result.fields.curp).toBeNull();
     expect(result.warnings).toContain('CURP_CARACTER_AMBIGUO');
-  }, 25_000);
+  }, 90_000);
 
   it('omite un valor ambiguo de identificación en vez de elegirlo', async () => {
     const pdf = await scannedPdf([scanLabel, 'Credencial para votar', 'CIC: 123456789', 'CIC: 987654321', 'OCR: 1234567890123']);
@@ -43,7 +43,7 @@ describe('OCR local de identificaciones', () => {
     expect(result).toMatchObject({ recognized: true, method: 'LOCAL_OCR_PDF', status: 'REVIEW_REQUIRED',
       identificadores_ine: { ocr: '1234567890123' }, fields: [] });
     expect(result.identificadores_ine.cic).toBeUndefined();
-  }, 25_000);
+  }, 90_000);
 
   it('no atribuye un identificador a una foto sin la cabecera correspondiente', async () => {
     const canvas = createCanvas(1200, 500);
@@ -58,13 +58,29 @@ describe('OCR local de identificaciones', () => {
     expect(ine).toMatchObject({ recognized: false, method: 'LOCAL_OCR_IMAGE', fields: [], status: 'REVIEW_REQUIRED' });
     expect(ine.identificadores_ine.cic).toBeUndefined();
     expect(ine.identificadores_ine.ocr).toBeUndefined();
-  }, 25_000);
+  }, 90_000);
 
   it('rechaza dimensiones excesivas y tipo declarado incorrecto antes de iniciar OCR', async () => {
     const png = createCanvas(6010, 20).toBuffer('image/png');
     await expect(extractIdentityImageWithLocalOcr(png, 'foto-grande', 'INE', 'image/png')).rejects.toThrow('IDENTITY_OCR_IMAGE_DIMENSIONS');
     await expect(extractIdentityImageWithLocalOcr(png, 'tipo-incorrecto', 'INE', 'image/jpeg')).rejects.toThrow('IDENTITY_OCR_IMAGE_DIMENSIONS');
   });
+
+  it('recupera localmente una INE sintética invertida y conserva el carácter dudoso como evidencia, no como propuesta', async () => {
+    const canvas = createCanvas(1200, 620);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ece6d8';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.translate(canvas.width, canvas.height);
+    ctx.rotate(Math.PI);
+    ctx.font = '44px sans-serif'; ctx.fillStyle = '#222';
+    [scanLabel, 'Credencial para votar', 'CURP: GARA900101HDFRBC09'].forEach((line, index) => ctx.fillText(line, 72, 150 + 86 * index));
+    const result = await extractIdentityImageWithLocalOcr(canvas.toBuffer('image/jpeg', 70), 'ine-invertida-qa', 'INE', 'image/jpeg');
+    expect(result).toMatchObject({ recognized: true, status: 'REVIEW_REQUIRED',
+      uncertain_curp_observations: [{ page: 1, position: 17, observed_characters: [expect.stringMatching(/^[0O]$/)] }] });
+    expect(result.warnings).toContain('CURP_CARACTER_AMBIGUO');
+    expect(result.fields).not.toEqual(expect.arrayContaining([expect.objectContaining({ campo: 'curp' })]));
+  }, 90_000);
 
   it('conserva la extracción de la CSF válida cuando una CURP del mismo lote no se identifica', async () => {
     const execute = vi.fn();
@@ -82,5 +98,5 @@ describe('OCR local de identificaciones', () => {
     expect(result.alertas).toContain('El escaneo no se pudo identificar como constancia CURP.');
     expect(result.errores).toEqual([expect.objectContaining({ documento_id: 'curp', nombre: 'curp-qa.pdf', code: 'CURP_DOCUMENT_NOT_RECOGNIZED' })]);
     expect(result.documentos_csf?.[0].source).toBe('LOCAL_OCR_PDF');
-  }, 30_000);
+  }, 90_000);
 });

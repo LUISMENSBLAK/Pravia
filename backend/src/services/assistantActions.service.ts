@@ -49,14 +49,19 @@ export type AssistantActionContext = {
 type FieldType = 'string' | 'number' | 'boolean' | 'string[]' | 'object';
 type Field = { type: FieldType; required?: boolean; enum?: readonly string[]; max?: number };
 type ActionResult = { entityType: string; entityId?: string; message: string; refresh: string; details?: Array<{ label: string; value: string }> };
-function resultSources(result: ActionResult, args: Record<string, any>) {
+export function resultSources(result: ActionResult, args: Record<string, any>) {
   const routes: Record<string, string> = { Cotizacion: '/cotizaciones/', Prospecto: '/prospectos/', Compareciente: '/comparecientes/', Predio: '/predios/', Expediente: '/expedientes/' };
   if (!result.entityId) return undefined;
-  if (result.entityType === 'Documento') return [{ id: result.entityId, entityId: result.entityId, type: 'Documento', label: 'Documento generado' }];
+  const caseSections: Record<string, string> = { proyecto: 'proyecto', comparecientes: 'comparecientes', predios: 'predios', actos: 'actos', finanzas: 'finanzas', seguimiento: 'seguimiento', presupuesto: 'presupuesto', cumplimiento: 'cumplimiento', documentos: 'documentos', isr: 'isr', plantillas: 'plantillas', actividad: 'actividad' };
+  const section = caseSections[result.refresh];
+  const caseId = result.entityType === 'Expediente' ? result.entityId : args.expediente_id;
   let reference = routes[result.entityType] ? routes[result.entityType] + encodeURIComponent(result.entityId) : undefined;
+  if (caseId && section && (!reference || result.entityType === 'Expediente')) reference = `/expedientes/${encodeURIComponent(caseId)}#${section}`;
   if (result.entityType === 'EventoAgenda') reference = `/agenda#evento=${encodeURIComponent(result.entityId)}`;
-  if (!reference && args.expediente_id) reference = `/expedientes/${encodeURIComponent(args.expediente_id)}#${({ proyecto: 'proyecto', comparecientes: 'comparecientes', predios: 'predios', actos: 'actos', finanzas: 'finanzas', seguimiento: 'seguimiento', presupuesto: 'finanzas' } as Record<string, string>)[result.refresh] || 'documentos'}`;
-  return reference ? [{ id: result.entityId, entityId: result.entityId, type: 'Resultado', label: 'Ver cambios', reference }] : undefined;
+  if (result.entityType === 'Documento' && !reference && args.quote_id) reference = `/cotizaciones/${encodeURIComponent(args.quote_id)}`;
+  const actionLink = reference ? [{ id: result.entityId, entityId: result.entityId, type: 'Resultado', label: 'Ver cambios', reference }] : [];
+  if (result.entityType === 'Documento') return [...actionLink, { id: `documento-${result.entityId}`, entityId: result.entityId, type: 'Documento', label: 'Documento generado' }];
+  return actionLink.length ? actionLink : undefined;
 }
 type ActionPreview = {
   object?: { type: string; id?: string; label?: string };

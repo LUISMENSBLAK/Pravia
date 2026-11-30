@@ -10,6 +10,11 @@ describe('COT-IA-001 proposal math',()=>{
   it('usa mediana y no promedio sensible a outliers',()=>expect(buildComparableProposal([row('Honorarios','100','q1'),row('Honorarios','110','q2'),row('Honorarios','9999','q3')])[0]).toMatchObject({importe:110,explanation:{sample_size:3,range:{min:100,median:110,max:9999}}}));
   it('mediana par usa los dos valores centrales',()=>expect(buildComparableProposal([row('Honorarios','100','q1'),row('Honorarios','200','q2')])[0].importe).toBe(150));
   it('no cuenta dos conceptos de la misma cotización como dos comparables',()=>expect(buildComparableProposal([row('Honorarios','100','q1'),row('honorarios','200','q1')])[0].explanation.sample_size).toBe(1));
+  it('unifica honorarios y honorarios notariales sin duplicar su peso ni mezclar servicios específicos',()=>{
+    const items=buildComparableProposal([row('Honorarios','100','q1'),row('Honorarios notariales','100','q1'),row('Honorarios notariales','300','q2'),row('Honorarios de traducción','50','q2')]);
+    expect(items).toEqual(expect.arrayContaining([expect.objectContaining({ importe:200, explanation:expect.objectContaining({sample_size:2}) }),expect.objectContaining({ importe:50, concepto:'Honorarios de traducción' })]));
+    expect(items).toHaveLength(2);
+  });
   it('no mezcla un concepto comercial con un homónimo fiscal',()=>expect(buildComparableProposal([row('Avalúo profesional','100','q1'),row('Avalúo profesional','200','q2',PresupuestoConceptoCategoria.IMPUESTOS_DERECHOS)])).toEqual([expect.objectContaining({importe:100,categoria:PresupuestoConceptoCategoria.HONORARIOS})]));
   it('produce propuesta vacía sin históricos validados',()=>expect(buildComparableProposal([])).toEqual([]));
   it('excluye IVA, impuestos y derechos del histórico porque requieren regla determinística',()=>expect(buildComparableProposal([row('Honorarios','100','q1'),row('IVA','16','q1',PresupuestoConceptoCategoria.IVA_HONORARIOS),row('ISABI','250','q1',PresupuestoConceptoCategoria.IMPUESTOS_DERECHOS)])).toEqual([expect.objectContaining({concepto:'Honorarios',categoria:PresupuestoConceptoCategoria.HONORARIOS})]));

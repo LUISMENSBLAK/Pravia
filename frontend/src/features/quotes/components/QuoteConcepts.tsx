@@ -92,7 +92,7 @@ export function QuoteConcepts({ quote, canWrite: canWriteInput, onSaved, notify 
         tratamiento_iva: '', iva_tasa: '', regla_fiscal_fuente: '', regla_fiscal_version: '',
       })));
       setOrigin('IMPORTADO');
-      setImportNotice(`${result.rubros.length} renglones detectados. Revisa categoría, concepto e importe antes de guardar.`);
+      setImportNotice(`${result.rubros.length} renglones detectados. Revisa categoría, concepto e importe antes de guardar.${result.suma_valida === false && result.mensaje_validacion ? ` ${result.mensaje_validacion}` : ''}`);
     } catch (cause) { setError(cause instanceof Error ? cause.message : 'No pudimos leer el documento.'); }
     finally { setImporting(false); }
   };

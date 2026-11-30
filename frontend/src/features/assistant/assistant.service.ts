@@ -25,6 +25,7 @@ export type SendAssistantInput = {
   suggestionId?: string;
   conversationId?: string;
   clientMessageId?: string;
+  attemptId?: string;
   attachmentIds?: string[];
   history?: Array<{ role: 'user' | 'assistant'; content: string }>;
 };

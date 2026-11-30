@@ -4,11 +4,31 @@ import { PDFParse } from 'pdf-parse';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
 import { createWorker, PSM } from 'tesseract.js';
 import { validateCurp } from '../domain/mexicanIdentity';
-import { readIneMrz, readInePrintedValidity, readPassportMrz, readPassportMrzCandidate } from '../domain/machineReadableIdentity';
+import { ineCurpDigest, type IneCurpBinding } from '../domain/ineCurpCotejo';
+import { readIneMrz, readInePrintedIssue, readInePrintedValidity, readPassportMrz, readPassportMrzCandidate } from '../domain/machineReadableIdentity';
 
 const normalize = (value: string) => value.normalize('NFC').replace(/\r/g, '').replace(/[ \t]+/g, ' ').trim();
 
 type IdentityKind = 'CURP' | 'INE' | 'PASSPORT';
+
+function recognizesIdentity(text: string, kind: IdentityKind) {
+  if (kind === 'INE') return isIneFront(text) || Boolean(readIneMrz(text));
+  if (kind === 'PASSPORT') return Boolean(readPassportMrz(text));
+  return /CLAVE\s+UNICA\s+DE\s+REGISTRO\s+DE\s+POBLACION|CURP\s+CERTIFICADA/.test(text.toUpperCase().normalize('NFD').replace(/\p{Diacritic}/gu, ''));
+}
+
+function rotatedOcrImage(bitmap: Awaited<ReturnType<typeof loadImage>>, quarterTurns: 1 | -1 | 2) {
+  const scale = Math.min(1, 2000 / Math.max(bitmap.width, bitmap.height));
+  const width = Math.max(1, Math.round(bitmap.width * scale)), height = Math.max(1, Math.round(bitmap.height * scale));
+  const canvas = createCanvas(quarterTurns === 2 ? width : height, quarterTurns === 2 ? height : width);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.translate(canvas.width / 2, canvas.height / 2);
+  ctx.rotate(quarterTurns * Math.PI / 2);
+  ctx.drawImage(bitmap, -width / 2, -height / 2, width, height);
+  return canvas.toBuffer('image/png');
+}
 
 async function recognizeImages(images: Buffer[], kind?: IdentityKind) {
   const languageDataDir = path.join(path.dirname(require.resolve('@tesseract.js-data/spa')), '4.0.0_best_int');
@@ -34,9 +54,43 @@ async function recognizeImages(images: Buffer[], kind?: IdentityKind) {
             canvas.getContext('2d').drawImage(bitmap, Math.floor(bitmap.width * left), Math.floor(bitmap.height * top), w, h, 0, 0, canvas.width, canvas.height);
             alternatives.push(normalize((await worker.recognize(canvas.toBuffer('image/png'))).data.text));
           }
-          await worker.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_BLOCK });
+          const combined = alternatives.join('\n\n');
+          // A portrait photo can leave most of the raster as background. Try
+          // two bounded views of the front only when the previous reads haven't
+          // recovered the reverse MRZ or a legible front. Same field validators.
+          if (kind === 'INE' && bitmap.height > bitmap.width && !readIneMrz(combined)
+              && !(isIneFront(combined) && validCurps(combined).length && readInePrintedValidity(combined))) {
+            await worker.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_BLOCK });
+            for (const [left, top, width, height] of [[0.20, 0.17, 0.65, 0.31], [0.43, 0.393, 0.18, 0.036]]) {
+              const w = bitmap.width * width, h = bitmap.height * height;
+              if (w < 10 || h < 10) continue;
+              const scale = Math.min(3.4, 2400 / w, 1600 / h);
+              const canvas = createCanvas(Math.ceil(w * scale), Math.ceil(h * scale));
+              const ctx = canvas.getContext('2d');
+              ctx.drawImage(bitmap, bitmap.width * left, bitmap.height * top, w, h, 0, 0, canvas.width, canvas.height);
+              const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+              for (let offset = 0; offset < pixels.data.length; offset += 4) {
+                const luminance = .299 * pixels.data[offset] + .587 * pixels.data[offset + 1] + .114 * pixels.data[offset + 2];
+                const contrasted = (luminance - 135) * 1.6 + 135;
+                pixels.data[offset] = pixels.data[offset + 1] = pixels.data[offset + 2] = contrasted;
+              }
+              ctx.putImageData(pixels, 0, 0);
+              alternatives.push(normalize((await worker.recognize(canvas.toBuffer('image/png'))).data.text));
+            }
+          }
         }
       }
+      if (kind && !recognizesIdentity(alternatives.join('\n\n'), kind)) {
+        const bitmap = await loadImage(image);
+        if (bitmap.width * bitmap.height <= 16_000_000) {
+          await worker.setParameters({ tessedit_pageseg_mode: PSM.SPARSE_TEXT });
+          for (const turn of (bitmap.height > bitmap.width ? [1, -1, 2] : [2, 1, -1]) as Array<1 | -1 | 2>) {
+            const retry = normalize((await worker.recognize(rotatedOcrImage(bitmap, turn))).data.text);
+            if (recognizesIdentity(retry, kind)) { alternatives.push(retry); break; }
+          }
+        }
+      }
+      await worker.setParameters({ tessedit_pageseg_mode: PSM.SINGLE_BLOCK });
       results.push({ page: index + 1, text: alternatives.join('\n\n') });
     }
     return results;
@@ -97,14 +151,22 @@ const validCurps = (text: string) => {
   }))];
 };
 
+const isIneFront = (text: string) => {
+  const heading = text.toUpperCase().normalize('NFD').replace(/\p{Diacritic}/gu, '');
+  return /INSTITUTO\s+NACIONAL\s+ELECTORAL|CREDENCIAL\s+PARA\s+VOTAR/.test(heading)
+    || (/\bCLAVE\s+DE\s+ELECTOR\b/.test(heading) && /\bCURP\b/.test(heading) && /\b(?:SECCION|VIGENCIA)\b/.test(heading));
+};
+
 export type OcrIdentityDocumentResult = {
   document_id: string;
   sha256: string;
   method: 'LOCAL_OCR_PDF' | 'LOCAL_OCR_IMAGE';
   status: 'REVIEW_REQUIRED';
   recognized: boolean;
-  fields: Array<{ campo: 'curp' | 'folio_identificacion' | 'fecha_vencimiento_identificacion'; valor: string; page: number; fragmento: string; verificacion_local?: 'MRZ_TD3' | 'MRZ_TD3_AMBIGUO'; mrz_control?: string }>;
+  fields: Array<{ campo: 'curp' | 'folio_identificacion' | 'fecha_expedicion_identificacion' | 'fecha_vencimiento_identificacion'; valor: string; page: number; fragmento: string; verificacion_local?: 'MRZ_TD3' | 'MRZ_TD3_AMBIGUO'; mrz_control?: string }>;
   identificadores_ine: { cic?: string; ocr?: string };
+  uncertain_curp_observations?: Array<{ page: number; position: 17; observed_characters: string[] }>;
+  curp_binding?: IneCurpBinding;
   warnings: string[];
 };
 
@@ -134,12 +196,23 @@ function extractIdentityFields(buffer: Buffer, documentId: string, kind: Identit
   const recognized = kind === 'CURP'
     ? /CLAVE\s+UNICA\s+DE\s+REGISTRO\s+DE\s+POBLACION|CURP\s+CERTIFICADA/.test(heading)
     : kind === 'PASSPORT' ? Boolean(passportMrz)
-    : Boolean(ineMrz) || /INSTITUTO\s+NACIONAL\s+ELECTORAL|CREDENCIAL\s+PARA\s+VOTAR/.test(heading)
-    || (/\bCLAVE\s+DE\s+ELECTOR\b/.test(heading) && /\bCURP\b/.test(heading) && /\b(?:SECCION|VIGENCIA)\b/.test(heading));
+    : Boolean(ineMrz) || isIneFront(combined);
   const curps = recognized ? validCurps(upper) : [];
   // This position allows letters and digits. An OCR 0/O or 1/I cannot be
   // disambiguated by the shape validator; never select one silently.
   const ambiguousCurp = curps.length === 1 && /[01OI]/.test(curps[0][16]);
+  // Evidence records only characters actually read. It does not expose a
+  // full conflicting identifier or manufacture an alternative.
+  const observations = kind !== 'PASSPORT' && (ambiguousCurp || curps.length > 1)
+    ? pages.flatMap(({ page, text }) => {
+      const observed = [...new Set(validCurps(text).map((value) => value[16]).filter((value) => /[01OI]/.test(value)))];
+      return observed.length ? [{ page, position: 17 as const, observed_characters: observed }] : [];
+    }) : [];
+  const sourceSha = createHash('sha256').update(buffer).digest('hex');
+  const curpDigests = new Set(curps.map(value => ineCurpDigest(value, sourceSha)));
+  const ambiguousPair = (['0O', '1I'] as const).find(pair => curps.every(value => pair.includes(value[16])));
+  const curpBinding = kind === 'INE' && observations.length && curpDigests.size === 1 && ambiguousPair
+    ? { digest: [...curpDigests][0], page: observations[0].page, ambiguousPair } : undefined;
   const curp = curps.length === 1 && !ambiguousCurp ? curps[0] : undefined;
   const readUnique = (pattern: RegExp) => {
     const values = [...new Set([...upper.matchAll(pattern)].map((match) => match[1]))];
@@ -151,20 +224,25 @@ function extractIdentityFields(buffer: Buffer, documentId: string, kind: Identit
   const ocr = ineMrz && labelOcr && labelOcr !== ineMrz.ocr ? undefined : ineMrz?.ocr || labelOcr;
   const curpPage = curp ? pages.find((page) => page.text.toUpperCase().includes(curp))?.page : undefined;
   const validity = recognized && kind === 'INE' ? readInePrintedValidity(combined) : undefined;
+  const issue = recognized && kind === 'INE' ? readInePrintedIssue(combined) : undefined;
   const fields: OcrIdentityDocumentResult['fields'] = [];
   if (passportMrz) fields.push({ campo: 'folio_identificacion', valor: passportMrz.uncertainPrefix ? passportMrz.folio.slice(1) : passportMrz.folio,
     page: pages.find(p => readPassportMrzCandidate(p.text)?.folio === passportMrz.folio)?.page || 1, fragmento: passportMrz.fragmento,
     verificacion_local: passportMrz.uncertainPrefix ? 'MRZ_TD3_AMBIGUO' : 'MRZ_TD3', ...(passportMrz.uncertainPrefix ? {mrz_control:passportMrz.control} : {}) });
   else if (curp && curpPage) fields.push({ campo: 'curp', valor: curp, page: curpPage, fragmento: curp });
   if (validity) fields.push({ campo: 'fecha_vencimiento_identificacion', valor: validity.year, page: pages.find(p => readInePrintedValidity(p.text)?.year === validity.year)?.page || 1, fragmento: validity.fragmento });
+  if (issue && (!validity || Number(issue.year) < Number(validity.year))) fields.push({ campo: 'fecha_expedicion_identificacion', valor: issue.year,
+    page: pages.find(p => readInePrintedIssue(p.text)?.year === issue.year)?.page || 1, fragmento: issue.fragmento });
   return {
     document_id: documentId,
-    sha256: createHash('sha256').update(buffer).digest('hex'),
+    sha256: sourceSha,
     method,
     status: 'REVIEW_REQUIRED',
     recognized,
     fields,
     identificadores_ine: { cic: cic || undefined, ocr: ocr || undefined },
+    ...(observations.length ? { uncertain_curp_observations: observations } : {}),
+    ...(curpBinding ? { curp_binding: curpBinding } : {}),
     warnings: [
       'OCR_LOCAL_REQUIERE_CONFIRMACION_HUMANA',
       ...(!recognized ? ['IDENTIFICACION_NO_RECONOCIDA'] : []),

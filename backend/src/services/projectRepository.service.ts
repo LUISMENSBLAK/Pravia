@@ -26,6 +26,7 @@ export interface ProjectVersionRecord {
   generation_origin?: string;
   instructions?: string | null;
   instructions_consumed?: boolean;
+  review_status?: 'PENDING' | 'COMPLETED';
   fact_snapshot?: { facts: unknown[]; conflicts: unknown[]; created_at: string } | null;
 }
 
@@ -75,6 +76,7 @@ export function mapProjectVersion(document: any): ProjectVersionRecord {
     generation_origin: typeof meta.generation_origin === 'string' ? meta.generation_origin : undefined,
     instructions: typeof meta.instructions === 'string' ? meta.instructions : null,
     instructions_consumed: Boolean(meta.instructions_consumed),
+    review_status: meta.review_required_for_approval === true ? (meta.review_status === 'COMPLETED' ? 'COMPLETED' : 'PENDING') : undefined,
     fact_snapshot: document.fact_snapshot ? {
       facts: Array.isArray(document.fact_snapshot.facts) ? document.fact_snapshot.facts : [],
       conflicts: Array.isArray(document.fact_snapshot.conflicts) ? document.fact_snapshot.conflicts : [],

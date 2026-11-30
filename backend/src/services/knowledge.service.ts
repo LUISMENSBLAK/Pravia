@@ -364,7 +364,9 @@ export class KnowledgeService {
         AND ((v.verification_status IN ('VERIFICADA', 'SUPERADA') AND v.effective_from <= ${legalDate}
           AND (v.effective_to IS NULL OR v.effective_to >= ${legalDate}) AND coalesce(a.body, v.content_text, '') <> '')
           OR (${includeDocumentReading} AND v.verification_status = 'PENDIENTE'
-            AND (${titleMatches} OR s.inventory_code ILIKE ${query} OR similarity(s.title, ${query}) > 0.4)
+            AND (${titleMatches} OR s.inventory_code ILIKE ${query} OR similarity(s.title, ${query}) > 0.4
+              OR (${articlePattern} = '' AND ${keywords} <> ''
+                AND (${articleVector} @@ ${tsQuery} OR (a.id IS NULL AND ${documentVector} @@ ${tsQuery}))))
             AND v.version = (SELECT max(latest.version) FROM knowledge_source_versions latest WHERE latest.source_id = s.id AND latest.organization_id = s.organization_id)))
         AND (${jurisdiction} = '' OR ${jurisdictionKey} = ${legalKey(jurisdiction)} OR (${municipality} <> '' AND ${jurisdictionKey} = ${municipality}))
         AND (${category} = '' OR s.category = ${category})

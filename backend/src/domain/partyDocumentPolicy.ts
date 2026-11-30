@@ -51,7 +51,7 @@ type Sources = Map<string, { kind: PartySource; name: string }>;
 export function partyDocumentSources(documents: SourceDocument[], readings: Array<{ documento_id?: string; tipo_documental?: string }> = []): Sources {
   const sources: Sources = new Map();
   for (const doc of documents) {
-    const kind = partySource(doc.nombreOriginal) || partySource(doc.tipoDocumento || '');
+    const kind = partySource(doc.tipoDocumento || '') || partySource(doc.nombreOriginal);
     if (kind) sources.set(doc.documentoId, { kind, name: doc.nombreOriginal });
   }
   for (const reading of readings) {
@@ -70,7 +70,7 @@ const rules: Record<string, PartySource[][]> = {
   rfc: [['CSF'], ['GENERAL']], curp: [['CURP'], ['CSF'], ['INE'], ['BIRTH'], ['GENERAL']],
   fecha_nacimiento: [['BIRTH'], ['INE'], ['CSF', 'CURP'], ['GENERAL']], lugar_nacimiento: [['BIRTH'], ['GENERAL']],
   pais_nacimiento: [['BIRTH'], ['GENERAL'], identity], sexo: [['INE']],
-  estado_civil: [['MARRIAGE']], regimen_matrimonial: [['MARRIAGE']],
+  estado_civil: [['MARRIAGE'], ['GENERAL']], regimen_matrimonial: [['MARRIAGE']],
   escolaridad: [['GENERAL']], ocupacion: [['GENERAL']], telefono: [['GENERAL']], correo: [['GENERAL']],
   actividad_economica: [['CSF'], ['GENERAL']], giro: [['CSF'], ['GENERAL']],
   tipo_identificacion: [identity], folio_identificacion: [identity], pais_emisor: [identity], autoridad_emisora: [identity],
@@ -146,6 +146,16 @@ export function consolidatePartyDocuments(fields: ExtractionField[], sources: So
     });
   }
   const chosenIdentification = preferredIdentityId || (selectedName && identity.includes(sources.get(selectedName.id)!.kind) ? selectedName.id : undefined);
+  if (chosenIdentification && !input.some(field => field.documento_id === chosenIdentification && field.campo === 'autoridad_emisora')) {
+    const kind = sources.get(chosenIdentification)?.kind;
+    const expectedType = kind === 'INE' ? 'INE' : kind === 'PASSPORT' ? 'PASAPORTE' : undefined;
+    const type = expectedType && input.find(field => field.documento_id === chosenIdentification && field.campo === 'tipo_identificacion' && field.confianza === 'LECTURA_CLARA' && canonicalExtractedValue(field.campo, field.valor) === expectedType);
+    const country = input.find(field => field.documento_id === chosenIdentification && field.campo === 'pais_emisor' && field.confianza === 'LECTURA_CLARA');
+    const issuingCountry = country ? normalizeDocumentText(country.valor) : '';
+    const issuer = kind === 'INE' && type ? 'Instituto Nacional Electoral'
+      : kind === 'PASSPORT' && type && issuingCountry ? (/^(?:MEX|MEXICO|ESTADOS UNIDOS MEXICANOS)$/.test(issuingCountry) ? 'Secretaría de Relaciones Exteriores' : `Gobierno de ${country!.valor.trim()}`) : undefined;
+    if (issuer && type) input.push({ ...type, campo: 'autoridad_emisora', valor: issuer, confianza: 'LECTURA_DUDOSA', fragmento: 'Autoridad sugerida por tipo de identificación y país emisor; no es una transcripción del documento.' });
+  }
   const primaryTokens = new Set((top[0]?.key || '').split(' ').filter(token => token.length > 2 && !['DEL', 'LOS', 'LAS'].includes(token)));
   const unlinked = primaryTokens.size > 1 ? candidates.filter(candidate => candidate !== top[0] && candidate.own.every(field => field.confianza === 'LECTURA_CLARA') && !candidate.key.split(' ').some(token => primaryTokens.has(token))) : [];
   const risk = differentCurps || differentIdentity || unlinked.length > 0;
@@ -167,8 +177,19 @@ export function consolidatePartyDocuments(fields: ExtractionField[], sources: So
     }
   }
   const mrz = input.filter(field => field.campo === 'folio_identificacion' && byId(field) === 'PASSPORT' && field.verificacion_local === 'MRZ_TD3');
+  const secondaryNames = selectedName && !risk && sources.get(selectedName.id)?.kind === 'PASSPORT'
+    && selectedName.own.every(field => field.confianza === 'LECTURA_CLARA') && !selectedName.own.some(field => field.campo === 'apellido_materno')
+    ? candidates.filter(candidate => candidate.id !== selectedName.id && candidate.unambiguous && !excludedDocumentIds.includes(candidate.id) && candidate.own.every(field => field.confianza === 'LECTURA_CLARA') && ['INE', 'CURP', 'CSF', 'BIRTH'].includes(sources.get(candidate.id)!.kind)
+      && candidate.key.startsWith(`${selectedName.key} `) && ['nombre', 'apellido_paterno'].every(key => {
+        const primary = selectedName.own.find(field => field.campo === key);
+        return primary && candidate.own.some(field => field.campo === key && compareName(field.valor) === compareName(primary.valor));
+      })).flatMap(candidate => candidate.own.filter(field => field.campo === 'apellido_materno')) : [];
+  // Do not treat a verified full spelling as an alias just because one source
+  // omitted a surname. Demand matching official sources of different types.
+  const corroboratedSurname = new Set(secondaryNames.map(field => byId(field))).size >= 2
+    && new Set(secondaryNames.map(field => compareName(field.valor))).size === 1 ? secondaryNames[0] : undefined;
   const picked = input.filter(field => {
-    if (nameKeys.includes(field.campo)) return Boolean(selectedName ? field.documento_id === selectedName.id : top.some(item => item.id === field.documento_id));
+    if (nameKeys.includes(field.campo)) return field === corroboratedSurname || Boolean(selectedName ? field.documento_id === selectedName.id : top.some(item => item.id === field.documento_id));
     const tiers = rules[field.campo];
     if (!tiers) return true;
     const kind = byId(field);
@@ -194,7 +215,7 @@ export function consolidatePartyDocuments(fields: ExtractionField[], sources: So
     result.proposals.nombre_completo = { estado: 'EN_CONFLICTO', alternativas, nota: motivo };
     result.needsEscalation = true;
   } else if (selectedName) {
-    const seen = new Set([selectedName.key]);
+    const seen = new Set([selectedName.key, ...(corroboratedSurname ? [`${selectedName.key} ${compareName(corroboratedSurname.valor)}`] : [])]);
     const aliases = candidates.filter(item => {
       if (excludedDocumentIds.includes(item.id) || !item.unambiguous || !item.own.every(field => field.confianza === 'LECTURA_CLARA') || seen.has(item.key)) return false;
       seen.add(item.key); return true;

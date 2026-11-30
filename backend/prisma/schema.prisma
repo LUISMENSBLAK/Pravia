@@ -959,6 +959,8 @@ model Cotizacion {
   numero_solicitud               String?                     @unique
   fuente_notarial_id             String?                     @db.Uuid
   solicitante_formal_id          String?                     @db.Uuid
+  cliente_provisional_nombre     String?                     @db.VarChar(200)
+  valores_simulacion_predio       Json?
   fuente_notarial                ProspectoFuenteNotarial?    @relation(fields: [fuente_notarial_id], references: [id], onDelete: Restrict)
   total_cliente                  Decimal?                    @db.Decimal(14, 2)
   total_notaria                  Decimal?                    @db.Decimal(14, 2)
@@ -2643,6 +2645,7 @@ model Documento {
   assistantAttachments             AssistantAttachment[]
   predioVinculos                   PredioDocumento[]
   predioDatosFuente                PredioDatoFuente[]
+  predioIndicePaginas              PredioIndicePagina[]
   expedienteSnapshotItems          ExpedienteDocumentoSnapshotItem[]
   exp006PendienteActual            ExpedienteArtefactoPendiente[]           @relation("Exp006PendingCurrentDocument")
   exp006Historial                  ExpedienteArtefactoDocumento[]           @relation("Exp006ArtifactDocument")
@@ -2672,6 +2675,23 @@ model Documento {
   @@index([prospecto_id], map: "idx_documentos_prospecto_fk")
   @@index([subido_por_id], map: "idx_documentos_subido_por_fk")
   @@map("documentos")
+}
+
+model PredioIndicePagina {
+  organization_id String    @db.Uuid
+  documento_id    String    @db.Uuid
+  source_sha256   String    @db.VarChar(64)
+  schema_revision String    @db.VarChar(32)
+  pagina          Int
+  total_paginas   Int
+  metodo          String    @db.VarChar(12)
+  truncada        Boolean   @default(false)
+  fragmentos      Json
+  documento       Documento @relation(fields: [documento_id, organization_id], references: [id, organization_id], onDelete: Cascade)
+
+  @@id([organization_id, documento_id, source_sha256, schema_revision, pagina], map: "predio_indice_paginas_pkey")
+  @@index([documento_id, organization_id], map: "idx_predio_indice_paginas_documento")
+  @@map("predio_indice_paginas")
 }
 
 model ExpedienteDocumento {
@@ -7599,6 +7619,7 @@ enum ExpedienteArtefactoPendienteEstado {
 enum ExpedienteArtefactoVia {
   IA
   CARGA_EXTERNA
+  MAPEO_CONFIGURADO
 }
 
 enum ExpedienteActoOrigen {

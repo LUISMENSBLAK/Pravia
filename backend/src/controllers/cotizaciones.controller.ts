@@ -143,6 +143,7 @@ export const getCotizaciones = async (req: Request, res: Response) => {
         { prospecto: { is: { nombre: { contains: parsed.search, mode: 'insensitive' } } } },
         { prospecto: { is: { tipo_acto: { contains: parsed.search, mode: 'insensitive' } } } },
         { solicitante_formal: { is: { nombre_busqueda: { contains: parsed.search, mode: 'insensitive' } } } },
+        { cliente_provisional_nombre: { contains: parsed.search, mode: 'insensitive' } },
         { actos: { some: { tipo_acto: { nombre: { contains: parsed.search, mode: 'insensitive' } } } } },
       ];
     }
@@ -152,7 +153,7 @@ export const getCotizaciones = async (req: Request, res: Response) => {
       ...(parsed.paginated ? { skip: parsed.skip, take: parsed.pageSize } : {}),
       include: {
         prospecto: { select: { nombre: true, tipo_acto: true } },
-        solicitante_formal: { select: { id: true, nombre_busqueda: true, tipo_persona: true } },
+        solicitante_formal: { select: { id: true, nombre_busqueda: true, tipo_persona: true, estatus: true, archived_at: true } },
         actos: { include: { tipo_acto: { select: { id: true, nombre: true } } }, orderBy: { orden: 'asc' } },
         notaria: { select: { nombre: true } },
         creada_por: { select: { nombre: true } },
@@ -228,7 +229,7 @@ export const getCotizacionById = async (req: Request, res: Response) => {
         versiones: { orderBy: { version: 'desc' }, include: { conceptos: { orderBy: { orden: 'asc' } } } },
         conceptos: { orderBy: { orden: 'asc' } },
         actos: { include: { tipo_acto: { select: { id: true, nombre: true, codigo_catalogo: true } } }, orderBy: { orden: 'asc' } },
-        solicitante_formal: { select: { id: true, nombre_busqueda: true, tipo_persona: true } },
+        solicitante_formal: { select: { id: true, nombre_busqueda: true, tipo_persona: true, estatus: true, archived_at: true } },
         propuestasIA: { where: { status: 'PENDIENTE' }, orderBy: { created_at: 'desc' }, take: 1 },
         documentos: true,
         pagos: true,
@@ -816,7 +817,7 @@ export const validarAnticipo = async (req: Request, res: Response) => {
 export const convertToExpediente = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { tipo_acto_id, abogado_id, folio_serie, expectedVersion, idempotencyKey, confirm, effectiveAt, solicitante_caracter_por_acto, ...extra } = req.body ?? {};
+    const { tipo_acto_id, abogado_id, folio_serie, expectedVersion, idempotencyKey, confirm, effectiveAt, solicitante_caracter_por_acto, solicitante_formal_id, ...extra } = req.body ?? {};
     if (Object.keys(extra).length) {
       return res.status(400).json({ error: 'La solicitud contiene campos no permitidos.', code: 'COT001_FIELDS_DENIED' });
     }
@@ -841,6 +842,7 @@ export const convertToExpediente = async (req: Request, res: Response) => {
       confirm,
       effectiveAt,
       solicitanteCaracterPorActo: solicitante_caracter_por_acto,
+      formalApplicantId: solicitante_formal_id,
     });
     res.status(result.alreadyConverted ? 200 : 201).json({
       ...result.expediente,

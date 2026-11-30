@@ -30,6 +30,7 @@ import {
   resolveManualArtifacts,
 } from "../domain/manualArtifactSelection";
 import { renderOperationalFormat } from "./operationalFormatRenderer.service";
+import { readOperationalFormatMapping, type OperationalFormatMapping } from "../domain/operationalFormatMapping";
 
 export type Exp006Actor = {
   id: string;
@@ -539,7 +540,7 @@ export class ExpedienteArtifactsService {
       pending_id: pending.id,
       pending_version: pending.version,
       source_revision: sources.revision,
-      source_manifest: sources.manifest,
+      source_manifest: { ...sources.manifest, configured_mapping: Boolean(sources.mapping) },
       missing: sources.missing,
       conflicts: sources.conflicts,
       can_generate: true,
@@ -649,7 +650,7 @@ export class ExpedienteArtifactsService {
             idempotencyKey: operationId,
             traceId: operationId,
           },
-        },
+        }, sources.mapping,
       );
       const currentSources = await this.generationSources(
         this.prisma,
@@ -671,10 +672,10 @@ export class ExpedienteArtifactsService {
         storageKey,
         originalName: `${master.artefacto.nombre}.${generation.extension}`,
         mimeType: generation.mimeType,
-        via: "IA",
+        via: sources.mapping ? "MAPEO_CONFIGURADO" : "IA",
         idempotencyKey: input.idempotency_key,
         sourceRevision: sources.revision,
-        sourceManifest: sources.manifest,
+        sourceManifest: { ...sources.manifest, configured_mapping: Boolean(sources.mapping) },
         review: {
           missing_fields: generation.missing_fields,
           conflicts: generation.conflicts,
@@ -919,7 +920,7 @@ export class ExpedienteArtifactsService {
       storageKey: string;
       originalName: string;
       mimeType: string;
-      via: "IA" | "CARGA_EXTERNA";
+      via: "IA" | "CARGA_EXTERNA" | "MAPEO_CONFIGURADO";
       idempotencyKey: string;
       sourceRevision: string;
       sourceManifest: unknown;
@@ -1503,6 +1504,22 @@ export class ExpedienteArtifactsService {
   }
 
   private async generationSources(db: Db, actor: Exp006Actor, pending: any) {
+    const sources = await this.generationCanonicalSources(db, actor, pending);
+    const destination = await db.catalogoArtefactoDestino.findFirst({
+      where: { organization_id: actor.organizationId, artefacto_id: pending.artefacto_id,
+        destino: "EXPEDIENTE_DOCUMENTO_GENERICO", activo: true },
+      select: { mapeo_datos_json: true },
+    });
+    let mapping: OperationalFormatMapping | null;
+    try { mapping = readOperationalFormatMapping(destination?.mapeo_datos_json, pending.artefacto_version_id, pending.sujeto_tipo === "EXPEDIENTE" ? "EXPEDIENTE" : "COMPARECIENTE"); }
+    catch (error) {
+      if (error instanceof PlatformDomainError) throw new ExpedienteArtifactsError(error.status, error.code, error.message);
+      throw error;
+    }
+    return { ...sources, mapping, revision: mapping ? sha(JSON.stringify({ canonical: sources.revision, mapping })) : sources.revision };
+  }
+
+  private async generationCanonicalSources(db: Db, actor: Exp006Actor, pending: any) {
     if (pending.sujeto_tipo !== "EXPEDIENTE")
       return this.partySources(db, actor, pending);
     await this.assertExpediente(db, actor, pending.expediente_id);

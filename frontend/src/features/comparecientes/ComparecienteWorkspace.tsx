@@ -290,6 +290,7 @@ export function ComparecienteWorkspace() {
             name: link.documento.nombre_original,
             mimeType: link.documento.mime_type,
             size: link.documento.size_bytes,
+            category: link.categoria,
             vigencia: link.vigencia || "VIGENTE",
           })),
     [createMode, temporaryDocuments, item],
@@ -354,6 +355,11 @@ export function ComparecienteWorkspace() {
     setSessionId(response.session.id);
     return response.session.id;
   };
+  const refreshDocuments = async () => {
+    if (!dirtyRef.current) return load();
+    const refreshed = await comparecientesService.detail(id);
+    setItem((current) => current ? { ...current, documentos: refreshed.documentos } : current);
+  };
   const upload = async (
     files: File[],
     options: {
@@ -365,11 +371,15 @@ export function ComparecienteWorkspace() {
   ) => {
     setBusy(true);
     setError("");
+    const failed: Array<{ file: File; reason: string }> = [];
+    const replacing = options.replacement === "ARCHIVE_PRIOR" ? options.priorDocumentId : undefined;
     try {
+      if (replacing && files.length !== 1) throw new Error("Sustituye documentos de uno en uno; el resto puede cargarse como lote sin reemplazo.");
       if (createMode) {
         const session = await ensureSession();
         const uploaded: WorkspaceDocument[] = [];
         for (const file of files) {
+          try {
           const response = await comparecientesService.uploadAssisted(
             session,
             file,
@@ -380,25 +390,27 @@ export function ComparecienteWorkspace() {
             name: response.documento.nombre_original,
             mimeType: file.type,
             size: file.size,
+            category: options.categoria,
             temporary: true,
             vigencia: "VIGENTE",
           });
+          } catch (err) {
+            failed.push({ file, reason: err instanceof Error ? err.message : "No pudimos cargar el documento." });
+          }
         }
         setTemporaryDocuments((current) => [...current, ...uploaded]);
       } else {
-        for (const file of files)
-          await comparecientesService.uploadDocument(id, file, options.categoria, {
-            vigencia: options.vigencia,
-          });
-        if (options.priorDocumentId && options.replacement === "ARCHIVE_PRIOR")
-          await comparecientesService.classifyDocument(
-            id,
-            options.priorDocumentId,
-            "HISTORICO",
-          );
-        await load();
+        for (const file of files) {
+          try { await comparecientesService.uploadDocument(id, file, options.categoria, { vigencia: options.vigencia, replaceDocumentId: replacing }); }
+          catch (err) { failed.push({ file, reason: err instanceof Error ? err.message : "No pudimos cargar el documento." }); }
+        }
+        if (failed.length < files.length) {
+          try { await refreshDocuments(); }
+          catch { setError("La carga quedó guardada, pero no pudimos actualizar la lista. Recarga la ficha para verificarla."); }
+        }
       }
       setExtractionState("");
+      return failed;
     } finally {
       setBusy(false);
     }
@@ -411,7 +423,7 @@ export function ComparecienteWorkspace() {
     setError("");
     try {
       await comparecientesService.classifyDocument(id, document.id, vigencia);
-      await load();
+      await refreshDocuments();
       setExtractionState("");
     } catch (err) {
       setError(

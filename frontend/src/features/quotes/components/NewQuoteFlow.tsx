@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { Link } from 'react-router-dom';
 import { LoaderCircle } from 'lucide-react';
 import { useAuth } from '../../auth/AuthProvider';
-import { comparecientesService } from '../../comparecientes/comparecientes.service';
+import { ComparecientePicker } from '../../comparecientes/components/ComparecientePicker';
 import type { ComparecienteListItem } from '../../comparecientes/comparecientes.types';
 import type { Quote } from '../quotes.types';
 import { quotesService } from '../quotes.service';
@@ -12,27 +12,15 @@ import styles from '../Quotes.module.css';
 export function NewQuoteFlow({ initialProspectId, onClose, onCreated }: { initialProspectId?: string; onClose: () => void; onCreated: (quote: Quote) => void }) {
   const { user } = useAuth();
   const [key] = useState(() => crypto.randomUUID());
-  const [search, setSearch] = useState(''); const [applicant, setApplicant] = useState<ComparecienteListItem | null>(null);
-  const [rows, setRows] = useState<ComparecienteListItem[]>([]); const [context, setContext] = useState('');
-  const [loading, setLoading] = useState(false); const [saving, setSaving] = useState(false); const [error, setError] = useState('');
+  const [applicant, setApplicant] = useState<ComparecienteListItem | null>(null);
+  const [provisionalName, setProvisionalName] = useState(''); const [context, setContext] = useState('');
+  const [saving, setSaving] = useState(false); const [error, setError] = useState('');
   const inFlight = useRef(false);
   const canReadParties = user?.permissions?.includes('comparecientes.read') ?? false;
-  useEffect(() => {
-    if (initialProspectId || !canReadParties) return;
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      setLoading(true);
-      void comparecientesService.list({ page: 1, pageSize: 20, sort: 'nombre:asc', ...(search.trim() ? { search: search.trim() } : {}) }, controller.signal)
-        .then((result) => { if (!controller.signal.aborted) setRows(result.data); })
-        .catch(() => { if (!controller.signal.aborted) setError('No pudimos buscar comparecientes. Puedes crear el borrador sin cliente y seleccionarlo después.'); })
-        .finally(() => { if (!controller.signal.aborted) setLoading(false); });
-    }, 180);
-    return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [search, initialProspectId, canReadParties]);
   const submit = async (event: FormEvent) => {
     event.preventDefault(); if (inFlight.current) return;
     inFlight.current = true; setSaving(true); setError('');
-    try { onCreated(await quotesService.createDirect({ formalApplicantId: applicant?.id ?? null, operationContext: context.trim(), idempotencyKey: key, confirm: true })); }
+    try { onCreated(await quotesService.createDirect({ formalApplicantId: applicant?.id ?? null, ...(!applicant && provisionalName.trim() ? { provisionalApplicantName: provisionalName.trim() } : {}), operationContext: context.trim(), idempotencyKey: key, confirm: true })); }
     catch (cause) { setError(cause instanceof Error ? cause.message : 'No pudimos crear la cotización.'); }
     finally { inFlight.current = false; setSaving(false); }
   };
@@ -47,14 +35,10 @@ export function NewQuoteFlow({ initialProspectId, onClose, onCreated }: { initia
     <form id="direct-quote-form" className={styles.dialogForm} onSubmit={submit}>
       {error && <div role="alert" className={styles.formError}>{error}</div>}
       <p>Responsable inicial: <strong>{user?.name || 'Tu usuario actual'}</strong>. Se asignará folio automáticamente.</p>
-      {canReadParties && <>
-        <label><span>Buscar cliente (opcional)</span><input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Nombre o RFC del compareciente" /></label>
-        <label><span>Cliente / solicitante (opcional)</span><select value={applicant?.id || ''} disabled={loading || saving} onChange={(event) => setApplicant(rows.find((row) => row.id === event.target.value) || null)}>
-          <option value="">{loading ? 'Buscando…' : 'Seleccionar después'}</option>
-          {applicant && !rows.some((row) => row.id === applicant.id) && <option value={applicant.id}>{applicant.nombre}</option>}
-          {rows.map((row) => <option key={row.id} value={row.id}>{row.nombre}</option>)}
-        </select></label>
-      </>}
+      {canReadParties
+        ? <ComparecientePicker label="Cliente (opcional)" value={applicant} onChange={setApplicant} freeText={{ value: provisionalName, onChange: setProvisionalName }} disabled={saving} />
+        : <label><span>Cliente (opcional)</span><input value={provisionalName} maxLength={200} disabled={saving} onChange={(event) => setProvisionalName(event.target.value)} /></label>}
+      <small>Escribe el nombre para guardarlo sólo en esta cotización, o selecciona un compareciente existente. El vínculo a una ficha será obligatorio al convertir en expediente.</small>
       <label><span>Contexto de la operación (opcional)</span><textarea rows={3} maxLength={4000} value={context} disabled={saving} onChange={(event) => setContext(event.target.value)} /></label>
       <p className={styles.contractNotice}>El acto puede seleccionarse en la ficha. Será obligatorio antes de generar la cotización. No se crean presupuestos, pagos ni documentos al abrir este borrador.</p>
     </form>

@@ -84,17 +84,25 @@ export class ProjectInstructionService {
     if (metadata.es_version_final === true || currentLink.document_role === 'DEFINITIVE_DEED') {
       throw new ProjectGenerationError(409, 'PROJECT_VALIDATED_REOPEN_REQUIRED', 'El proyecto está validado. Reábrelo explícitamente antes de crear una nueva versión con IA.');
     }
-    const reconciledMetadata = reconcileProjectMetadataAfterPatches(metadata, patches, rendered.after);
+    const reconciledMetadata = {
+      ...reconcileProjectMetadataAfterPatches(metadata, patches, rendered.after),
+      ...(metadata.review_required_for_approval === true
+        ? { review_status: 'PENDING', mandatory_review_completed: false, reviewed_checksum: null, review_report_document_id: null }
+        : {}),
+    };
     const planned = Number(metadata.version_numero || 1) + 1;
     const storageKey = `organizations/${actor.organizationId}/documentos/expedientes/${expedienteId}/proyectos/${crypto.randomUUID()}_Proyecto_${safe(expediente.numero_pravia)}_indicaciones.docx`;
     await uploadFile(rendered.buffer, storageKey, DOCX);
     try {
       const result = await prisma.$transaction(async (tx) => {
-        await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`pravia:project-instructions:${actor.organizationId}:${expedienteId}`}))`);
+        await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`pravia:proyecto-version:${expedienteId}`}))`);
         const duplicate = await tx.projectInstructionApplication.findFirst({ where: { organization_id: actor.organizationId, expediente_id: expedienteId, idempotency_key: idempotencyKey } });
         if (duplicate) return { application: duplicate, idempotent: true, discardUpload: true };
         const locked = await tx.expedienteDocumento.findFirst({ where: { organization_id: actor.organizationId, expediente_id: expedienteId, tipo_vinculo: 'PROYECTO_ESCRITURA', estatus: 'ACTIVO' }, include: { documento: true }, orderBy: { fecha_vinculo: 'desc' } });
         if (!locked || locked.documento_id !== currentLink.documento_id) throw new ProjectGenerationError(409, 'PROJECT_CURRENT_VERSION_CHANGED', 'La versión vigente cambió; recarga antes de aplicar indicaciones.');
+        if (locked.document_role === 'DEFINITIVE_DEED' || record(record(locked.documento.datos_extraidos).proyecto).es_version_final === true) {
+          throw new ProjectGenerationError(409, 'PROJECT_VALIDATED_REOPEN_REQUIRED', 'El proyecto se validó. Reábrelo explícitamente antes de corregirlo.');
+        }
         const count = await tx.documento.count({ where: { organization_id: actor.organizationId, expediente_id: expedienteId, tipo: 'PROYECTO_ESCRITURA' } });
         const version = resolveAssignedProjectVersion(planned, count);
         await tx.expedienteDocumento.update({ where: { id: locked.id }, data: { estatus: 'SUSTITUIDO', inactivado_at: new Date(), inactivado_por_id: actor.id, motivo_inactivacion: `Sustituido por V${version} mediante indicaciones dirigidas` } });

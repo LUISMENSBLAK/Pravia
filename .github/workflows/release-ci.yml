@@ -29,8 +29,21 @@ jobs:
           DATABASE_URL: postgresql://ci:ci@127.0.0.1:5432/ci?schema=pravia_os
           DIRECT_URL: postgresql://ci:ci@127.0.0.1:5432/ci?schema=pravia_os
       - run: npx prisma generate
+      - run: sudo apt-get update && sudo apt-get install -y libxml2-utils
       - run: npm test
       - run: npm run build
+
+  linux-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@v4
+      - name: Construct the production Docker target on native Linux
+        run: |
+          docker build --platform linux/amd64 --target runtime --tag pravia-release-ci:${{ github.sha }} backend
+          docker build --platform linux/amd64 --target migrate --tag pravia-schema-ci:${{ github.sha }} backend
+      - name: Boot the image and run documentary probes without external connectivity
+        run: bash backend/scripts/qa/run-linux-runtime-smoke.sh pravia-release-ci:${{ github.sha }} pravia-schema-ci:${{ github.sha }}
 
   frontend:
     runs-on: ubuntu-latest

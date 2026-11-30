@@ -18,6 +18,17 @@ const snapshot: PrefacturaSnapshot = {
 };
 
 describe('Factura_PRAVIA.docx original → prefactura segura', () => {
+  it('muestra domicilio y teléfono explícitos sin alterar folios ni conceptos que mencionan PRAVIA', async () => {
+    const { bytes } = await renderClientPrefacturaDocx({ ...snapshot, folio: 'PRAVIA-QA-1',
+      emitter: { ...snapshot.emitter, address: 'Avenida de prueba 85', phone: '+52 555 000 0000' },
+      concepts: [{ ...snapshot.concepts[0], description: 'Servicio PRAVIA' }],
+    });
+    const xml = new PizZip(bytes).file('word/document.xml')!.asText();
+    expect(xml).toContain('Avenida de prueba 85 · Tel. +52 555 000 0000');
+    expect(xml).toContain('PRAVIA-QA-1');
+    expect(xml).toContain('Servicio PRAVIA');
+    expect(xml).toContain('SIN TIMBRAR');
+  });
   it.each([1, 2, 5, 20])('preserva el machote, repite %i conceptos y omite el falso timbrado', async (count) => {
     const input = { ...snapshot, concepts: Array.from({ length: count }, (_, index) => ({
       ...snapshot.concepts[0], description: `LÍNEA SINTÉTICA ${index + 1} ` + 'DESCRIPCIÓN LARGA '.repeat(8),
@@ -64,7 +75,7 @@ describe('Factura_PRAVIA.docx original → prefactura segura', () => {
       expect(content).toContain(snapshot.concepts[0].product_code);
       expect(content).toContain('RÉGIMEN FISCAL');
     } finally { await extracted.destroy(); }
-  });
+  }, 30_000);
 
   it.skipIf(!process.env.PRAVIA_DOC_CONVERTER_BIN).each([5, 12])('conserva la última línea y los totales juntos con 20 conceptos de longitud %i', async (length) => {
     const longSnapshot = { ...snapshot, concepts: Array.from({ length: 20 }, (_, index) => ({
@@ -86,7 +97,8 @@ describe('Factura_PRAVIA.docx original → prefactura segura', () => {
     const lastPageText = (await finalPage.getTextContent()).items.map((item) => 'str' in item ? item.str : '').join(' ');
     expect(lastPageText).toContain('LÍNEA SINTÉTICA 20');
     expect(lastPageText).toContain(snapshot.amounts.total);
-  });
+    await document.destroy();
+  }, 30_000);
 
   it('sustituye sólo la imagen de cabecera por un logotipo QA válido', async () => {
     const canvas = createCanvas(64, 64);

@@ -51,7 +51,7 @@ export const quotesService = {
   async create(prospectId: string): Promise<Quote> {
     return apiRequest<Quote>('/cotizaciones', { method: 'POST', body: JSON.stringify({ prospecto_id: prospectId }) });
   },
-  async createDirect(input: { formalApplicantId: string | null; operationContext: string; idempotencyKey: string; confirm: true }): Promise<Quote> {
+  async createDirect(input: { formalApplicantId: string | null; provisionalApplicantName?: string; operationContext: string; idempotencyKey: string; confirm: true }): Promise<Quote> {
     return apiRequest<Quote>('/cotizaciones', { method: 'POST', body: JSON.stringify(input) });
   },
   async extractBudget(file: File): Promise<QuoteBudgetExtraction> {
@@ -69,6 +69,9 @@ export const quotesService = {
   },
   async updatePropertyValues(id: string, propertyValues: { operationValue: string | null; cadastralValue: string | null; appraisalValue: string | null }, expectedUpdatedAt: string): Promise<unknown> {
     return apiRequest(`/cotizaciones/${encodeURIComponent(id)}/presupuesto`, { method: 'PUT', body: JSON.stringify({ propertyValues, expectedUpdatedAt }) });
+  },
+  async updatePropertySimulation(id: string, propertySimulation: { operationValue: string | null; cadastralValue: string | null; appraisalValue: string | null }, expectedUpdatedAt: string): Promise<unknown> {
+    return apiRequest(`/cotizaciones/${encodeURIComponent(id)}/presupuesto`, { method: 'PUT', body: JSON.stringify({ propertySimulation, expectedUpdatedAt }) });
   },
   async updateBudget(id: string, input: { concepts: Array<Pick<QuoteBudgetConcept, 'categoria' | 'concepto' | 'importe' | 'tratamiento_iva' | 'iva_tasa' | 'regla_fiscal_fuente' | 'regla_fiscal_version'>>; origin: 'MANUAL' | 'IMPORTADO'; operationContext: string; expectedUpdatedAt: string }): Promise<{ presupuesto: QuoteBudget; updated_at: string; stage: string | null }> {
     return apiRequest(`/cotizaciones/${encodeURIComponent(id)}/presupuesto`, { method: 'PUT', body: JSON.stringify(input) });
@@ -110,9 +113,9 @@ export const quotesService = {
   async expedienteResponsibles(id: string): Promise<Array<{ id: string; nombre: string; apellido?: string | null }>> {
     return apiRequest(`/cotizaciones/${encodeURIComponent(id)}/responsables-expediente`);
   },
-  async convert(id: string, input?: { expectedVersion?: number; idempotencyKey?: string; confirm?: true; effectiveAt?: string; tipoActoId?: string; abogadoId?: string; folioSeries?: string; solicitanteCaracterPorActo?: Record<string, string | null> }): Promise<{ id: string; numero_pravia?: string; idempotent?: boolean }> {
-    const { tipoActoId, abogadoId, folioSeries, solicitanteCaracterPorActo, ...contract } = input ?? {};
-    return apiRequest(`/cotizaciones/${encodeURIComponent(id)}/convertir`, { method: 'POST', body: JSON.stringify({ ...contract, ...(tipoActoId ? { tipo_acto_id: tipoActoId } : {}), ...(abogadoId ? { abogado_id: abogadoId } : {}), ...(folioSeries ? { folio_serie: folioSeries } : {}), ...(solicitanteCaracterPorActo ? { solicitante_caracter_por_acto: solicitanteCaracterPorActo } : {}) }) });
+  async convert(id: string, input?: { expectedVersion?: number; idempotencyKey?: string; confirm?: true; effectiveAt?: string; tipoActoId?: string; abogadoId?: string; folioSeries?: string; formalApplicantId?: string; solicitanteCaracterPorActo?: Record<string, string | null> }): Promise<{ id: string; numero_pravia?: string; idempotent?: boolean }> {
+    const { tipoActoId, abogadoId, folioSeries, formalApplicantId, solicitanteCaracterPorActo, ...contract } = input ?? {};
+    return apiRequest(`/cotizaciones/${encodeURIComponent(id)}/convertir`, { method: 'POST', body: JSON.stringify({ ...contract, ...(tipoActoId ? { tipo_acto_id: tipoActoId } : {}), ...(abogadoId ? { abogado_id: abogadoId } : {}), ...(folioSeries ? { folio_serie: folioSeries } : {}), ...(formalApplicantId ? { solicitante_formal_id: formalApplicantId } : {}), ...(solicitanteCaracterPorActo ? { solicitante_caracter_por_acto: solicitanteCaracterPorActo } : {}) }) });
   },
   async documentUrl(documentId: string): Promise<string> {
     const payload = await apiRequest<{ url: string }>(`/documentos/${encodeURIComponent(documentId)}/url`);

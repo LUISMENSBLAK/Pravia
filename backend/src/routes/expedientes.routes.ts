@@ -47,6 +47,8 @@ import {
   getProyectoWorkspace,
   generarProyectoContractual,
   generarProyectoDesdeMachoteExcepcional,
+  generarBorradorProyecto,
+  generarBorradorDesdeMachote,
   aplicarIndicacionesProyecto,
 } from '../controllers/proyectos.controller';
 import { requireAnyPermission, requireExpedienteAccess, requirePermission } from '../middleware/auth.middleware';
@@ -245,6 +247,8 @@ router.get('/:id/documentos/:documentoId/descargar', requirePermission('document
 router.get('/:id/proyecto', requirePermission('expedientes.project.read'), getProyectoEscritura);
 router.get('/:id/proyecto/workspace', requirePermission('expedientes.project.read'), getProyectoWorkspace);
 router.get('/:id/proyecto/matriz-datos', requirePermission('expedientes.project.read'), getDatosDetectadosMatrix);
+router.post('/:id/proyecto/borrador', requirePermission('expedientes.write'), requirePermission('documentos.write'), generarBorradorProyecto);
+router.post('/:id/proyecto/borrador-desde-machote', requirePermission('expedientes.write'), requirePermission('documentos.write'), uploadProyectoMulter.single('file'), generarBorradorDesdeMachote);
 router.post('/:id/proyecto/generar', requirePermission('expedientes.write'), requirePermission('documentos.write'), requirePermission('ia.execute'), generarProyectoContractual);
 router.post('/:id/proyecto/generar-desde-machote', requirePermission('expedientes.write'), requirePermission('documentos.write'), requirePermission('ia.execute'), uploadProyectoMulter.single('file'), generarProyectoDesdeMachoteExcepcional);
 router.post('/:id/proyecto/aplicar-indicaciones', requirePermission('expedientes.write'), requirePermission('documentos.write'), requirePermission('ia.execute'), aplicarIndicacionesProyecto);
