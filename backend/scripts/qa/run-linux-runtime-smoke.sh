@@ -2,6 +2,7 @@
 set -euo pipefail
 
 image=${1:?Specify an already-built PRAVIA runtime image}
+schema_image=${2:?Specify the matching PRAVIA migrate image for the isolated QA schema}
 postgres_image=${PRAVIA_QA_POSTGRES_IMAGE:-postgres:16}
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 nonce=$(openssl rand -hex 8)
@@ -26,6 +27,10 @@ for attempt in {1..40}; do
 done
 
 db_url="postgresql://pravia_qa:${pg_secret}@pg:5432/pravia_qa?schema=pravia_os"
+# Populate only the disposable PostgreSQL inside this private network. Use the
+# production client/schema; the separate CI bootstrap job verifies migration history.
+docker run --rm --network "$network" -e "DATABASE_URL=$db_url" -e "DIRECT_URL=$db_url" \
+  "$schema_image" sh -ec './node_modules/.bin/prisma migrate diff --from-empty --to-schema-datamodel prisma/schema.prisma --script --output /tmp/pravia-smoke-schema.sql && ./node_modules/.bin/prisma db execute --file /tmp/pravia-smoke-schema.sql --schema prisma/schema.prisma'
 docker run --detach --name "$api" --network "$network" \
   -e PRAVIA_DATABASE_MODE=local -e "LOCAL_DATABASE_URL=$db_url" -e "LOCAL_DIRECT_URL=$db_url" \
   -e STORAGE_MODE=local -e LOCAL_STORAGE_PATH=/data/pravia-storage \

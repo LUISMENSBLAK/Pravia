@@ -1,15 +1,12 @@
 name: Release CI
-
 on:
   pull_request:
   push:
     branches:
       - main
       - 'codex/**'
-
 permissions:
   contents: read
-
 jobs:
   linux-runtime:
     runs-on: ubuntu-latest
@@ -17,6 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Construct the production Docker target on native Linux
-        run: docker build --platform linux/amd64 --target runtime --tag pravia-release-ci:${{ github.sha }} backend
+        run: |
+          docker build --platform linux/amd64 --target runtime --tag pravia-release-ci:${{ github.sha }} backend
+          docker build --platform linux/amd64 --target migrate --tag pravia-schema-ci:${{ github.sha }} backend
       - name: Boot the image and run documentary probes without external connectivity
-        run: bash backend/scripts/qa/run-linux-runtime-smoke.sh pravia-release-ci:${{ github.sha }}
+        run: bash backend/scripts/qa/run-linux-runtime-smoke.sh pravia-release-ci:${{ github.sha }} pravia-schema-ci:${{ github.sha }}
