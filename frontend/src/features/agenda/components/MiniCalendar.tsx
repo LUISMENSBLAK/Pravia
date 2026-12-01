@@ -1,6 +1,6 @@
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
-import { addDays, dateKey, dateKeyInZone, eventEnd, sameDay, startOfMonth, startOfWeek } from '../agenda.utils';
+import { addDays, agendaDateRange, dateKey, dateKeyInZone, eventEnd, sameDay, startOfMonth, startOfWeek } from '../agenda.utils';
 import { agendaService } from '../agenda.service';
 import type { AgendaEvent, AgendaTask } from '../agenda.types';
 import styles from '../Agenda.module.css';
@@ -25,11 +25,16 @@ export function MiniCalendar({ selected, onSelect, timezone = 'America/Mexico_Ci
     const controller = new AbortController(); setEvents([]); setFailed(false);
     // Fetch the displayed month through the same permission-scoped API, not
     // just the selected week. Never infer the existence of private events.
-    agendaService.markers(days[0], addDays(days[41], 1), controller.signal)
-      .then(result => { if (!controller.signal.aborted) setEvents(result.eventos); })
+    const { from, to } = agendaDateRange(days[0], addDays(days[41], 1), timezone);
+    agendaService.markers(from, to, controller.signal)
+      .then(result => {
+        if (controller.signal.aborted) return;
+        if (!Array.isArray(result.eventos)) throw new Error('Invalid marker response');
+        setEvents(result.eventos);
+      })
       .catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
-  }, [days, revision, refresh]);
+  }, [days, revision, refresh, timezone]);
   const marked = useMemo(() => new Set(days.filter(day => {
     const key = dateKey(day);
     return events.some(event => event.estatus === 'ACTIVO' && +eventEnd(event) > now
@@ -39,12 +44,12 @@ export function MiniCalendar({ selected, onSelect, timezone = 'America/Mexico_Ci
         && +new Date(task.fecha_limite) > now && (!selectedUsers.length || selectedUsers.includes(task.asignado_a.id))
         && dateKeyInZone(task.fecha_limite, timezone) === key);
   }).map(dateKey)), [days, events, tasks, selectedUsers, timezone, now]);
-  const today = new Date(now);
+  const today = dateKeyInZone(new Date(now), timezone);
   return <section className={styles.miniCalendar} aria-label="Calendario mensual">
     <header><button type="button" aria-label="Mes anterior" onClick={() => setMonth(new Date(month.getFullYear(), month.getMonth() - 1, 1))}><ChevronLeft/></button><strong>{new Intl.DateTimeFormat('es-MX', { month: 'long', year: 'numeric' }).format(month)}</strong><button type="button" aria-label="Mes siguiente" onClick={() => setMonth(new Date(month.getFullYear(), month.getMonth() + 1, 1))}><ChevronRight/></button></header>
     <div className={styles.weekdayRow}>{['L','M','M','J','V','S','D'].map((day,index) => <span key={`${day}-${index}`}>{day}</span>)}</div>
-    <div className={styles.monthDays}>{days.map(day => <button key={dateKey(day)} type="button" aria-label={`${new Intl.DateTimeFormat('es-MX', { dateStyle: 'full' }).format(day)}${marked.has(dateKey(day)) ? ' · Con pendientes' : ''}`} aria-pressed={sameDay(day, selected)} data-outside={day.getMonth() !== month.getMonth()} data-today={sameDay(day, today)} onClick={() => onSelect(day)}><span className={styles.calendarDayNumber}>{day.getDate()}</span>{marked.has(dateKey(day)) && <i className={styles.pendingDayDot} aria-hidden="true"/>}</button>)}</div>
-    {failed && <p className={styles.calendarMarkerError} role="status">No se pudieron consultar los indicadores del mes.</p>}
+    <div className={styles.monthDays}>{days.map(day => <button key={dateKey(day)} type="button" aria-label={`${new Intl.DateTimeFormat('es-MX', { dateStyle: 'full' }).format(day)}${marked.has(dateKey(day)) ? ' · Con pendientes' : ''}`} aria-pressed={sameDay(day, selected)} data-outside={day.getMonth() !== month.getMonth()} data-today={dateKey(day) === today} onClick={() => onSelect(day)}><span className={styles.calendarDayNumber}>{day.getDate()}</span>{marked.has(dateKey(day)) && <i className={styles.pendingDayDot} aria-hidden="true"/>}</button>)}</div>
+    {failed && <div className={styles.calendarMarkerError}><span role="status">No se pudieron consultar los indicadores del mes.</span>{' '}<button type="button" className={styles.secondaryButton} onClick={() => setRefresh(value => value + 1)}>Reintentar indicadores</button></div>}
   </section>;
 }
 

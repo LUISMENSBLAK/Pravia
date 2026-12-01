@@ -35,6 +35,7 @@ describe('Agenda endpoints', () => {
     const query = db.eventoAgenda.findMany.mock.calls[0][0];
     expect(query.take).toBeUndefined(); expect(query.select).toEqual({ fecha_inicio: true, fecha_fin: true, estatus: true, user_id: true });
     expect(query.where.AND[0].organization_id).toBe(baseUser.organizationId);
+    expect(query.where.AND[1].OR).toContainEqual({ fecha_fin: null, fecha_inicio: { gt: new Date('2026-10-31T23:30:00Z') } });
     expect(JSON.stringify(query.where)).toContain('ORGANIZATION'); expect(JSON.stringify(query.where)).toContain(baseUser.id);
     expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ eventos: [], success: true }));
   });

@@ -12,11 +12,11 @@ type Props = {
   onChange(name: string, value: string): void;
 };
 
-function FieldSource({ source }: { source?: { estado?: string; fuente?: string; pagina?: number; fragmento?: string } }) {
+function FieldSource({ source }: { source?: { estado?: string; fuente?: string; pagina?: number; fragmento?: string; confianza?: string } }) {
   if (!source) return null;
   if (source.estado === 'EN_CONFLICTO') return <small className={styles.sourceConflict}>Conflicto entre documentos · revisa el valor</small>;
   const convention = source.fragmento?.match(/Convención PRAVIA: (.+)$/)?.[1];
-  return <small className={styles.sourceHint}>Fuente: {source.fuente || 'Documento cargado'}{source.pagina ? ` · p. ${source.pagina}` : ''}{convention ? ` · Fecha estimada por convención: ${convention}` : ''}</small>;
+  return <small className={styles.sourceHint}>Fuente: {source.fuente || 'Documento cargado'}{source.pagina ? ` · p. ${source.pagina}` : ''}{convention ? ` · Fecha estimada por convención: ${convention}` : ''}{source.confianza === 'LECTURA_DUDOSA' ? ' · Verifica este dato antes de guardar' : ''}</small>;
 }
 
 function Field({ draft, name, label, readOnly, onChange, type = 'text', required, source, placeholder }: {
@@ -49,6 +49,28 @@ const addressFields = (prefix: string, title: string, props: Props) => <Section 
   <Field {...props} name={`${prefix}_estado`} label="Estado" source={props.sources?.[`${prefix}_estado`]} />
   <Field {...props} name={`${prefix}_pais`} label="País" source={props.sources?.[`${prefix}_pais`]} />
 </Section>;
+
+export const historicalCompanyFields = [
+  ['nombre_comercial', 'Nombre comercial'],
+  ['duracion', 'Duración'],
+  ['folio_mercantil', 'Folio mercantil'],
+  ['fecha_inscripcion_mercantil', 'Fecha de inscripción mercantil'],
+  ['estatus_societario', 'Estatus societario'],
+  ['objeto_social_resumido', 'Objeto social resumido'],
+] as const;
+
+function HistoricalCompanyInformation({ draft, sources }: Pick<Props, 'draft' | 'sources'>) {
+  const entries = historicalCompanyFields.filter(([name]) => draft[name]?.trim());
+  if (!entries.length) return null;
+  return <details className={`${styles.formSection} ${styles.historicalCompany}`}>
+    <summary>Datos societarios históricos</summary>
+    <dl className={styles.workspaceFormGrid}>
+      {entries.map(([name, label]) => <div key={name} className={name === 'objeto_social_resumido' ? styles.fullWidth : undefined}>
+        <dt>{label}</dt><dd>{draft[name]}<FieldSource source={sources?.[name]} /></dd>
+      </div>)}
+    </dl>
+  </details>;
+}
 
 export function ComparecienteForm(props: Props) {
   const { draft, readOnly, onChange, sources = {} } = props;
@@ -83,20 +105,15 @@ export function ComparecienteForm(props: Props) {
       </Section>
     </> : <Section icon={Building2} title="Información de la persona moral">
       <Field {...props} name="razon_social" label="Razón social" required source={sources.razon_social} />
-      <Field {...props} name="nombre_comercial" label="Nombre comercial" source={sources.nombre_comercial} />
       <Field {...props} name="tipo_societario" label="Tipo societario" source={sources.tipo_societario} />
       <Field {...props} name="rfc" label="RFC" source={sources.rfc} />
       <Field {...props} name="nacionalidad" label="Nacionalidad" source={sources.nacionalidad} />
       <Field {...props} name="fecha_constitucion" label="Fecha de constitución" type="date" source={sources.fecha_constitucion} />
-      <Field {...props} name="duracion" label="Duración" source={sources.duracion} />
-      <Field {...props} name="folio_mercantil" label="Folio mercantil" source={sources.folio_mercantil} />
-      <Field {...props} name="fecha_inscripcion_mercantil" label="Fecha de inscripción mercantil" type="date" source={sources.fecha_inscripcion_mercantil} />
-      <Field {...props} name="estatus_societario" label="Estatus societario" source={sources.estatus_societario} />
-      <label className={`${styles.workspaceField} ${styles.fullWidth}`}><span>Objeto social resumido</span><textarea value={draft.objeto_social_resumido || ''} readOnly={readOnly} onChange={(event)=>onChange('objeto_social_resumido',event.target.value)} rows={3} /></label>
     </Section>}
     <Section icon={Contact} title="Contacto"><Field {...props} name="telefono" label="Teléfono" type="tel" /><Field {...props} name="correo" label="Correo electrónico" type="email" /></Section>
-    {draft.tipo_persona === 'FISICA' && addressFields('dom_particular','Domicilio particular',props)}
+    {draft.tipo_persona === 'FISICA' ? addressFields('dom_particular','Domicilio particular',props) : addressFields('dom_social','Domicilio social',props)}
     {addressFields('dom_fiscal','Domicilio fiscal',props)}
+    {draft.tipo_persona === 'MORAL' && <HistoricalCompanyInformation draft={draft} sources={sources} />}
     {draft.tipo_persona === 'FISICA' && <Section icon={FileBadge} title="Identificación oficial">
       <SelectField {...props} name="tipo_identificacion" label="Tipo de identificación" options={[["INE","INE"],["PASAPORTE","Pasaporte"],["CEDULA_PROFESIONAL","Cédula profesional"],["DOCUMENTO_MIGRATORIO","Documento migratorio"],["OTRA","Otra"]]} source={sources.tipo_identificacion} />
       <Field {...props} name="folio_identificacion" label="Folio" source={sources.folio_identificacion} />

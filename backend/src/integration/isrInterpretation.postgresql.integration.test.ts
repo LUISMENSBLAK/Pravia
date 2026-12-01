@@ -16,7 +16,7 @@ let calcId = '', failAudit = false;
 db?.$use(async (params, next) => { if (failAudit && params.model === 'AuditLog' && params.action === 'create') throw Error('QA_TEXT_AUDIT_FAILURE'); return next(params); });
 const description = 'SINTÉTICO QA. Venta del terreno por 746130 pesos el 11 de noviembre de 2026.';
 const input: ISRV3Input = { schemaVersion: 3, taxYear: 2026, operationDate: '', act: { name: '', fiscalClassification: 'OTRO' }, property: { type: 'TERRENO', sameAcquisitionDate: true }, values: { operation: '', appraisal: '', cadastral: '', landSale: '', constructionSale: '' }, parties: [], deductions: [], calculateIVA: false };
-const modelResponse = { output: [{ content: [{ type: 'output_text', text: JSON.stringify({ operationDate: { value: '2026-11-11', excerpt: description }, 'values.operation': { value: '746130', excerpt: description }, 'values.appraisal': null, 'values.cadastral': null, 'values.landSale': null, 'values.constructionSale': null, 'property.type': null, parties: [] }) }] }] };
+const modelResponse = { output: [{ content: [{ type: 'output_text', text: JSON.stringify({ operationDate: { value: '2026-11-11', excerpt: description }, 'values.operation': { value: '746130', excerpt: description }, 'values.appraisal': null, 'values.cadastral': null, 'values.landSale': null, 'values.constructionSale': null, 'property.type': null, calculationMode: null, parties: [] }) }] }] };
 
 describe.runIf(Boolean(url))('ISR descripción · transacción PostgreSQL (Gateway/Storage sintéticos, NO OCR)', () => {
   beforeAll(async () => {

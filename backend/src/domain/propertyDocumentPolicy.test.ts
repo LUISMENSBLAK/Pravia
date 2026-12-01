@@ -19,6 +19,18 @@ describe('Predios: evidencia por campo', () => {
     expect(isUnitSurfaceEvidence({campo:'superficie_construccion_m2',ambito_superficie:'UNIDAD_PRIVATIVA',fragmento:'Unidad QA superficie construida 90.70 m2'},true)).toBe(true);
     expect(isUnitSurfaceEvidence({campo:'superficie_terreno_m2',fragmento:'Terreno 550 m2'},false)).toBe(true);
   });
+  it('no convierte el componente comercial desconocido en cero, incluso fuera de un condominio', () => {
+    const field = { campo: 'superficie_construccion_comercial_m2', valor: '0.00' };
+    for (const fragmento of [undefined, 'Uso habitacional', 'Número interior 0', 'Superficie comercial 0.25 m²', 'Áreas comunes sin locales comerciales']) {
+      expect(isUnitSurfaceEvidence({ ...field, fragmento }, false)).toBe(false);
+    }
+    expect(isUnitSurfaceEvidence({ ...field, fragmento: 'El inmueble no cuenta con local comercial' }, false)).toBe(true);
+    expect(isUnitSurfaceEvidence({ ...field, fragmento: 'Superficie comercial: 0.00 m²' }, false)).toBe(true);
+    expect(isUnitSurfaceEvidence({ ...field, fragmento: 'Uso exclusivamente habitacional' }, true)).toBe(false);
+    expect(isUnitSurfaceEvidence({ ...field, ambito_superficie: 'UNIDAD_PRIVATIVA', fragmento: 'Uso exclusivamente habitacional' }, true)).toBe(true);
+    expect(isUnitSurfaceEvidence({ ...field, valor: '14.5', fragmento: 'Local comercial de 14.5 m²' }, false)).toBe(true);
+    expect(isUnitSurfaceEvidence({ ...field, valor: '14.5', fragmento: 'Alberca de 14.5 m²' }, false)).toBe(false);
+  });
   it('jerarquiza independientemente dirección y descripción y no propone datos manuales', () => {
     const fields = [reading('calle','Acta','ANTECEDENTE'), reading('calle','Predial','PREDIAL'), reading('descripcion','Pasaje exacto','ANTECEDENTE'), reading('descripcion','Resumen','CNA'), reading('valor_operacion','3000','ANTECEDENTE'), reading('apodo','LOTE','ANTECEDENTE')];
     expect(orderPropertyCandidates('calle',fields)).toMatchObject({ selected:{ valor:'Predial' }, conflict:true, unresolved:false });

@@ -25,6 +25,7 @@ export const AGENDA_EVENT_TYPES: TipoEvento[] = [
 ];
 
 export const AGENDA_TIME_ZONE = process.env.AGENDA_TIME_ZONE || 'America/Mexico_City';
+export const DEFAULT_AGENDA_EVENT_DURATION_MS = 30 * 60 * 1000;
 
 export class AgendaError extends Error {
   constructor(message: string, readonly code: string, readonly status = 400) {
@@ -71,9 +72,8 @@ export function agendaRangesOverlap(
   first: { start: Date; end?: Date | null },
   second: { start: Date; end?: Date | null },
 ) {
-  const defaultDuration = 30 * 60 * 1000;
-  const firstEnd = first.end || new Date(first.start.getTime() + defaultDuration);
-  const secondEnd = second.end || new Date(second.start.getTime() + defaultDuration);
+  const firstEnd = first.end || new Date(first.start.getTime() + DEFAULT_AGENDA_EVENT_DURATION_MS);
+  const secondEnd = second.end || new Date(second.start.getTime() + DEFAULT_AGENDA_EVENT_DURATION_MS);
   return first.start < secondEnd && second.start < firstEnd;
 }
 

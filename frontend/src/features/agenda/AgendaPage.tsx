@@ -4,7 +4,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../auth/AuthProvider';
 import { agendaService } from './agenda.service';
 import type { AgendaCatalogs, AgendaEvent, AgendaTask, AgendaView } from './agenda.types';
-import { addDays, dateKey, parseDateKey, rangeForView } from './agenda.utils';
+import { addDays, dateKey, dateKeyInZone, parseDateKey, rangeForView } from './agenda.utils';
 import { AgendaHeader } from './components/AgendaHeader';
 import { AgendaList } from './components/AgendaList';
 import { DayCalendar } from './components/DayCalendar';
@@ -34,7 +34,7 @@ export function AgendaPage() {
   const location = useLocation();
   const navigate = useNavigate();
   const queryDate = new URLSearchParams(location.search).get('date');
-  const [date, setDateState] = useState(() => queryDate ? parseDateKey(queryDate) : new Date());
+  const [date, setDateState] = useState(() => parseDateKey(queryDate || dateKeyInZone(new Date(), 'America/Mexico_City')));
   const [view, setViewState] = useState<AgendaView>(storedView);
   const [catalogs, setCatalogs] = useState<AgendaCatalogs | null>(null);
   const [events, setEvents] = useState<AgendaEvent[]>([]);
@@ -46,7 +46,8 @@ export function AgendaPage() {
   const [revision, setRevision] = useState(0);
   const [toast, setToast] = useState('');
   const selectedEventId = new URLSearchParams(location.hash.replace(/^#/, '')).get('evento');
-  const range = useMemo(() => rangeForView(date, view), [date, view]);
+  const timezone = catalogs?.timezone || 'America/Mexico_City';
+  const range = useMemo(() => rangeForView(date, view, timezone), [date, view, timezone]);
 
   const setDate = useCallback((next: Date) => {
     setDateState(next);
@@ -74,10 +75,11 @@ export function AgendaPage() {
       agendaService.list(range.from, range.to, undefined, controller.signal),
       agendaService.tasks(undefined, controller.signal),
     ]).then(([calendar, taskResult]) => {
+      if (controller.signal.aborted) return;
       setEvents(calendar.eventos);
       setTasks(taskResult.tareas);
       setStatus('ready');
-    }).catch((reason) => { if (reason?.name !== 'AbortError') setStatus('error'); });
+    }).catch(() => { if (!controller.signal.aborted) setStatus('error'); });
     return () => controller.abort();
   }, [catalogs, range.from.getTime(), range.to.getTime(), revision]);
 
@@ -102,7 +104,7 @@ export function AgendaPage() {
   };
 
   return <main className={styles.agendaPage}>
-    <AgendaHeader date={date} view={view} canWrite={canWrite} onView={setView} onMove={(amount) => setDate(moveDate(date, view, amount))} onToday={() => setDate(new Date())} onNew={() => { setEditing(null); setNewOpen(true); }} />
+    <AgendaHeader date={date} view={view} canWrite={canWrite} onView={setView} onMove={(amount) => setDate(moveDate(date, view, amount))} onToday={() => setDate(parseDateKey(dateKeyInZone(new Date(), timezone)))} onNew={() => { setEditing(null); setNewOpen(true); }} />
     {status === 'loading' && <div className={styles.agendaLoading} aria-label="Cargando agenda"><span /><div><i /><i /><i /></div></div>}
     {status === 'error' && <section className={styles.agendaError} role="alert"><span><AlertTriangle /></span><h2>No pudimos cargar la agenda.</h2><p>Conservamos tus filtros. Intenta nuevamente.</p><button type="button" className={styles.secondaryButton} onClick={changed}>Reintentar</button></section>}
     {status === 'ready' && catalogs && <div className={styles.agendaLayout}>

@@ -5,6 +5,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { QuoteBudgetService } from '../services/quoteBudget.service';
 
 const databaseUrl = process.env.QUOTE_BUDGET_CORRECTION_DATABASE_URL;
+if (databaseUrl) {
+  const u = new URL(databaseUrl);
+  if (u.hostname !== '127.0.0.1' || !(u.pathname === '/pravia_six_corr_qa' || u.pathname === '/pravia_release_qa' && u.port === '55536') || u.searchParams.get('schema') !== 'pravia_os') {
+    throw new Error('QUOTE_BUDGET_CORRECTION_LOCAL_ONLY');
+  }
+}
 const db = databaseUrl ? new PrismaClient({ datasources: { db: { url: databaseUrl } } }) : null;
 const ids = { organization: randomUUID(), user: randomUUID(), prospect: randomUUID(), quote: randomUUID() };
 type Actor = NonNullable<Request['user']>;
@@ -15,11 +21,13 @@ const actor: Actor = {
 };
 
 describe.runIf(Boolean(databaseUrl))('Presupuesto canónico · PostgreSQL local aislado', () => {
+  let verifiedDatabase = false;
   beforeAll(async () => {
     if (!db) throw new Error('Base QA no configurada.');
     const [{ name }] = await db.$queryRaw<Array<{ name: string }>>`
       SELECT current_database() AS name`;
-    expect(name).toBe('pravia_six_corr_qa');
+    expect(name).toBe(new URL(databaseUrl!).pathname.slice(1));
+    verifiedDatabase = true;
     await db.organization.create({ data: { id: ids.organization, name: 'Presupuesto QA aislado' } });
     await db.user.create({ data: { id: ids.user, email: actor.email, password_hash: 'synthetic-no-login', nombre: actor.nombre,
       apellido: actor.apellido, rol: 'ADMINISTRACION', activo: true, requires_password_change: false } });
@@ -32,12 +40,13 @@ describe.runIf(Boolean(databaseUrl))('Presupuesto canónico · PostgreSQL local 
 
   afterAll(async () => {
     if (!db) return;
+    if (!verifiedDatabase) return db.$disconnect();
     await db.auditLog.deleteMany({ where: { organization_id: ids.organization, entidad: 'Cotizacion', entidad_id: ids.quote } });
     await db.cotizacion.deleteMany({ where: { id: ids.quote, organization_id: ids.organization } });
     await db.prospecto.deleteMany({ where: { id: ids.prospect, organization_id: ids.organization } });
     await db.organizationMembership.deleteMany({ where: { organization_id: ids.organization, user_id: ids.user } });
-    await db.user.delete({ where: { id: ids.user } });
-    await db.organization.delete({ where: { id: ids.organization } });
+    await db.user.deleteMany({ where: { id: ids.user, email: actor.email } });
+    await db.organization.deleteMany({ where: { id: ids.organization, name: 'Presupuesto QA aislado' } });
     await db.$disconnect();
   });
 

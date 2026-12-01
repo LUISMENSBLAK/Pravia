@@ -3,7 +3,7 @@ import { PrismaClient } from '@prisma/client';
 import { beforeAll,afterAll,describe,it,expect } from 'vitest';
 import { ExpedienteArtifactsService,type Exp006Actor } from '../services/expedienteArtifacts.service';
 const url=process.env.MANUAL_FORMATS_CLIENT_QA_DATABASE_URL;
-if(url){const u=new URL(url);if(u.hostname!=='127.0.0.1'||u.port!=='55521'||u.pathname!=='/pravia_client_qa'||u.searchParams.get('schema')!=='pravia_os')throw Error('MANUAL_FORMATS_LOCAL_ONLY');}
+if(url){const u=new URL(url);if(u.hostname!=='127.0.0.1'||!['55521/pravia_client_qa','55536/pravia_release_qa'].includes(`${u.port}${u.pathname}`)||u.searchParams.get('schema')!=='pravia_os')throw Error('MANUAL_FORMATS_LOCAL_ONLY');}
 const db=url?new PrismaClient({datasources:{db:{url}}}):null;
 const org=randomUUID(),otherOrg=randomUUID(),user=randomUUID(),caseId=randomUUID(),artifactId=randomUUID(),partyId=randomUUID(),relationId=randomUUID();
 const actor:Exp006Actor={id:user,organizationId:org,membershipId:randomUUID(),sessionId:randomUUID(),rol:'DIRECCION',scope:'GLOBAL',permissions:['documentos.read','documentos.write','expedientes.write']};

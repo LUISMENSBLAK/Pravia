@@ -4,15 +4,17 @@ import type { Request } from 'express';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { QuoteBudgetService } from '../services/quoteBudget.service';
 import { QuoteAIProposalService } from '../services/quoteAIProposal.service';
-import { KnowledgeService } from '../services/knowledge.service';
+import { KnowledgeService, splitLegalArticles } from '../services/knowledge.service';
 import { initializeQuoteContractInTransaction } from '../services/cotizacionWorkflow.service';
 
 const url = process.env.NOV_QUOTE_TERRITORY_DATABASE_URL;
-if (url && url !== 'postgresql://postgres@127.0.0.1:55439/postgres?schema=pravia_os') throw Error('LOCAL_TERRITORY_DATABASE_REQUIRED');
+if (url && !['postgresql://postgres@127.0.0.1:55439/postgres?schema=pravia_os', 'postgresql://pravia_release_qa@127.0.0.1:55536/pravia_release_qa?schema=pravia_os'].includes(url)) throw Error('LOCAL_TERRITORY_DATABASE_REQUIRED');
 const db = url ? new PrismaClient({ datasources:{ db:{ url } } }) : null;
 const ids = { org:randomUUID(),user:randomUUID(),member:randomUUID(),prospect:randomUUID(),quote:randomUUID() };
 const actor = { id:ids.user,organizationId:ids.org,membershipId:ids.member,sessionId:randomUUID(),rol:'DIRECCION',scope:'GLOBAL',nombre:'Territorio',apellido:'QA',email:`territory-${ids.user}@example.test`,requiresPasswordChange:false,permissions:['cotizaciones.read','cotizaciones.write','ai.use'] } as NonNullable<Request['user']>;
 let criterionId = '';
+let verifiedSourceId = '';
+let pendingSourceId = '';
 const confirm = async (municipality = 'Tepic') => {
   const quote = await db!.cotizacion.findUniqueOrThrow({ where:{ id:ids.quote } });
   return new QuoteBudgetService(db!).save(actor,ids.quote,{ operationTerritory:{ jurisdiction:'Nayarit',state:'Nayarit',municipality,confirm:true },expectedUpdatedAt:quote.updated_at.toISOString() });
@@ -26,9 +28,19 @@ describe.runIf(Boolean(url))('Arancel territorial · PostgreSQL físico aislado'
     await db.organizationMembership.create({ data:{ id:ids.member,organization_id:ids.org,user_id:ids.user,rol:'DIRECCION',status:'ACTIVE' } });
     await db.prospecto.create({ data:{ id:ids.prospect,organization_id:ids.org,user_id:ids.user,nombre:'Cliente sintético territorio',tipo_acto:'COMPRAVENTA QA TERRITORIO' } });
     await db.$transaction(async (tx) => {
+      const act = await tx.tipoActo.create({ data: { organization_id: ids.org, nombre: 'COMPRAVENTA QA TERRITORIO' } });
       const quote = await tx.cotizacion.create({ data:{ id:ids.quote,organization_id:ids.org,user_id:ids.user,prospecto_id:ids.prospect } });
+      await tx.cotizacionActo.create({ data: { organization_id: ids.org, cotizacion_id: quote.id, tipo_acto_id: act.id } });
       await initializeQuoteContractInTransaction(tx,actor,quote,{ effectiveAt:new Date(),idempotencyKey:randomUUID(),prospectId:ids.prospect });
     });
+    for (const [status, fragment] of [['VERIFICADA', 'Artículo 18. Inscripción registral por adquisición de inmuebles en Tepic. Fuente sintética sin valor legal.'],
+      ['PENDIENTE', 'Artículo 20. Inscripción registral por adquisición de inmuebles en Tepic pendiente de revisar.']] as const) {
+      const source = await db.knowledgeSource.create({ data: { organization_id: ids.org, inventory_code: `QA-COT-${status}`, title: `Ley de Ingresos QA ${status}`, jurisdiction: 'NAYARIT', category: 'LEY', created_by_id: ids.user } });
+      const version = await db.knowledgeSourceVersion.create({ data: { organization_id: ids.org, source_id: source.id, version: 1, label: status,
+        verification_status: status, content_text: fragment, effective_from: new Date('2026-01-01'), provenance: { synthetic: true }, created_by_id: ids.user } });
+      await db.knowledgeArticle.createMany({ data: splitLegalArticles(fragment).map(article => ({ ...article, organization_id: ids.org, version_id: version.id })) });
+      if (status === 'VERIFICADA') verifiedSourceId = source.id; else pendingSourceId = source.id;
+    }
     criterionId = (await new KnowledgeService(db).createCriterion(actor, { code:`QA-TERR-${ids.org}`,title:'Honorario sintético Tepic',content:'No es norma. Fixture aislada.',scope:{ kind:'ARANCEL_PROPIO',jurisdiction:'Nayarit',state:'Nayarit',municipality:'Tepic',act:'COMPRAVENTA QA TERRITORIO',source:'QA local',author:'QA',review_status:'REVISADO',approval_status:'APROBADO',fixed_honorarium:'4322.00' } })).id;
   });
   afterAll(async () => {
@@ -39,15 +51,23 @@ describe.runIf(Boolean(url))('Arancel territorial · PostgreSQL físico aislado'
   });
   it('no genera importes cuando falta territorio o difiere el municipio, sin inventar comparables', async () => {
     const service = new QuoteAIProposalService(db!);
-    await expect(service.generate(actor,ids.quote,{ idempotency_key:randomUUID() })).rejects.toMatchObject({ code:'QUOTE_AI_FOUNDATION_INSUFFICIENT' });
+    const pending = await service.generate(actor,ids.quote,{ idempotency_key:randomUUID() });
+    expect(pending.data).toMatchObject({ proposal: { concepts: [] }, evidence_packet: { operation_territory: null,
+      legal_review: [expect.objectContaining({ category: 'Jurisdicción', status: 'PENDIENTE' })] } });
+    await expect(service.decide(actor,ids.quote,pending.data.id,{action:'APLICAR'})).rejects.toMatchObject({ code:'QUOTE_AI_FOUNDATION_INSUFFICIENT' });
     await confirm('Bahía de Banderas');
-    await expect(service.generate(actor,ids.quote,{ idempotency_key:randomUUID() })).rejects.toMatchObject({ code:'QUOTE_AI_FOUNDATION_INSUFFICIENT' });
+    const belongsToOtherMunicipality = await service.generate(actor,ids.quote,{ idempotency_key:randomUUID() });
+    expect(belongsToOtherMunicipality.data).toMatchObject({ proposal: { concepts: [] }, evidence_packet: { layers: { internal_policy: [] } } });
+    await expect(service.decide(actor,ids.quote,belongsToOtherMunicipality.data.id,{action:'APLICAR'})).rejects.toMatchObject({ code:'QUOTE_AI_FOUNDATION_INSUFFICIENT' });
     expect(await db!.cotizacionConcepto.count({ where:{ cotizacion_id:ids.quote } })).toBe(0);
   });
   it('persiste confirmación y aplica una sola vez ante tres peticiones concurrentes', async () => {
     await confirm();
     const service = new QuoteAIProposalService(db!);
     const generated = await service.generate(actor,ids.quote,{ idempotency_key:randomUUID() });
+    expect(generated.data.evidence_packet).toMatchObject({ layers: { legal_library: { evidence: expect.arrayContaining([expect.objectContaining({ source_id: verifiedSourceId, version: 1 })]) } } });
+    expect(JSON.stringify(generated.data.evidence_packet)).not.toContain(pendingSourceId);
+    expect(generated.data.proposal).toMatchObject({ totals: { impuestos_derechos: '0.00' } });
     const decisions = await Promise.all([1,2,3].map(()=>service.decide(actor,ids.quote,generated.data.id,{action:'APLICAR'})));
     expect(decisions.filter(row=>!row.idempotent)).toHaveLength(1);
     expect(decisions.every(row=>row.applied)).toBe(true);

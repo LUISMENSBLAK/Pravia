@@ -4,7 +4,7 @@ import { interpretISROperationWithAI } from './isrOperationInterpretation.servic
 const actor = { id: 'user', organizationId: 'org', rol: 'ABOGADO', permissions: ['isr.write', 'ia.execute'] } as any;
 const description = 'Persona sintética QA vende un terreno el 11 de noviembre de 2026 en $746,130.';
 const response = (facts: any[]) => {
-  const payload = Object.fromEntries(['operationDate', 'values.operation', 'values.appraisal', 'values.cadastral', 'values.landSale', 'values.constructionSale', 'property.type'].map((key) => [key, null])) as Record<string, any>;
+  const payload = Object.fromEntries(['operationDate', 'values.operation', 'values.appraisal', 'values.cadastral', 'values.landSale', 'values.constructionSale', 'property.type', 'calculationMode'].map((key) => [key, null])) as Record<string, any>;
   payload.parties = [];
   for (const { field, ...value } of facts) { if (field === 'party') payload.parties.push(value); else Object.defineProperty(payload, field, { value, enumerable: true, configurable: true, writable: true }); }
   return { output: [{ content: [{ type: 'output_text', text: JSON.stringify(payload) }] }] };
@@ -21,6 +21,12 @@ describe('ISR · interpretación IA propone hechos, no calcula impuestos', () =>
     const gateway = { execute: vi.fn() };
     await expect(interpretISROperationWithAI({ ...actor, permissions: ['isr.write'] }, description, 'key', gateway)).rejects.toMatchObject({ status: 403 });
     expect(gateway.execute).not.toHaveBeenCalled();
+  });
+  it('admite una modalidad sólo como propuesta respaldada por texto literal', async () => {
+    const text = `${description} Es sólo terreno sin construcción.`;
+    const fact = { field: 'calculationMode', value: 'SOLO_TERRENO', excerpt: 'Es sólo terreno sin construcción.' };
+    expect(await interpretISROperationWithAI(actor, text, 'key', { execute: vi.fn().mockResolvedValue(response([fact])) })).toEqual([fact]);
+    await expect(interpretISROperationWithAI(actor, text, 'key', { execute: vi.fn().mockResolvedValue(response([{ ...fact, value: 'EXENCION_CONFIRMADA' }])) })).rejects.toMatchObject({ code: 'ISR_INTERPRETATION_UNSUPPORTED_FACT' });
   });
   it.each([
     { field: 'tax_due', value: '126288.13', excerpt: 'terreno' },

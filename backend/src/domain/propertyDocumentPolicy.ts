@@ -55,18 +55,32 @@ export function propertyNumericLiteralMatches(value: string, fragment: string) {
 export const PROPERTY_ANCHORS = ['folio_real', 'clave_catastral', 'cuenta_predial'] as const;
 export type PropertySurfaceScope = 'UNIDAD_PRIVATIVA' | 'PREDIO_COMPLETO' | 'AREAS_COMUNES' | 'PROINDIVISO' | 'INDETERMINADO';
 
+const commercialSurface = 'superficie_construccion_comercial_m2';
+const nonCommercialStatement = /\b(?:SIN (?:LOCAL COMERCIAL|LOCALES COMERCIALES|COMPONENTE COMERCIAL)|NO (?:TIENE|CUENTA CON) (?:LOCAL COMERCIAL|LOCALES COMERCIALES|COMPONENTE COMERCIAL)|USO EXCLUSIVAMENTE HABITACIONAL)\b/;
+
+export function isDocumentedCommercialZero(field: { campo: string; valor?: string; fragmento?: string | null }) {
+  if (field.campo !== commercialSurface || propertyDecimalComparison(field.valor || '') !== '0' || !field.fragmento?.trim()) return false;
+  const fragment = normalizeDocumentText(field.fragmento.replace(/²/g, '2'));
+  return nonCommercialStatement.test(fragment) || /\b(?:SUPERFICIE COMERCIAL|COMPONENTE COMERCIAL|LOCAL COMERCIAL)\s+(?:DE\s+)?0(?: 0+)? (?:M2|M 2|METROS CUADRADOS)\b/.test(fragment);
+}
+
 /** A total for a condominium is not the unit's terrain/construction area.
  * Require area-type evidence, not a percentage calculation or an unlabelled
  * "superficie según escritura". Ambiguous areas remain a manual task. */
-export function isUnitSurfaceEvidence(field: { campo: string; ambito_superficie?: PropertySurfaceScope | null; fragmento?: string | null }, condominium: boolean) {
+export function isUnitSurfaceEvidence(field: { campo: string; valor?: string; ambito_superficie?: PropertySurfaceScope | null; fragmento?: string | null }, condominium: boolean) {
   if (!field.campo.startsWith('superficie_')) return true;
-  if (!condominium) return true;
-  if (field.ambito_superficie !== 'UNIDAD_PRIVATIVA' || !field.fragmento?.trim()) return false;
+  if (!condominium && field.campo !== commercialSurface) return true;
+  if ((condominium && field.ambito_superficie !== 'UNIDAD_PRIVATIVA') || !field.fragmento?.trim()) return false;
   const text = normalizeDocumentText(field.fragmento);
   if (/\b(?:TERRENO MATRIZ|TOTAL DEL CONDOMINIO|TOTAL DEL CONJUNTO|AREAS COMUNES|PROINDIVISO)\b/.test(text)) return false;
+  if (field.campo === commercialSurface) {
+    if (propertyDecimalComparison(field.valor || '') === '0') return isDocumentedCommercialZero(field);
+    return /\bLOCAL COMERCIAL\b/.test(text) && !nonCommercialStatement.test(text)
+      && propertyNumericLiteralMatches(field.valor || '', field.fragmento);
+  }
   if (field.campo === 'superficie_terreno_m2') return /\bTERRENO\b/.test(text);
   if (field.campo === 'superficie_construccion_m2') return /\b(?:CONSTRUCCION|CONSTRUIDA|CONSTRUIDO|HABITABLE)\b/.test(text);
-  return /\bLOCAL COMERCIAL\b/.test(text);
+  return false;
 }
 type PropertyAnchorKey = typeof PROPERTY_ANCHORS[number];
 export type PropertyTarget = Partial<Record<PropertyAnchorKey, string>>;

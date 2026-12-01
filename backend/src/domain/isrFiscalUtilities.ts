@@ -19,17 +19,38 @@ export function calculateReferredValue(input: { amount: ISRMoney; factor: ISRMon
   if (amount.lt(0) || factor.lte(0)) throw new ISRValidationError('REFERRED_VALUE_INVALID', 'El importe y el factor deben ser válidos.', 'factor');
   if (!input.reference.id || !input.reference.sourceUrl || !['INPC', 'FACTOR', 'UDI'].includes(input.reference.type)) throw new ISRValidationError('FISCAL_REFERENCE_REQUIRED', 'Selecciona una referencia fiscal verificada.', 'reference');
   const valuation = new Date(`${input.valuationDate}T00:00:00Z`); const target = new Date(`${input.targetDate}T00:00:00Z`);
-  if (Number.isNaN(valuation.getTime()) || Number.isNaN(target.getTime()) || target > valuation) throw new ISRValidationError('REFERRED_VALUE_DATE_INVALID', 'La fecha objetivo no puede ser posterior a la fecha de valuación.', 'targetDate');
+  if ([valuation, target].some((date, index) => !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== [input.valuationDate, input.targetDate][index]) || target > valuation) {
+    throw new ISRValidationError('REFERRED_VALUE_DATE_INVALID', 'Confirma fechas válidas: la fecha objetivo no puede ser posterior a la fecha de valuación.', 'targetDate');
+  }
   return { amount: value(amount), factor: factor.toFixed(8), referredValue: value(amount.times(factor)), reference: input.reference, formula: 'amount × verifiedFactor', rounding: 'HALF_UP_CENT' as const };
 }
 
-export function calculateSurcharges(input: { principal: ISRMoney; originDate: string; dueDate: string; paymentDate: string; monthlyRates: FiscalReferenceSnapshot[] }) {
-  const principal = decimal(input.principal, 'principal');
-  if (principal.lte(0) || principal.decimalPlaces() > 2) throw new ISRValidationError('SURCHARGE_PRINCIPAL_INVALID', 'El principal debe ser mayor a cero y estar expresado en centavos.', 'principal');
+export type PriorPrincipalPayment = { amount: string; date: string; evidence: string };
+
+export function calculateSurcharges(input: { principal: ISRMoney; originDate: string; dueDate: string; paymentDate: string; monthlyRates: FiscalReferenceSnapshot[]; priorPayments?: PriorPrincipalPayment[] }) {
+  const originalPrincipal = decimal(input.principal, 'principal');
+  if (originalPrincipal.lte(0) || originalPrincipal.decimalPlaces() > 2) throw new ISRValidationError('SURCHARGE_PRINCIPAL_INVALID', 'El principal debe ser mayor a cero y estar expresado en centavos.', 'principal');
   const origin = new Date(`${input.originDate}T00:00:00Z`); const due = new Date(`${input.dueDate}T00:00:00Z`); const paid = new Date(`${input.paymentDate}T00:00:00Z`);
-  if ([origin, due, paid].some((date, index) => Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== [input.originDate, input.dueDate, input.paymentDate][index]) || origin > due || due > paid) throw new ISRValidationError('SURCHARGE_DATE_INVALID', 'Confirma el orden de las fechas de obligación, vencimiento y pago.', 'paymentDate');
+  if ([origin, due, paid].some((date, index) => Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== [input.originDate, input.dueDate, input.paymentDate][index]) || origin > due || origin > paid) throw new ISRValidationError('SURCHARGE_DATE_INVALID', 'Confirma el orden de las fechas de obligación, vencimiento y pago.', 'paymentDate');
+  let priorPrincipal = new Decimal(0);
+  const priorPayments = input.priorPayments ?? [];
+  if (!Array.isArray(priorPayments) || priorPayments.length > 50) throw new ISRValidationError('SURCHARGE_PRIOR_PAYMENTS_INVALID', 'Indica como máximo 50 pagos previos a capital.', 'prior_payments');
+  const evidenceKeys = new Set<string>();
+  for (const payment of priorPayments) {
+    if (!payment || typeof payment.amount !== 'string' || typeof payment.date !== 'string' || typeof payment.evidence !== 'string' || !payment.evidence.trim() || payment.evidence.length > 250) throw new ISRValidationError('SURCHARGE_PRIOR_PAYMENTS_INVALID', 'Cada pago previo exige importe, fecha y referencia del abono a capital.', 'prior_payments');
+    const date = new Date(`${payment.date}T00:00:00Z`);
+    if (!Number.isFinite(+date) || date.toISOString().slice(0, 10) !== payment.date || date < origin || date > paid) throw new ISRValidationError('SURCHARGE_PRIOR_PAYMENTS_INVALID', 'Confirma la fecha de cada pago previo antes de la fecha simulada.', 'prior_payments');
+    if (date > due) throw new ISRValidationError('SURCHARGE_LATE_PARTIAL_REQUIRES_REVIEW', 'Los abonos después del vencimiento requieren revisión separada de accesorios; no se descuentan retroactivamente.', 'prior_payments');
+    const amount = decimal(payment.amount, 'abono a capital');
+    const evidence = payment.evidence.trim().toLocaleUpperCase('es-MX');
+    if (amount.lte(0) || amount.decimalPlaces() > 2 || evidenceKeys.has(evidence)) throw new ISRValidationError('SURCHARGE_PRIOR_PAYMENTS_INVALID', 'Usa importes positivos a centavos y una referencia distinta por abono.', 'prior_payments');
+    evidenceKeys.add(evidence); priorPrincipal = priorPrincipal.plus(amount);
+  }
+  const principal = originalPrincipal.minus(priorPrincipal);
+  if (principal.lt(0)) throw new ISRValidationError('SURCHARGE_PRIOR_PAYMENTS_INVALID', 'Los abonos a capital exceden el principal de esta obligación.', 'prior_payments');
+  const startingAmounts = { originalPrincipal: value(originalPrincipal), priorPrincipal: value(priorPrincipal), principal: value(principal) };
   const applied: Array<{ month: string; rate: string; source: string; version: number; from: string; to: string }> = [];
-  if (paid.getTime() === due.getTime()) return { delayMonths: 0, principal: value(principal), updatedPrincipal: value(principal), updateFactor: '1', updateAmount: '0.00', surcharges: '0.00', total: value(principal), applied, rounding: 'HALF_UP_CENT' as const };
+  if (paid <= due || principal.eq(0)) return { ...startingAmounts, delayMonths: 0, updatedPrincipal: value(principal), updateFactor: '1', updateAmount: '0.00', surcharges: '0.00', total: value(principal), applied, rounding: 'HALF_UP_CENT' as const };
   const available = input.monthlyRates.filter((item) => item.id && item.sourceUrl && item.version > 0);
   const latest = (type: string, code: string, day: string) => available.filter((item) => item.type === type && item.code === code && item.effectiveFrom <= day && (!item.effectiveTo || item.effectiveTo >= day)).sort((a, b) => b.version - a.version)[0];
   const policy = latest('ISR_SURCHARGE_POLICY', 'CFF17A_21_POLICY', input.paymentDate);
@@ -70,7 +91,7 @@ export function calculateSurcharges(input: { principal: ISRMoney; originDate: st
     applied.push({ month, rate: rate.toFixed(8), source: reference.sourceUrl, version: reference.version, from: start.toISOString().slice(0, 10), to: end.toISOString().slice(0, 10) });
   }
   const surcharge = updated.times(totalRate.div(100)).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-  return { delayMonths: applied.length, principal: value(principal), updatedPrincipal: value(updated), updateFactor: factor.toFixed(), updateAmount: value(updated.minus(principal)), surcharges: value(surcharge), total: value(updated.plus(surcharge)), applied, policy: { id: policy.id, version: policy.version, source: policy.sourceUrl, rateMonth: policy.value.rate_month }, updateSource, rounding: 'HALF_UP_CENT' as const };
+  return { ...startingAmounts, delayMonths: applied.length, updatedPrincipal: value(updated), updateFactor: factor.toFixed(), updateAmount: value(updated.minus(principal)), surcharges: value(surcharge), total: value(updated.plus(surcharge)), applied, policy: { id: policy.id, version: policy.version, source: policy.sourceUrl, rateMonth: policy.value.rate_month }, updateSource, rounding: 'HALF_UP_CENT' as const };
 }
 
 export function calculateAdditionalTax(input: { taxableBase: ISRMoney; reference: FiscalReferenceSnapshot }) {

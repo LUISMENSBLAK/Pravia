@@ -79,9 +79,18 @@ export type ISRV3Party = {
   foreignAcquisitionAssessment?: { authorityAppraisalVerified: boolean; source: string };
   acquisitionExemption?: { applies: boolean; legalReference: string; verified: boolean };
   homeExemption?: { requested: boolean; homeUseVerified: boolean; requiredDocumentsVerified: boolean; noExemptionInPriorThreeYearsVerified: boolean };
+  agrarianExemption?: { status: 'POR_REVISAR' | 'ACREDITADA' | 'NO_ACREDITADA'; category: '' | 'DERECHOS_PARCELARIOS' | 'PARCELA_DOMINIO_PLENO' | 'DERECHOS_COMUNEROS';
+    titleDocumentId: string; transferDocumentId: string; titleAndStatusVerified: boolean; firstTransferVerified: boolean; beforeNotaryVerified: boolean;
+    agrarianRequirementsVerified: boolean; reviewedOperationDate?: string; reviewedPartyKey?: string };
+  excessAllocation?: { updatedCost: string; deductions: string; verified: boolean };
+  updateMethodConfirmation?: { method: 'INPC' | 'FACTORES'; comparisonKey: string };
 };
+export type ISRCalculationMode = 'SOLO_TERRENO' | 'MISMA_FECHA' | 'DIFERENTE_FECHA' | 'EXCEDENTE_TERRENO' | 'SOLO_ADQUISICION';
 export type ISRV3Input = {
   schemaVersion: 3; taxYear: number; operationDate: string;
+  calculationMode?: ISRCalculationMode;
+  acquisitionScenario?: 'DIFERENCIA_AVALUO' | 'DONACION' | 'HERENCIA_LEGADO' | 'PRESCRIPCION' | 'OTRO';
+  landExcess?: { terrainArea: string; residentialFootprint: string; saleAmount: string; supportDocumentId?: string; verified: boolean };
   act: { id?: string; name: string; fiscalClassification: 'COMPRAVENTA' | 'PERMUTA' | 'DACION_PAGO' | 'ADJUDICACION' | 'DONACION' | 'FIDEICOMISO' | 'APORTACION' | 'OTRO'; otherDescription?: string };
   property: { type: 'TERRENO' | 'CASA_HABITACION' | 'TERRENO_CONSTRUCCION' | 'CONSTRUCCION_COMERCIAL' | 'USO_MIXTO' | 'OTRO'; otherDescription?: string; sameAcquisitionDate: boolean; mixedTaxablePercentage?: string };
   values: { operation: string; appraisal: string; cadastral: string; landSale: string; constructionSale: string };
@@ -89,8 +98,9 @@ export type ISRV3Input = {
   deductions: Array<{ id: string; concept: string; amount: string; paidByPartyId?: string; component: 'TERRENO' | 'CONSTRUCCION' | 'AMBOS'; verified: boolean; supportDocumentId?: string }>;
 };
 export type ISRV3Trace = { ruleId: string; legalReference: string; ruleVersion: string; inputsUsed: Record<string,string>; calculation: string; result: string; explanation: string };
-export type ISRV3PartyResult = { partyId: string; partyName: string; status: ISRV3LegalStatus; amount: string | null; taxableBase: string | null; exemptAmount: string | null; route: string; reason: string; missing: string[]; traces: ISRV3Trace[]; distribution?: { status: 'DETERMINADO' | 'PENDIENTE_INFORMACION' | 'NO_APLICA'; statePayment: string | null; federalRemainder: string | null; reason: string; traces: ISRV3Trace[] }; acquisitionWorksheet?: { updatedCost: string; minimumCost: string; appliedCost: string; appliedDeductions: string; taxableRatio: string } };
-export type ISRV3Result = { schemaVersion: 3; engineVersion: 'ISR-V3.0'; ruleVersion: string; currency: 'MXN'; saleISR: ISRV3PartyResult[]; acquisitionISR: ISRV3PartyResult[]; iva: { status: ISRV3LegalStatus; taxableBase: string | null; rate: string | null; amount: string | null; reason: string; missing: string[]; traces: ISRV3Trace[] }; missing: string[]; breakdown: Array<{ key: string; label: string; operation: string; amount: string; source: string }> };
+export type ISRMethodComparison = { comparisonKey: string; recommended: 'INPC' | 'FACTORES' | null; selected: 'INPC' | 'FACTORES' | null; alternatives: Array<{ method: 'INPC' | 'FACTORES'; amount: string | null; taxableBase: string | null; missing: string[] }> };
+export type ISRV3PartyResult = { partyId: string; partyName: string; status: ISRV3LegalStatus; amount: string | null; taxableBase: string | null; exemptAmount: string | null; route: string; reason: string; missing: string[]; traces: ISRV3Trace[]; distribution?: { status: 'DETERMINADO' | 'PENDIENTE_INFORMACION' | 'NO_APLICA'; statePayment: string | null; federalRemainder: string | null; reason: string; traces: ISRV3Trace[] }; acquisitionWorksheet?: { updatedCost: string; minimumCost: string; appliedCost: string; appliedDeductions: string; taxableRatio: string }; methodComparison?: ISRMethodComparison; foreignComparison?: { grossTax: string; gainTax: string; difference: string } };
+export type ISRV3Result = { schemaVersion: 3; engineVersion: 'ISR-V3.0'; ruleVersion: string; calculationMode?: ISRCalculationMode; landExcess?: { terrainArea: string; residentialFootprint: string; residentialLimit: string; excessArea: string }; currency: 'MXN'; saleISR: ISRV3PartyResult[]; acquisitionISR: ISRV3PartyResult[]; iva: { status: ISRV3LegalStatus; taxableBase: string | null; rate: string | null; amount: string | null; reason: string; missing: string[]; traces: ISRV3Trace[] }; missing: string[]; breakdown: Array<{ key: string; label: string; operation: string; amount: string; source: string }> };
 export type ISRAnyInput = ISRInput | ISRV3Input;
 export type ISRAnyResult = ISRResult | ISRV3Result;
 

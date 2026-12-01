@@ -11,11 +11,17 @@ export const startOfMonth = (date: Date) => new Date(date.getFullYear(), date.ge
 export const endOfMonth = (date: Date) => new Date(date.getFullYear(), date.getMonth() + 1, 0, 23, 59, 59, 999);
 export const sameDay = (left: Date, right: Date) => dateKey(left) === dateKey(right);
 
-export const rangeForView = (date: Date, view: AgendaView) => {
-  if (view === 'day') return { from: startOfDay(date), to: new Date(startOfDay(date).getTime() + DAY_MS - 1) };
-  if (view === 'month') return { from: startOfWeek(startOfMonth(date)), to: new Date(addDays(startOfWeek(endOfMonth(date)), 7).getTime() - 1) };
-  if (view === 'list') return { from: startOfDay(date), to: new Date(addDays(startOfDay(date), 30).getTime() - 1) };
-  const from = startOfWeek(date); return { from, to: new Date(addDays(from, 7).getTime() - 1) };
+export const agendaDateRange = (first: Date, next: Date, timezone: string) => {
+  const midnight = (date: Date) => new Date(zonedLocalToIso(dateKey(date), '00:00', timezone));
+  return { from: midnight(first), to: new Date(+midnight(next) - 1) };
+};
+
+export const rangeForView = (date: Date, view: AgendaView, timezone: string) => {
+  if (view === 'day') return agendaDateRange(date, addDays(date, 1), timezone);
+  if (view === 'month') return agendaDateRange(startOfWeek(startOfMonth(date)), addDays(startOfWeek(endOfMonth(date)), 7), timezone);
+  if (view === 'list') return agendaDateRange(date, addDays(date, 30), timezone);
+  const first = startOfWeek(date);
+  return agendaDateRange(first, addDays(first, 7), timezone);
 };
 
 export const formatPeriod = (date: Date, view: AgendaView) => {

@@ -1,0 +1,15 @@
+.modeFieldset, .conditional { min-inline-size: 0; margin: 0; padding: 12px; border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-surface); }
+.modeFieldset legend, .conditional legend { padding-inline: 5px; font-size: .9rem; font-weight: 720; }
+.modeGrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 8px; }
+.modeGrid label { display: flex; align-items: flex-start; min-height: 44px; gap: 8px; padding: 10px; cursor: pointer; border: 1px solid var(--color-border-strong); border-radius: var(--radius-md); }
+.modeGrid label[data-selected='true'] { border-color: var(--color-gold-700); background: var(--color-gold-100); }
+.modeGrid label:focus-within { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+.modeGrid input, .confirm input { flex: 0 0 auto; margin: 3px 0 0; accent-color: var(--color-navy-900); }
+.modeGrid strong, .modeGrid small { display: block; overflow-wrap: anywhere; }
+.modeGrid strong { font-size: .8rem; }
+.modeGrid small, .modeFieldset p, .conditional p { color: var(--color-text-secondary); font-size: .75rem; line-height: 1.5; }
+.modeFieldset p, .conditional p { margin: 8px 0 0; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: 10px; }
+.fields label { min-width: 0; display: grid; gap: 5px; }
+.fields :is(input, select) { width: 100%; min-width: 0; min-height: 44px; padding: 8px; border: 1px solid var(--color-border-strong); border-radius: var(--radius-md); }
+.confirm { display: inline-flex; gap: 8px; align-items: center; min-height: 44px; }

@@ -6,6 +6,7 @@ import { ComparecienteController } from '../controllers/compareciente.controller
 import { requireComparecienteObjectAccess } from '../middleware/objectAccess.middleware';
 import { requirePermission } from '../middleware/auth.middleware';
 import { BeneficialControllerController } from '../controllers/beneficialController.controller';
+import { ComparecienteSpouseController } from '../controllers/comparecienteSpouse.controller';
 
 const upload = multer({ storage: boundedDocumentBatchStorage, limits: { fileSize: DOCUMENT_UPLOAD_MAX_BYTES, files: 10 } });
 const router = Router();
@@ -18,6 +19,8 @@ router.get('/', ComparecienteController.listarMaster);
 router.get('/:id', ComparecienteController.obtenerPorId);
 router.patch('/:id', ComparecienteController.actualizarMaster);
 router.patch('/:id/provenance/:sourceId/resolve', ComparecienteController.resolverConflictoDato);
+router.get('/:id/conyuge', requirePermission('comparecientes.read'), ComparecienteSpouseController.get);
+router.put('/:id/conyuge', requirePermission('comparecientes.read'), requirePermission('comparecientes.write'), ComparecienteSpouseController.update);
 router.get('/:id/estructura-propiedad', requirePermission('comparecientes.read'), requirePermission('compliance.read'), BeneficialControllerController.current);
 router.put('/:id/estructura-propiedad', requirePermission('comparecientes.write'), requirePermission('compliance.write'), BeneficialControllerController.save);
 router.post('/:id/estructura-propiedad/vinculos/preview', requirePermission('comparecientes.write'), requirePermission('compliance.write'), BeneficialControllerController.previewLinks);

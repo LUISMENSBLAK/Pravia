@@ -6,7 +6,7 @@ import { KnowledgeService, splitLegalArticles } from '../services/knowledge.serv
 const url = process.env.KNOWLEDGE_VALIDITY_QA_DATABASE_URL;
 if (url) {
   const u = new URL(url);
-  if (u.hostname !== '127.0.0.1' || !['55521/pravia_client_qa', '55529/pravia_knowledge_qa', '55533/pravia_client_qa'].includes(`${u.port}${u.pathname}`) || u.searchParams.get('schema') !== 'pravia_os') throw Error('KNOWLEDGE_RETRIEVAL_LOCAL_ONLY');
+  if (u.hostname !== '127.0.0.1' || !['55521/pravia_client_qa', '55529/pravia_knowledge_qa', '55533/pravia_client_qa', '55536/pravia_release_qa'].includes(`${u.port}${u.pathname}`) || u.searchParams.get('schema') !== 'pravia_os') throw Error('KNOWLEDGE_RETRIEVAL_LOCAL_ONLY');
 }
 
 describe.runIf(Boolean(url))('Biblioteca — consulta literal y fundamento, en PostgreSQL local', () => {

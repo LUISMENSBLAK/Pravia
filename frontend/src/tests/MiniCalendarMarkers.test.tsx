@@ -31,5 +31,15 @@ describe('permission-scoped monthly agenda indicators', () => {
     vi.mocked(agendaService.markers).mockRejectedValue(Error('offline'));
     render(<MiniCalendar selected={new Date(2026,10,24)} onSelect={() => {}}/>);
     expect(await screen.findByRole('status')).toHaveTextContent('No se pudieron consultar');
+    vi.mocked(agendaService.markers).mockResolvedValue({ eventos: [] });
+    await act(async () => screen.getByRole('button', { name: 'Reintentar indicadores' }).click());
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+  it('requests the complete first and last days in the agenda timezone', async () => {
+    vi.spyOn(Date, 'now').mockReturnValue(+new Date('2026-11-29T18:00:00Z'));
+    vi.mocked(agendaService.markers).mockResolvedValue({ eventos: [event('2027-01-11T05:30:00Z', '2027-01-11T05:59:00Z')] });
+    render(<MiniCalendar selected={new Date(2026,11,1)} onSelect={() => {}}/>);
+    expect(await screen.findByRole('button', { name: /10 de enero.*Con pendientes/ })).toBeVisible();
+    expect(agendaService.markers).toHaveBeenLastCalledWith(new Date('2026-11-30T06:00:00Z'), new Date('2027-01-11T05:59:59.999Z'), expect.any(AbortSignal));
   });
 });

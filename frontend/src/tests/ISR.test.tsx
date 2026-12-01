@@ -54,7 +54,7 @@ describe('Cálculo ISR v3', () => {
     renderAt('/calculo-isr/fixture?fixture=result');
     await screen.findByRole('heading', { name: 'ISR-2026-00418' });
     expect(Array.from(document.querySelectorAll('section[aria-labelledby^="isr-v3-"] > header h2')).map((heading) => heading.textContent)).toEqual([
-      'Acto', 'Inmueble', 'Valores y adquisición', 'IVA', 'Comparecientes / partes', 'Deducciones y variables fiscales adicionales', 'Resultados',
+      'Acto', 'Inmueble', 'Valores de enajenación', 'IVA', 'Comparecientes / partes', 'Deducciones y variables fiscales adicionales', 'Resultados',
     ]);
     expect(screen.queryByText(/Paso 1/i)).not.toBeInTheDocument();
     expect(screen.queryByText('Configuración fiscal avanzada')).not.toBeInTheDocument();
@@ -77,6 +77,25 @@ describe('Cálculo ISR v3', () => {
     expect(screen.getByLabelText('Valor de enajenación construcción')).toHaveValue('800000.00');
     expect(screen.getByLabelText('Valor de operación')).toHaveValue('2000000.00');
     expect(screen.getByLabelText('Fecha fiscal de operación')).toHaveValue('2026-08-17');
+  });
+
+  it('expone cinco radios y conserva valores y partes al alternar las modalidades', async () => {
+    const user = userEvent.setup(); renderAt('/calculo-isr/fixture?fixture=result');
+    const picker = await screen.findByRole('group', { name: 'Tipo de cálculo' });
+    expect(within(picker).getAllByRole('radio')).toHaveLength(5);
+    await user.click(within(picker).getByRole('radio', { name: /Sólo adquisición/i }));
+    expect(screen.queryByRole('heading', { name: 'Enajenantes' })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Valor de enajenación terreno')).not.toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText('Supuesto de adquisición'), 'DIFERENCIA_AVALUO');
+    await user.click(within(picker).getByRole('radio', { name: /diferente fecha/i }));
+    expect(screen.getByLabelText('Valor de enajenación terreno')).toHaveValue('1200000.00');
+    expect(screen.getByLabelText('Costo construcción')).toHaveValue('450000.00');
+    await user.click(within(picker).getByRole('radio', { name: /Excedente de terreno/i }));
+    expect(screen.getByLabelText('Área cubierta habitacional (m²)')).toBeVisible();
+    expect(screen.getByLabelText(/Analizar exención de casa habitación/)).not.toBeChecked();
+    await user.click(within(picker).getByRole('radio', { name: /Sólo adquisición/i }));
+    expect(screen.getByLabelText('Supuesto de adquisición')).toHaveValue('DIFERENCIA_AVALUO');
+    expect(screen.getByRole('button', { name: 'Generar documento' })).toBeDisabled();
   });
 
   it('mantiene nacionalidad, situación migratoria, residencia fiscal y tipo de sujeto como datos separados', async () => {

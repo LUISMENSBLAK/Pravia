@@ -90,4 +90,42 @@ describe('Plantillas y formatos EXP-006', () => {
     expect(mocks.generateArtifact).not.toHaveBeenCalled();
     expect(mocks.uploadArtifact).not.toHaveBeenCalled();
   });
+
+  it('agrupa por identidad e institución y genera sólo el lote confirmado', async () => {
+    const user = userEvent.setup();
+    const base = payload.data[0];
+    const explanation = { ...base.explanation, owner_id: 'bank-1' };
+    mocks.artifacts.mockResolvedValue({ ...payload, institutions: [{ id: 'bank-1', tipo: 'FIDUCIARIA', nombre: 'Banco sintético' }], data: [
+      { ...base, explanation },
+      { ...base, id: 'pending-same-party', subject_id: 'relation-3', explanation: { ...explanation, artifact_name: 'Formato adicional' } },
+      { ...base, id: 'pending-other-party', subject_id: 'relation-2', explanation: { ...explanation, artifact_name: 'Formato de homónimo' } },
+      { ...base, id: 'pending-notary', explanation: { ...explanation, owner_type: 'NOTARIA', artifact_name: 'Formato notarial' } },
+    ] });
+    const party = (id: string, canonical: string) => ({ id, compareciente_id: canonical, compareciente: { nombre_busqueda: 'Juan Pérez' } });
+    mocks.previewArtifactGeneration.mockImplementation(async (_caseId, id) => ({ pending_id: id, pending_version: 1, source_revision: 'sources-v1', can_generate: true }));
+    render(<TemplatesFormatsTab expediente={{ ...detail, comparecientes: [party('relation-1', 'party-a'), party('relation-2', 'party-b'), party('relation-3', 'party-a')] } as ExpedienteDetail} />);
+    expect(await screen.findAllByRole('region', { name: 'Juan Pérez' })).toHaveLength(2);
+    const group = screen.getByText('Anexo 3 UIF').closest('details')!;
+    expect(within(group).getByText('Fiduciaria · Banco sintético')).toBeVisible();
+    await user.click(within(group).getByRole('button', { name: 'Generar todos (2)' }));
+    expect(mocks.generateArtifact).not.toHaveBeenCalled();
+    await user.click(within(group).getByRole('button', { name: 'Confirmar generación del grupo' }));
+    await screen.findByText('2 de 2 borradores generados. Quedan pendientes de revisión.');
+    expect(mocks.generateArtifact.mock.calls.map(call => call[1])).toEqual(['pending-party', 'pending-same-party']);
+  });
+
+  it('detiene el lote si cambia una fuente y recarga lo ya generado sin duplicarlo', async () => {
+    const user = userEvent.setup();
+    const base = payload.data[0];
+    mocks.artifacts.mockResolvedValueOnce({ ...payload, data: [base, { ...base, id: 'blocked', explanation: { ...base.explanation, artifact_name: 'Formato con conflicto' } }] })
+      .mockResolvedValue({ ...payload, data: [{ ...base, estado: 'PENDIENTE_REVISION', document_id: 'doc-1' }] });
+    mocks.previewArtifactGeneration.mockResolvedValueOnce({ pending_id: base.id, pending_version: 1, source_revision: 'sources-v1', can_generate: true })
+      .mockRejectedValueOnce(new Error('Fuentes modificadas'));
+    render(<TemplatesFormatsTab expediente={detail} />);
+    await user.click(await screen.findByRole('button', { name: 'Generar todos (2)' }));
+    await user.click(screen.getByRole('button', { name: 'Confirmar generación del grupo' }));
+    expect(await screen.findByText(/Se confirmaron 1 de 2 borradores/)).toBeVisible();
+    expect(mocks.generateArtifact).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Ver documento' })).toBeVisible();
+  });
 });

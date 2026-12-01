@@ -9,7 +9,6 @@ import {
   extraerFolioIneMrz,
   autoridadPorTipoDocumento,
   DocumentExtractionResult,
-  DomicilioDetectado,
   DocumentoParaExtraccion
 } from './openaiDocument.service';
 import { validateCurp, validateOptionalDate, validateRfc } from '../domain/mexicanIdentity';
@@ -308,7 +307,7 @@ export class ComparecienteAltaSessionService {
    * Conserva resultados parciales y su causa; nunca fabrica campos ni declara
    * procesado un documento cuyo análisis falló.
    */
-  static async extraerDatosConIA(sessionId: string, documentoIds: string[], optionalBuffer?: Buffer, requestKey = '') {
+  static async extraerDatosConIA(sessionId: string, documentoIds: string[], optionalBuffer?: Buffer, requestKey = '', selectedType?: 'FISICA' | 'MORAL') {
     const actor = requireActorContext();
     if (!requestKey.trim()) throw new Error('La extracción requiere una clave de idempotencia.');
     const sesion = await prisma.comparecienteAltaSession.findUnique({ where: { id: sessionId } });
@@ -394,7 +393,7 @@ export class ComparecienteAltaSessionService {
     }
 
     // ── 3. CONSOLIDAR CAMPOS CON TRAZABILIDAD ─────────────────────────────────
-    const personType = (sesion.tipo_persona || resultadoIA.tipo_persona_detectado || 'FISICA') as 'FISICA' | 'MORAL';
+    const personType = (selectedType || sesion.tipo_persona || resultadoIA.tipo_persona_detectado || 'FISICA') as 'FISICA' | 'MORAL';
     const sources = partyDocumentSources(cargasTemporales.map(carga => ({ documentoId: carga.id, nombreOriginal: carga.nombre_original, tipoDocumento: carga.tipo_documento || undefined })), resultadoIA.tipos_documentales);
     const campos = resultadoIA.identificadores_ine?.cic && resultadoIA.identificadores_ine?.ocr ? resultadoIA.campos.filter(field => field.campo !== 'folio_identificacion') : resultadoIA.campos;
     const draftCurp = (sesion.borrador_json as { curp?: unknown } | null)?.curp;
@@ -403,9 +402,10 @@ export class ComparecienteAltaSessionService {
       : { fields: campos, warnings: [] };
     const consolidacion = consolidatePartyDocuments(cotejo.fields, sources, personType);
     const erroresExtraccion = [...erroresCarga, ...(resultadoIA.errores || [])];
-    if (personType === 'FISICA') {
+    {
       const eligibleAddresses = (resultadoIA.domicilios_detectados || []).filter(address => !consolidacion.excludedDocumentIds.includes(address.documento_id || ''));
-      const address = consolidateExtractedFields(proposePartyAddresses(eligibleAddresses, sources, Boolean(consolidacion.proposals.nombre_completo), Boolean(erroresExtraccion.length), documentedPartyName(consolidacion.values)));
+      const holder = personType === 'MORAL' ? consolidacion.values.razon_social : documentedPartyName(consolidacion.values);
+      const address = consolidateExtractedFields(proposePartyAddresses(eligibleAddresses, sources, Boolean(consolidacion.proposals.nombre_completo || consolidacion.proposals.razon_social?.estado === 'EN_CONFLICTO'), Boolean(erroresExtraccion.length), holder, personType));
       Object.assign(consolidacion.values, address.values);
       Object.assign(consolidacion.proposals, address.proposals);
     }
@@ -431,72 +431,16 @@ export class ComparecienteAltaSessionService {
     // The filename/upload category is not evidence of the issuing authority.
     // Only the sourced extraction may propose it (a passport may be foreign).
 
-    // ── 6. SEPARAR DOMICILIOS POR TIPO (FISCAL / PARTICULAR / IDENTIFICACION) ─
-    const legacyAddresses = personType === 'MORAL' ? resultadoIA.domicilios_detectados || [] : [];
-    const domiciliosFiscales = legacyAddresses.filter(
-      d => d.tipo_sugerido === 'FISCAL'
-    );
-    const domiciliosParticulares = legacyAddresses.filter(
-      d => d.tipo_sugerido === 'COMPROBADO'
-    );
-    const domiciliosIdentificacion = legacyAddresses.filter(
-      d => d.tipo_sugerido === 'IDENTIFICACION'
-    );
-
-    // Colocar en el borrador domicilios separados con campos explícitos
-    const domFiscal = domiciliosFiscales[0] || null;
-    const domParticular = domiciliosParticulares[0] || null;
-    const domIdent = domiciliosIdentificacion[0] || null;
-
     const borradorLimpio = { ...(sesion.borrador_json as any) || {} };
     // Missing documentary evidence never deletes manually entered draft data.
 
     const borradorMejorado = {
       ...camposCombinados,
       ...Object.fromEntries(Object.entries(borradorLimpio).filter(([, value]) => typeof value === 'string' ? value.trim() : value != null)),
-      tipo_persona: resultadoIA.tipo_persona_detectado || borradorLimpio.tipo_persona || sesion.tipo_persona || 'FISICA',
+      tipo_persona: personType,
       pep_estado: 'PENDIENTE',
 
-      // Domicilio PARTICULAR (de comprobante de domicilio)
-      ...(domParticular ? {
-        dom_particular_calle: domParticular.calle || '',
-        dom_particular_exterior: domParticular.numero_exterior || '',
-        dom_particular_interior: domParticular.numero_interior || '',
-        dom_particular_colonia: domParticular.colonia || '',
-        dom_particular_cp: domParticular.codigo_postal || '',
-        dom_particular_municipio: domParticular.municipio || '',
-        dom_particular_ciudad: domParticular.ciudad || domParticular.localidad || '',
-        dom_particular_estado: domParticular.estado || '',
-        dom_particular_pais: domParticular.pais || '',
-        dom_particular_fuente: domParticular.fuente || ''
-      } : {}),
-
-      // Domicilio FISCAL (de CSF)
-      ...(domFiscal ? {
-        dom_fiscal_calle: domFiscal.calle || '',
-        dom_fiscal_exterior: domFiscal.numero_exterior || '',
-        dom_fiscal_interior: domFiscal.numero_interior || '',
-        dom_fiscal_colonia: domFiscal.colonia || '',
-        dom_fiscal_cp: domFiscal.codigo_postal || '',
-        dom_fiscal_municipio: domFiscal.municipio || '',
-        dom_fiscal_ciudad: domFiscal.ciudad || domFiscal.localidad || '',
-        dom_fiscal_estado: domFiscal.estado || '',
-        dom_fiscal_pais: domFiscal.pais || '',
-        dom_fiscal_fuente: domFiscal.fuente || ''
-      } : {}),
-
-      // Domicilio de IDENTIFICACION (de INE) — referencia únicamente
-      ...(domIdent ? {
-        dom_ident_calle: domIdent.calle || '',
-        dom_ident_colonia: domIdent.colonia || '',
-        dom_ident_cp: domIdent.codigo_postal || '',
-        dom_ident_municipio: domIdent.municipio || '',
-        dom_ident_estado: domIdent.estado || '',
-        dom_ident_fuente: domIdent.fuente || ''
-      } : {}),
-
-      // Lista completa para el flujo de confirmación
-      domicilios_detectados: legacyAddresses,
+      domicilios_detectados: [],
       actividades_economicas: resultadoIA.actividades_economicas || [],
       regimenes: resultadoIA.regimenes || [],
       _ia_resumen: resultadoIA.resumen_ejecutivo || `Extracción completada sobre ${documentosParaIA.length} documentos.`,
@@ -542,7 +486,7 @@ export class ComparecienteAltaSessionService {
       values: camposCombinados,
       conflictos: consolidacion.conflicts,
       faltantes: faltantesAplicables,
-      domicilios_detectados: legacyAddresses,
+      domicilios_detectados: [],
       documentos_curp: resultadoIA.documentos_curp || [],
       documentos_csf: resultadoIA.documentos_csf || [],
       identificadores_ine: consolidacion.proposals.nombre_completo ? {} : resultadoIA.identificadores_ine || {},
@@ -812,7 +756,7 @@ export class ComparecienteAltaSessionService {
       const partDoc = dom_particular_documento || documento_soporte_domicilio;
 
       let creoParticular = false;
-      if (partCalle || partColonia || partCp || partMunicipio) {
+      if (esFisica && (partCalle || partColonia || partCp || partMunicipio)) {
         await tx.comparecienteDomicilio.create({
           data: {
             compareciente_id: compareciente.id,
@@ -835,6 +779,16 @@ export class ComparecienteAltaSessionService {
         creoParticular = true;
       }
 
+      const socialFields = ['calle', 'exterior', 'interior', 'colonia', 'codigo_postal', 'municipio', 'localidad', 'estado'] as const;
+      const social = Object.fromEntries(socialFields.map(field => [field, String(datosFormulario[`dom_social_${field}`] || '').trim() || null]));
+      const creoSocial = !esFisica && Object.values(social).some(Boolean);
+      if (creoSocial) {
+        await tx.comparecienteDomicilio.create({ data: {
+          ...social, compareciente_id: compareciente.id, tipo: 'SOCIAL', principal: true,
+          pais: String(datosFormulario.dom_social_pais || 'México').trim(), creado_por_id: finalUsuarioId,
+        } });
+      }
+
       if (dom_fiscal_calle || dom_fiscal_colonia || dom_fiscal_cp || dom_fiscal_municipio) {
         await tx.comparecienteDomicilio.create({
           data: {
@@ -851,14 +805,14 @@ export class ComparecienteAltaSessionService {
             pais: dom_fiscal_pais || 'México',
             referencia: dom_fiscal_referencias || null,
             comprobado: Boolean(dom_fiscal_documento),
-            principal: !creoParticular,
+            principal: !creoParticular && !creoSocial,
             creado_por_id: finalUsuarioId
           }
         });
       }
 
       // Si no se creó ninguno desde los datos explícitos del formulario, revisar borradorJson.domicilios_detectados
-      if (!creoParticular && !dom_fiscal_calle) {
+      if (esFisica && !creoParticular && !dom_fiscal_calle) {
         const borradorJson = (currentSession.borrador_json as any) || {};
         const domiciliosDetectados: any[] = borradorJson.domicilios_detectados || [];
         const TIPO_MAP: Record<string, string> = {

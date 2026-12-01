@@ -9,6 +9,11 @@ describe('utilidades fiscales determinísticas',()=>{
   it('calcula valor referido Decimal con snapshot',()=>expect(calculateReferredValue({amount:'1000.25',factor:'1.12345678',valuationDate:'2026-08-01',targetDate:'2020-01-01',reference:ref('INPC','INPC-2020-2026')})).toMatchObject({referredValue:'1123.74',rounding:'HALF_UP_CENT'}));
   it('rechaza referencia no fiscal',()=>expect(()=>calculateReferredValue({amount:'1',factor:'1',valuationDate:'2026-01-01',targetDate:'2020-01-01',reference:ref('OTRA','X')})).toThrow(/referencia fiscal/));
   it('rechaza referencia hacia el futuro',()=>expect(()=>calculateReferredValue({amount:'1',factor:'1',valuationDate:'2020-01-01',targetDate:'2026-01-01',reference:ref('INPC','X')})).toThrow(/posterior/));
+  it('Word, caso 9: no normaliza a marzo un día de febrero inexistente en el avalúo referido', () => {
+    const sample = { amount: '1000', factor: '1.04', valuationDate: '2026-11-11', targetDate: '2025-05-26', reference: ref('FACTOR','AVALUO-REFERIDO') };
+    expect(() => calculateReferredValue({ ...sample, valuationDate: '2026-02-30' })).toThrowError(expect.objectContaining({ code: 'REFERRED_VALUE_DATE_INVALID' }));
+    expect(() => calculateReferredValue({ ...sample, targetDate: '2025-02-29' })).toThrowError(expect.objectContaining({ code: 'REFERRED_VALUE_DATE_INVALID' }));
+  });
   it.each([['1','0.01'],['1.5','0.01'],['2','0.01']] as const)('redondea HALF_UP referido %s de un centavo a %s',(factor,expected)=>expect(calculateReferredValue({amount:'0.005',factor,valuationDate:'2026-01-01',targetDate:'2020-01-01',reference:ref('FACTOR','X')}).referredValue).toBe(expected));
   it('calcula recargos mes por mes con cada fuente e INPC realmente sin variación',()=>{const result=calculateSurcharges(surchargeInput());expect(result).toMatchObject({delayMonths:2,updateAmount:'0.00',surcharges:'35.00',total:'1035.00'});expect(result.applied).toHaveLength(2);});
   it('bloquea mes faltante',()=>expect(()=>calculateSurcharges({...surchargeInput(),monthlyRates:surchargeInput().monthlyRates.filter(item=>item.code!=='2026-03')})).toThrow(/2026-03/));
@@ -31,12 +36,34 @@ describe('utilidades fiscales determinísticas',()=>{
   it('pago puntual es cero real, sin depender de catálogo de mora', () => {
     expect(calculateSurcharges({ ...surchargeInput(), paymentDate: '2026-01-31', monthlyRates: [] })).toMatchObject({ updateAmount: '0.00', surcharges: '0.00', total: '1000.00', delayMonths: 0 });
   });
+  it('Word, caso 10: mora federal con tasa publicada de 2026 e INPC mensual de la misma base', () => {
+    const indices = { ...ref('INPC', 'ISR_INPC_SERIES', { base: '2Q julio de 2018 = 100', months: { '2026-09': '146.075', '2026-10': '147.026' } }),
+      sourceUrl: 'https://www.inegi.org.mx/app/indicesdepreciosv2/Estructura.aspx?idEstructura=112001700030' };
+    const mora = { ...ref('RECARGO', '2026-10', { rate: '2.07' }), sourceTitle: 'RMF 2026, regla sobre recargos por mora (LIF 11 y CFF 21)',
+      sourceUrl: 'https://www.sat.gob.mx/minisitio/NormatividadRMFyRGCE/documentos2026/rmf/rmf/RMF_2026-DOF-28122025.pdf#page=39' };
+    const input = { principal: '1000.00', originDate: '2026-10-10', dueDate: '2026-10-25', paymentDate: '2026-11-25', monthlyRates: [surchargePolicy(), indices, mora] };
+    expect(calculateSurcharges(input)).toMatchObject({ delayMonths: 1, updateFactor: '1.0065', updateAmount: '6.50', updatedPrincipal: '1006.50',
+      surcharges: '20.83', total: '1027.33', applied: [{ month: '2026-10', from: '2026-10-26', to: '2026-11-25', rate: '2.07000000', source: mora.sourceUrl, version: 1 }] });
+    expect(calculateSurcharges({ ...input, paymentDate: input.dueDate, monthlyRates: [] })).toMatchObject({ updateAmount: '0.00', surcharges: '0.00', total: '1000.00' });
+  });
   it('factor inferior a uno no reduce la contribución', () => {
     const input = surchargeInput(); input.monthlyRates[1] = inpc('90'); expect(calculateSurcharges(input).updateFactor).toBe('1');
   });
   it('los centavos mostrados concilian exactamente principal + actualización + recargos = total', () => {
     const input = surchargeInput(); input.principal = '126288.13'; input.monthlyRates[1] = inpc('110');
     expect(calculateSurcharges(input)).toMatchObject({ principal: '126288.13', updatedPrincipal: '138916.94', updateAmount: '12628.81', surcharges: '4862.09', total: '143779.03' });
+  });
+  it('un pago antes del vencimiento no genera accesorios ni necesita índices o tasas', () => {
+    expect(calculateSurcharges({ ...surchargeInput(), paymentDate: '2026-01-15', monthlyRates: [] })).toMatchObject({ delayMonths: 0, updateAmount: '0.00', surcharges: '0.00', total: '1000.00' });
+    expect(() => calculateSurcharges({ ...surchargeInput(), paymentDate: '2025-12-31', monthlyRates: [] })).toThrow(/orden/);
+  });
+  it('usa sólo el principal pendiente después de los abonos a capital acreditados antes del vencimiento', () => {
+    const input = surchargeInput(); input.monthlyRates[1] = inpc('110');
+    const priorPayments = [{ amount: '300.00', date: '2026-01-15', evidence: 'Acuse QA 01' }, { amount: '200', date: '2026-01-31', evidence: 'Acuse QA 02' }];
+    expect(calculateSurcharges({ ...input, priorPayments })).toMatchObject({ originalPrincipal: '1000.00', priorPrincipal: '500.00', principal: '500.00', updateAmount: '50.00', surcharges: '19.25', total: '569.25' });
+    expect(calculateSurcharges({ ...input, monthlyRates: [], priorPayments: [{ amount: '1000', date: '2026-01-31', evidence: 'Pago íntegro' }] })).toMatchObject({ total: '0.00', surcharges: '0.00' });
+    expect(() => calculateSurcharges({ ...input, priorPayments: [{ ...priorPayments[0], date: '2026-02-01' }] })).toThrowError(expect.objectContaining({ code: 'SURCHARGE_LATE_PARTIAL_REQUIRES_REVIEW' }));
+    expect(() => calculateSurcharges({ ...input, priorPayments: [priorPayments[0], priorPayments[0]] })).toThrowError(expect.objectContaining({ code: 'SURCHARGE_PRIOR_PAYMENTS_INVALID' }));
   });
   it('no permite fechas inexistentes ni tasas negativas', () => {
     expect(() => calculateSurcharges({ ...surchargeInput(), dueDate: '2026-02-30' })).toThrowError(expect.objectContaining({ code: 'SURCHARGE_DATE_INVALID' }));

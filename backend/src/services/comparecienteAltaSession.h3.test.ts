@@ -135,6 +135,35 @@ describe('H3-F-001 · alta asistida canónica', () => {
     expect(network.downloadFile).not.toHaveBeenCalled();
   });
 
+  it('persiste domicilio social y fiscal en registros distintos al confirmar el alta moral', async () => {
+    await ComparecienteAltaSessionService.confirmarAltaDefinitiva({ sessionId: ids.session, usuarioId: ids.user, documentosIntegrarIds: [], datosFormulario: {
+      tipo_persona: 'MORAL', razon_social: 'SOCIEDAD QA', dom_social_calle: 'Calle social', dom_social_codigo_postal: '63001',
+      dom_fiscal_calle: 'Calle fiscal', dom_fiscal_cp: '63002', dom_particular_calle: 'No aplica',
+    } });
+    const stored = fixture.db.comparecienteDomicilio.create.mock.calls.map(([arg]: any[]) => arg.data);
+    expect(stored).toEqual([
+      expect.objectContaining({ tipo: 'SOCIAL', calle: 'Calle social', codigo_postal: '63001', principal: true }),
+      expect.objectContaining({ tipo: 'FISCAL', calle: 'Calle fiscal', codigo_postal: '63002', principal: false }),
+    ]);
+  });
+
+  it('usa la selección actual del formulario aunque los archivos se hayan cargado antes del cambio de tipo', async () => {
+    fixture.getSession().tipo_persona = 'FISICA';
+    fixture.db.cargaTemporalDocumento.findMany.mockResolvedValueOnce([
+      { id: 'corporate-csf', nombre_original: 'CSF sociedad.pdf', mime_type: 'application/pdf', tipo_documento: 'CONSTANCIA_FISCAL', storage_key_temporal: 'private/csf-qa' },
+    ]);
+    network.downloadFile.mockResolvedValue(Buffer.from('synthetic-bytes'));
+    network.extract.mockResolvedValueOnce({ proveedor: 'OpenAI', modelo: 'QA', tipo_persona_detectado: 'FISICA',
+      campos: [{ campo: 'razon_social', valor: 'SOCIEDAD QA', documento_id: 'corporate-csf', confianza: 'LECTURA_CLARA' }],
+      domicilios_detectados: [{ tipo_sugerido: 'FISCAL', calle: 'Calle fiscal', fuente: 'CSF sociedad.pdf', documento_id: 'corporate-csf' }],
+    });
+    const result = await ComparecienteAltaSessionService.extraerDatosConIA(ids.session, [], undefined, 'selected-type', 'MORAL');
+    expect(result.borrador_actualizado.tipo_persona).toBe('MORAL');
+    expect(result.values).toMatchObject({ razon_social: 'SOCIEDAD QA', dom_social_calle: 'Calle fiscal', dom_fiscal_calle: 'Calle fiscal' });
+    expect(result.values).not.toHaveProperty('dom_particular_calle');
+    expect(result.propuesta.dom_social_calle).toMatchObject({ confianza: 'LECTURA_DUDOSA' });
+  });
+
   it('conserva los errores parciales en el borrador y no marca procesada una fuente fallida', async () => {
     fixture.db.cargaTemporalDocumento.findMany.mockResolvedValueOnce([
       { id: 'local', nombre_original: 'constancia.pdf', mime_type: 'application/pdf', tipo_documento: 'CSF', storage_key_temporal: 'private/local' },

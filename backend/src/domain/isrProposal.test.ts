@@ -8,6 +8,13 @@ const input = (): ISRV3Input => ({ schemaVersion: 3, taxYear: 2026, operationDat
 ], deductions: [] });
 
 describe('ISR · confirmación humana y mapping cerrado de propuestas', () => {
+  it('cambia sólo la modalidad confirmada, sin borrar datos ni acreditar una exención', () => {
+    const draft = input();
+    const modified = applyISRProposal(draft, 'calculationMode', 'EXCEDENTE_TERRENO').input as ISRV3Input;
+    expect(modified).toEqual({ ...draft, calculationMode: 'EXCEDENTE_TERRENO' });
+    expect(modified.parties[0].homeExemption).toBeUndefined();
+    expect(() => applyISRProposal(draft, 'calculationMode', 'EXENTO')).toThrow('La modalidad propuesta no es válida');
+  });
   it('aplica un importe real sólo a su campo, sin inventar distribución o mutar el input', () => {
     const original = input(); const result = applyISRProposal(original, 'precio_enajenacion', '746130');
     expect(result).toMatchObject({ path: 'values.operation', previous: '', value: '746130.00', input: { values: { operation: '746130.00', landSale: '500', constructionSale: '0' } } });

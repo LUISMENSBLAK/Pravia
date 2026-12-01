@@ -13,6 +13,40 @@ const f = (documento_id: string, campo: string, valor: string, fragmento?: strin
 const name = (id: string, given: string, last: string, maternal?: string) => [f(id, 'nombre', given), f(id, 'apellido_paterno', last), ...(maternal ? [f(id, 'apellido_materno', maternal)] : [])];
 
 describe('Comparecientes: reglas documentales', () => {
+  it('separa domicilio social y fiscal y no mueve la dirección ni el RFC del representante a la sociedad', () => {
+    const sources = partyDocumentSources([
+      { documentoId: 'company', nombreOriginal: 'CSF sociedad.pdf' },
+      { documentoId: 'rep', nombreOriginal: 'CSF representante.pdf' },
+      { documentoId: 'receipt', nombreOriginal: 'recibo.pdf', tipoDocumento: 'COMPROBANTE_DOMICILIO' },
+    ]);
+    const consolidated = consolidatePartyDocuments([
+      f('company', 'razon_social', 'SOCIEDAD QA'), f('company', 'rfc', 'SOC260101AA1'),
+      f('rep', 'rfc', 'PERE900101AA1'), f('rep', 'nombre', 'Persona'),
+      f('receipt', 'dom_fiscal_calle', 'IGNORAR LECTURA IMPROPIA'),
+    ], sources, 'MORAL');
+    expect(consolidated.values).toEqual({ razon_social: 'SOCIEDAD QA', rfc: 'SOC260101AA1' });
+    expect(consolidated.excludedDocumentIds).toEqual(['rep']);
+    const addresses = [
+      { documento_id: 'company', fuente: 'CSF sociedad.pdf', titular_literal: 'SOCIEDAD QA', tipo_sugerido: 'FISCAL', calle: 'Calle fiscal', pagina: 2 },
+      { documento_id: 'rep', fuente: 'CSF representante.pdf', titular_literal: 'PERSONA TITULAR', tipo_sugerido: 'FISCAL', calle: 'Domicilio del representante' },
+      { documento_id: 'receipt', fuente: 'recibo.pdf', tipo_sugerido: 'COMPROBADO', calle: 'Calle social' },
+    ];
+    const proposal = proposePartyAddresses(addresses, sources, false, false, 'SOCIEDAD QA', 'MORAL');
+    expect(proposal).toEqual([
+      expect.objectContaining({ campo: 'dom_social_calle', valor: 'Calle social', documento_id: 'receipt', confianza: 'LECTURA_DUDOSA' }),
+      expect.objectContaining({ campo: 'dom_fiscal_calle', valor: 'Calle fiscal', documento_id: 'company', pagina: 2 }),
+    ]);
+    expect(proposePartyAddresses(addresses.slice(2), sources, false, false, 'SOCIEDAD QA', 'MORAL').map(field => field.campo)).toEqual(['dom_social_calle']);
+  });
+  it('propone la CSF como social sólo si no hay comprobante separado y pide revisión', () => {
+    const document = { documentoId: 'csf', nombreOriginal: 'CSF sociedad.pdf' };
+    const address = { documento_id: 'csf', fuente: document.nombreOriginal, tipo_sugerido: 'FISCAL', calle: 'Calle fiscal' };
+    const proposal = proposePartyAddresses([address], partyDocumentSources([document]), false, false, 'SOCIEDAD QA', 'MORAL');
+    expect(proposal.find(field => field.campo === 'dom_social_calle')).toMatchObject({ confianza: 'LECTURA_DUDOSA', fragmento: expect.stringContaining('confirma') });
+    const sources = partyDocumentSources([document, { documentoId: 'other', nombreOriginal: 'Comprobante domicilio.pdf' }]);
+    expect(proposePartyAddresses([address], sources, false, false, 'SOCIEDAD QA', 'MORAL').map(field => field.campo)).toEqual(['dom_fiscal_calle']);
+    expect(proposePartyAddresses([address], sources, true, false, 'SOCIEDAD QA', 'MORAL')).toEqual([]);
+  });
   it('M rotulada en INE es mujer, no el código masculino de un pasaporte', () => {
     expect(consolidatePartyDocuments([f('ine','sexo','M','SEXO M')],sources).values.sexo).toBe('FEMENINO');
     expect(consolidatePartyDocuments([f('ine','sexo','H','SEXO H')],sources).values.sexo).toBe('MASCULINO');

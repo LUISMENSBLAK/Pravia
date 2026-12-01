@@ -69,7 +69,7 @@ function normalizedComparableValue(value: unknown): string {
 function submittedWorkspaceValue(dto: Record<string, any>, field: string): unknown {
   if (Object.prototype.hasOwnProperty.call(dto, field)) return dto[field];
 
-  const addressMatch = field.match(/^dom_(particular|fiscal)_(.+)$/);
+  const addressMatch = field.match(/^dom_(particular|fiscal|social)_(.+)$/);
   if (addressMatch) {
     const [, kind, rawKey] = addressMatch;
     const keyAliases: Record<string, string> = {
@@ -912,13 +912,17 @@ export class ComparecienteService {
         if (value && !existing) await tx.comparecienteContacto.create({ data: { compareciente_id: id, tipo: type, valor: type === 'CORREO' ? value.toLowerCase() : value, principal: true, creado_por_id: actorUserId } });
       }
 
-      for (const [type, field] of [['PARTICULAR', 'domicilio_particular'], ['FISCAL', 'domicilio_fiscal']] as const) {
+      for (const [type, field] of [['PARTICULAR', 'domicilio_particular'], ['FISCAL', 'domicilio_fiscal'], ['SOCIAL', 'domicilio_social']] as const) {
+        if (type === 'SOCIAL' && current.tipo_persona !== 'MORAL') continue;
         if (dto[field] === undefined) continue;
         const address = dto[field] || {};
         const existing = current.domicilios.find((item) => item.tipo === type);
         const data = this.operationalAddress(address);
-        if (existing) await tx.comparecienteDomicilio.update({ where: { id: existing.id }, data });
-        else if (Object.values(data).some((value) => value && value !== 'México')) await tx.comparecienteDomicilio.create({ data: { ...data, compareciente_id: id, tipo: type, principal: type === 'PARTICULAR', creado_por_id: actorUserId } });
+        if (existing) await tx.comparecienteDomicilio.update({ where: { id: existing.id }, data: { ...data, referencia: address.referencia === undefined ? undefined : data.referencia } });
+        else if (Object.entries(data).some(([key, value]) => value && (key !== 'pais' || normalizedComparableValue(value) !== 'MEXICO'))) {
+          const principal = type === 'PARTICULAR' || (type === 'SOCIAL' && !current.domicilios.some(item => item.principal));
+          await tx.comparecienteDomicilio.create({ data: { ...data, compareciente_id: id, tipo: type, principal, creado_por_id: actorUserId } });
+        }
       }
 
       if (dto.identificacion !== undefined) {
@@ -1351,7 +1355,7 @@ export class ComparecienteService {
         orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
       }),
       this.prisma.compareciente.findFirst({ where: { id: comparecienteId, organization_id: actorOrganizationId, archived_at: null },
-        select: { tipo_persona: true, personaFisica: { select: { curp: true } } } }),
+        select: { tipo_persona: true, personaFisica: { select: { curp: true } }, personaMoral: { select: { razon_social: true } } } }),
     ]);
     if (!compareciente) throw new Error('El compareciente no existe o ya no está disponible.');
     if (!links.length) throw new Error('Carga al menos un documento antes de extraer información.');
@@ -1398,9 +1402,10 @@ export class ComparecienteService {
         supporting: extraction.curp_cotejo_sources, confirmedCurp: compareciente.personaFisica?.curp })
         : { fields: extraction.campos || [], warnings: [] };
       const consolidated = consolidatePartyDocuments(cotejo.fields, sources, personType);
-      if (personType === 'FISICA') {
+      {
         const eligibleAddresses = (extraction.domicilios_detectados || []).filter(address => !consolidated.excludedDocumentIds.includes(address.documento_id || ''));
-        const address = consolidateExtractedFields(proposePartyAddresses(eligibleAddresses, sources, Boolean(consolidated.proposals.nombre_completo), Boolean(skipped.length || extraction.errores?.length), documentedPartyName(consolidated.values)));
+        const holder = personType === 'MORAL' ? consolidated.values.razon_social || compareciente.personaMoral?.razon_social : documentedPartyName(consolidated.values);
+        const address = consolidateExtractedFields(proposePartyAddresses(eligibleAddresses, sources, Boolean(consolidated.proposals.nombre_completo || consolidated.proposals.razon_social?.estado === 'EN_CONFLICTO'), Boolean(skipped.length || extraction.errores?.length), holder, personType));
         Object.assign(consolidated.values, address.values);
         Object.assign(consolidated.proposals, address.proposals);
       }
@@ -1527,7 +1532,7 @@ export class ComparecienteService {
       }
       return {
         values: consolidated.values, proposals: consolidated.proposals, conflicts: consolidated.conflicts,
-        domicilios_detectados: personType === 'MORAL' ? extraction.domicilios_detectados || [] : [], documentos_omitidos: skipped,
+        domicilios_detectados: [], documentos_omitidos: skipped,
         errores: [...sourceErrors, ...(extraction.errores || [])],
         documentos_curp: extraction.documentos_curp || [],
         documentos_csf: extraction.documentos_csf || [],

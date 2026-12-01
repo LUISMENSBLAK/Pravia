@@ -1,7 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { ISRValidationError, type ISRCalculationInput } from './isrTaxEngine';
-import type { ISRV3Input } from './isrV3Engine';
+import { ISR_CALCULATION_MODES, type ISRCalculationMode, type ISRV3Input } from './isrV3Engine';
 
 type Input = ISRCalculationInput | ISRV3Input;
 type Target = { partyId?: string };
@@ -10,7 +10,7 @@ const aliases: Record<string, string> = {
   valor_avaluo: 'appraisal', avaluo: 'appraisal', 'property.appraisalValue': 'appraisal', 'values.appraisal': 'appraisal',
   valor_catastral: 'cadastral', 'property.cadastralValue': 'cadastral', 'values.cadastral': 'cadastral',
   'values.landSale': 'landSale', 'values.constructionSale': 'constructionSale',
-  'property.type': 'propertyType', party: 'party',
+  'property.type': 'propertyType', calculationMode: 'calculationMode', party: 'party',
   fecha_enajenacion: 'date', saleDate: 'date', operationDate: 'date',
   rfc: 'rfc', 'taxpayer.rfc': 'rfc', curp: 'curp', 'taxpayer.curp': 'curp',
   nombre_completo: 'name', razon_social: 'name', 'taxpayer.fullName': 'name',
@@ -100,6 +100,9 @@ export function applyISRProposal(current: Input, field: string, proposed: unknow
       } else { party.name = fact.name.trim(); if (fact.percentage !== null && fact.percentage !== undefined) party.percentage = String(fact.percentage); }
       if (party.role === 'ENAJENANTE' && (fact.acquisitionDate || fact.historicalLandCost || fact.historicalConstructionCost)) party.acquisitionLayers = [{ id: randomUUID(), percentage: party.percentage, acquisitionAct: 'OTRO', legalDate: String(fact.acquisitionDate || ''), fiscalDate: String(fact.acquisitionDate || ''), adjustedLandCost: '', adjustedConstructionCost: '', source: 'Descripción de operación confirmada por el usuario; revisar antecedente documental', verified: false,
         historical: { method: 'AUTO', separation: 'EXPLICIT', land: typeof fact.historicalLandCost === 'string' ? fact.historicalLandCost : '', construction: typeof fact.historicalConstructionCost === 'string' ? fact.historicalConstructionCost : '' } }];
+    } else if (kind === 'calculationMode') {
+      if (!ISR_CALCULATION_MODES.includes(value as ISRCalculationMode)) throw new ISRValidationError('ISR_PROPOSAL_VALUE_INVALID', 'La modalidad propuesta no es válida.', field);
+      path = 'calculationMode'; previous = draft.calculationMode; draft.calculationMode = value as ISRCalculationMode;
     } else if (kind === 'propertyType') {
       if (!['TERRENO', 'CASA_HABITACION', 'TERRENO_CONSTRUCCION', 'CONSTRUCCION_COMERCIAL', 'USO_MIXTO', 'OTRO'].includes(value)) throw new ISRValidationError('ISR_PROPOSAL_VALUE_INVALID', 'El tipo de inmueble propuesto no es válido.');
       path = 'property.type'; previous = draft.property.type; draft.property.type = value as ISRV3Input['property']['type'];
@@ -120,7 +123,7 @@ export function applyISRProposal(current: Input, field: string, proposed: unknow
     }
   } else {
     const draft = input as ISRCalculationInput;
-    if (['propertyType', 'party', 'landSale', 'constructionSale'].includes(kind)) throw new ISRValidationError('ISR_PROPOSAL_V3_REQUIRED', 'Guarda y revisa este cálculo en el editor v3 antes de aplicar este tipo de propuesta.', field, 409);
+    if (['calculationMode', 'propertyType', 'party', 'landSale', 'constructionSale'].includes(kind)) throw new ISRValidationError('ISR_PROPOSAL_V3_REQUIRED', 'Guarda y revisa este cálculo en el editor v3 antes de aplicar este tipo de propuesta.', field, 409);
     if (['name', 'rfc', 'curp'].includes(kind)) {
       const key = kind === 'name' ? 'fullName' : kind as 'rfc' | 'curp';
       path = `taxpayer.${key}`; previous = draft.taxpayer[key]; draft.taxpayer[key] = value;

@@ -8,14 +8,14 @@ import { deleteFile, downloadFile, uploadFile } from './supabase.service';
 import { extraerMultiplesDocumentos, getOpenAIModelName, type DocumentoParaExtraccion } from './openaiDocument.service';
 import { assertDocumentarySourceScope, DocumentarySourceError, verifyDocumentaryBytes } from '../domain/documentarySource';
 import { calculateISR, ISRCalculationInput, ISRRateBracket, ISRRuleSetSnapshot, ISRValidationError } from '../domain/isrTaxEngine';
-import { buildISRV3RuleSnapshot, calculateISRV3, ISR_V3_CALCULATION_REVISION, type ISRV3Input, type ISRV3Result } from '../domain/isrV3Engine';
+import { buildISRV3RuleSnapshot, calculateISRV3, effectiveISRV3Input, ISR_ACQUISITION_SCENARIOS, ISR_CALCULATION_MODES, ISR_V3_CALCULATION_REVISION, type ISRV3Input, type ISRV3Result } from '../domain/isrV3Engine';
 import { applyISRProposal, describeISRProposal, normalizeISRExtractionFields } from '../domain/isrProposal';
 import { canonicalExtractedValue } from '../domain/documentExtraction';
 import { interpretISROperationWithAI } from './isrOperationInterpretation.service';
 import { aiGateway, type AiGatewayExecutor } from '../platform/aiGateway.runtime';
 import { comparecienteObjectWhere } from './objectAccess.service';
 import { FunctionalDocumentRenderError, renderConfiguredFunctionalDocument } from './functionalDocumentRenderer.service';
-import { buildFiscalExportPayload, calculateAdditionalTax, calculateReferredValue, calculateSurcharges, validateFiscalExportProfile, type FiscalReferenceSnapshot } from '../domain/isrFiscalUtilities';
+import { buildFiscalExportPayload, calculateAdditionalTax, calculateReferredValue, calculateSurcharges, validateFiscalExportProfile, type FiscalReferenceSnapshot, type PriorPrincipalPayment } from '../domain/isrFiscalUtilities';
 
 type AuthUser = NonNullable<Request['user']>;
 type Db = typeof prisma;
@@ -43,6 +43,8 @@ const safeInput = (value: unknown): ISRCalculationInput => {
   const raw = (value || {}) as Partial<ISRCalculationInput>;
   if (isV3Input(raw)) {
     if (!Array.isArray(raw.parties) || !Array.isArray(raw.deductions) || !raw.values || !raw.property || !raw.act) throw new ISRValidationError('ISR_INPUT_INVALID', 'El borrador fiscal está incompleto o tiene formato inválido.');
+    if (raw.calculationMode !== undefined && !ISR_CALCULATION_MODES.includes(raw.calculationMode)) throw new ISRValidationError('ISR_MODE_INVALID', 'Selecciona una modalidad ISR válida.', 'calculationMode');
+    if (raw.acquisitionScenario !== undefined && !ISR_ACQUISITION_SCENARIOS.includes(raw.acquisitionScenario)) throw new ISRValidationError('ISR_ACQUISITION_SCENARIO_INVALID', 'Selecciona un supuesto de adquisición válido.', 'acquisitionScenario');
     return structuredClone(raw) as unknown as ISRCalculationInput;
   }
   const exercise = Number(raw.taxYear) || new Date().getFullYear();
@@ -92,10 +94,10 @@ const statusFrom = (input: ISRCalculationInput, hadVersion: boolean) => {
 const mapRuleSet = (record: any): ISRRuleSetSnapshot => ({
   id: record.id, key: record.clave, version: record.version, taxYear: record.ejercicio,
   operationType: record.tipo_operacion, jurisdiction: record.jurisdiccion,
-  validFrom: record.vigencia_desde.toISOString().slice(0, 10), validTo: record.vigencia_hasta.toISOString().slice(0, 10),
+  validFrom: record.vigencia_desde.toISOString().slice(0, 10), validTo: record.vigencia_hasta?.toISOString().slice(0, 10) || '9999-12-31',
   normativeSource: record.fuente_normativa, sourceUrl: record.fuente_url,
   yearsCap: Number(record.parametros?.years_cap || 20), rounding: 'HALF_UP_CENT',
-  brackets: record.rate_tables[0].brackets.map((bracket: any): ISRRateBracket => ({
+  brackets: (record.rate_tables[0]?.brackets || []).map((bracket: any): ISRRateBracket => ({
     order: bracket.orden, lower: bracket.limite_inferior.toFixed(2), upper: bracket.limite_superior?.toFixed(2) ?? null,
     fixedFee: bracket.cuota_fija.toFixed(2), percentage: bracket.porcentaje.toFixed(6).replace(/0+$/, '').replace(/\.$/, ''),
   })),
@@ -107,15 +109,19 @@ const mapReferenceRevision = (record: any): NonNullable<ISRRuleSetSnapshot['refe
   value: record.value, sourceTitle: record.source_title, sourceUrl: record.source_url,
 });
 
-const inputSummary = (input: ISRCalculationInput | ISRV3Input) => isV3Input(input) ? {
-  contribuyente_nombre: input.parties.filter((party) => party.role === 'ENAJENANTE').map((party) => party.name.trim()).filter(Boolean).join('; ') || null,
-  contribuyente_rfc: input.parties.filter((party) => party.role === 'ENAJENANTE').length === 1 ? input.parties.find((party) => party.role === 'ENAJENANTE')?.rfc?.trim().toUpperCase() || null : null,
-  inmueble_descripcion: input.property.otherDescription?.trim() || null,
-} : ({
-  contribuyente_nombre: input.taxpayer.fullName.trim() || null,
-  contribuyente_rfc: input.taxpayer.rfc.trim().toUpperCase() || null,
-  inmueble_descripcion: input.property.description.trim() || null,
-});
+const inputSummary = (input: ISRCalculationInput | ISRV3Input) => {
+  if (!isV3Input(input)) return {
+    contribuyente_nombre: input.taxpayer.fullName.trim() || null,
+    contribuyente_rfc: input.taxpayer.rfc.trim().toUpperCase() || null,
+    inmueble_descripcion: input.property.description.trim() || null,
+  };
+  const parties = input.parties.filter(party => party.role === (input.calculationMode === 'SOLO_ADQUISICION' ? 'ADQUIRENTE' : 'ENAJENANTE'));
+  return {
+    contribuyente_nombre: parties.map(party => party.name.trim()).filter(Boolean).join('; ') || null,
+    contribuyente_rfc: parties.length === 1 ? parties[0].rfc?.trim().toUpperCase() || null : null,
+    inmueble_descripcion: input.property.otherDescription?.trim() || null,
+  };
+};
 
 export class ISRService {
   constructor(private readonly db: Db = prisma, private readonly gateway: AiGatewayExecutor = aiGateway) {}
@@ -242,23 +248,28 @@ export class ISRService {
   async surcharges(user: AuthUser, body: Record<string, unknown>) {
     if (!user.permissions.includes('isr.calculate')) throw new ISRValidationError('ISR_SURCHARGES_PERMISSION_DENIED', 'No tienes permiso para calcular accesorios.', undefined, 403);
     let principal = String(body.principal || ''), originDate = String(body.origin_date || '');
-    let source: { calculationId: string; versionId: string; version: number; partyId: string } | null = null;
+    let source: { calculationId: string; versionId: string; version: number; partyId: string; obligation: 'ENAJENACION' | 'ADQUISICION' } | null = null;
     if (body.calculation_id) {
       const calc = await this.get(user, String(body.calculation_id)); const version = calc.versiones[0];
       if (!version || calc.datos_modificados || Number(body.expected_version) !== version.version) throw new ISRValidationError('ISR_STALE_VERSION', 'Calcula o recarga la versión vigente antes de estimar accesorios.', undefined, 409);
       const input = version.input_snapshot as unknown as ISRV3Input, result = version.result as unknown as ISRV3Result;
       if (input.schemaVersion !== 3 || result.schemaVersion !== 3) throw new ISRValidationError('ISR_V3_CALCULATION_REQUIRED', 'Selecciona una determinación v3 vigente.', undefined, 409);
-      const party = result.saleISR.find((item) => item.partyId === String(body.party_id || ''));
-      if (!party || party.amount === null || !new Prisma.Decimal(party.amount).gt(0)) throw new ISRValidationError('ISR_SURCHARGE_PRINCIPAL_REQUIRED', 'Selecciona un enajenante con ISR determinado mayor que cero.');
-      principal = party.amount; originDate = input.operationDate;
-      source = { calculationId: calc.id, versionId: version.id, version: version.version, partyId: party.partyId };
+      const obligation = body.obligation ?? 'ENAJENACION';
+      if (obligation !== 'ENAJENACION' && obligation !== 'ADQUISICION') throw new ISRValidationError('ISR_SURCHARGE_OBLIGATION_INVALID', 'Selecciona una obligación federal de ISR válida.', 'obligation');
+      const party = (obligation === 'ADQUISICION' ? result.acquisitionISR : result.saleISR)?.find(item => item.partyId === String(body.party_id || ''));
+      if (obligation === 'ENAJENACION' && party?.distribution?.status === 'PENDIENTE_INFORMACION') throw new ISRValidationError('ISR_SURCHARGE_PRINCIPAL_REQUIRED', 'Determina antes el remanente federal del enajenante.');
+      const amount = obligation === 'ENAJENACION' && party?.distribution?.status === 'DETERMINADO' ? party.distribution.federalRemainder : party?.amount;
+      if (!party || amount == null || !new Prisma.Decimal(amount).gt(0)) throw new ISRValidationError('ISR_SURCHARGE_PRINCIPAL_REQUIRED', 'Selecciona una obligación con principal federal determinado mayor que cero.');
+      principal = amount; originDate = input.operationDate;
+      source = { calculationId: calc.id, versionId: version.id, version: version.version, partyId: party.partyId, obligation };
     }
     const dueDate = String(body.due_date || ''); const paymentDate = String(body.payment_date || '');
     const due = new Date(`${dueDate}T00:00:00Z`); const paid = new Date(`${paymentDate}T00:00:00Z`);
     if (Number.isNaN(due.getTime()) || Number.isNaN(paid.getTime())) throw new ISRValidationError('SURCHARGE_DATE_INVALID', 'Confirma vencimiento y fecha de pago.', 'payment_date');
-    const references = await this.db.fiscalReferenceRevision.findMany({ where: { organization_id: user.organizationId, reference_type: { in: ['RECARGO', 'INPC', 'ISR_SURCHARGE_POLICY'] }, verification_status: 'VERIFICADA', effective_from: { lte: paid }, OR: [{ effective_to: null }, { effective_to: { gte: due } }] } });
-    const result = calculateSurcharges({ principal, originDate, dueDate, paymentDate, monthlyRates: references.map((record) => this.fiscalReference(record)) });
-    await this.db.auditLog.create({ data: { organization_id: user.organizationId, user_id: user.id, accion: 'CALCULAR_RECARGOS_ISR', entidad: source ? 'CalculoISR' : 'FiscalReferenceRevision', entidad_id: source?.calculationId || references[0]?.id || crypto.randomUUID(), detalles: json({ reference_ids: references.map((item) => item.id), source, due_date: dueDate, hypothetical_payment_date: paymentDate, original_calculation_modified: false, result }) } });
+    const references = paid > due ? await this.db.fiscalReferenceRevision.findMany({ where: { organization_id: user.organizationId, reference_type: { in: ['RECARGO', 'INPC', 'ISR_SURCHARGE_POLICY'] }, verification_status: 'VERIFICADA', effective_from: { lte: paid }, OR: [{ effective_to: null }, { effective_to: { gte: due } }] } }) : [];
+    const priorPayments = body.prior_payments as PriorPrincipalPayment[] | undefined;
+    const result = calculateSurcharges({ principal, originDate, dueDate, paymentDate, monthlyRates: references.map((record) => this.fiscalReference(record)), priorPayments });
+    await this.db.auditLog.create({ data: { organization_id: user.organizationId, user_id: user.id, accion: 'CALCULAR_RECARGOS_ISR', entidad: source ? 'CalculoISR' : 'FiscalReferenceRevision', entidad_id: source?.calculationId || references[0]?.id || crypto.randomUUID(), detalles: json({ reference_ids: references.map((item) => item.id), source, due_date: dueDate, hypothetical_payment_date: paymentDate, prior_principal_payments: priorPayments || [], original_calculation_modified: false, result }) } });
     return { ...result, source, originalCalculationModified: false };
   }
 
@@ -547,11 +558,22 @@ export class ISRService {
         legacyInput.criteria.authorizedAt = new Date().toISOString();
       }
       const linkedDocumentIds = new Set(current.documentos.map((item) => item.documento_id));
+      const excessDocument = v3Input?.calculationMode === 'EXCEDENTE_TERRENO' ? v3Input.landExcess?.supportDocumentId : undefined;
+      if (excessDocument && !linkedDocumentIds.has(excessDocument)) throw new ISRValidationError('ISR_SUPPORT_DOCUMENT_INVALID', 'El documento que sustenta el excedente no está activo en este cálculo.', 'landExcess.supportDocumentId');
+      for (const party of v3Input?.calculationMode === 'SOLO_ADQUISICION' ? [] : v3Input?.parties || []) {
+        const agrarian = party.agrarianExemption;
+        if (party.role === 'ENAJENANTE' && agrarian?.status === 'ACREDITADA' && [agrarian.titleDocumentId, agrarian.transferDocumentId].some(documentId => documentId && !linkedDocumentIds.has(documentId))) {
+          throw new ISRValidationError('ISR_SUPPORT_DOCUMENT_INVALID', 'El título agrario y el instrumento de transmisión deben seguir activos en este cálculo.', `parties.${party.id}.agrarianExemption`);
+        }
+      }
       const missingSupport = legacyInput?.deductions.find((item) => item.included && (!item.supportDocumentId || !linkedDocumentIds.has(item.supportDocumentId)));
       if (missingSupport) throw new ISRValidationError('ISR_SUPPORT_DOCUMENT_INVALID', `El soporte de “${missingSupport.concept || 'la deducción'}” no está vinculado a este cálculo.`, `deductions.${missingSupport.id}`);
       const legalDate = v3Input ? v3Input.operationDate : legacyInput!.saleDate;
-      const ruleRecord = await tx.fiscalRuleSet.findFirst({ where: { ...(legacyInput?.criteria?.tariffSelection === 'MANUAL_AUTHORIZED' ? { id: legacyInput.criteria.tariffRuleSetId } : {}), ejercicio: current.ejercicio, tipo_operacion: current.tipo_operacion, activo: true, vigencia_desde: { lte: new Date(`${legalDate}T00:00:00Z`) }, OR: [{ vigencia_hasta: null }, { vigencia_hasta: { gte: new Date(`${legalDate}T00:00:00Z`) } }] }, include: { rate_tables: { include: { brackets: { orderBy: { orden: 'asc' } } } } } });
-      if (!ruleRecord?.rate_tables[0]) throw new ISRValidationError('RULESET_NOT_FOUND', `No existe una tarifa confirmada para el ejercicio ${current.ejercicio}.`);
+      const effectiveDay = new Date(`${legalDate}T00:00:00Z`);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(legalDate) || !Number.isFinite(+effectiveDay) || effectiveDay.toISOString().slice(0, 10) !== legalDate) throw new ISRValidationError('ISR_OPERATION_DATE_REQUIRED', 'Captura una fecha fiscal válida antes de calcular.', 'operationDate');
+      const acquisitionOnly = v3Input?.calculationMode === 'SOLO_ADQUISICION';
+      const ruleRecord = await tx.fiscalRuleSet.findFirst({ where: { ...(legacyInput?.criteria?.tariffSelection === 'MANUAL_AUTHORIZED' ? { id: legacyInput.criteria.tariffRuleSetId } : {}), ejercicio: current.ejercicio, tipo_operacion: current.tipo_operacion, activo: true, vigencia_desde: { lte: effectiveDay }, OR: [{ vigencia_hasta: null }, { vigencia_hasta: { gte: effectiveDay } }] }, include: { rate_tables: { include: { brackets: { orderBy: { orden: 'asc' } } } } } });
+      if (!ruleRecord || !acquisitionOnly && !ruleRecord.rate_tables[0]?.brackets.length) throw new ISRValidationError('RULESET_NOT_FOUND', acquisitionOnly ? `Falta un conjunto normativo activo del ejercicio ${current.ejercicio} para versionar el cálculo.` : `No existe una tarifa confirmada para el ejercicio ${current.ejercicio}.`);
       const referenceRecords = await tx.fiscalReferenceRevision.findMany({
         where: {
           organization_id: user.organizationId, verification_status: 'VERIFICADA',
@@ -560,7 +582,7 @@ export class ISRService {
         },
         orderBy: [{ reference_type: 'asc' }, { code: 'asc' }, { version: 'desc' }],
       });
-      const rules = { ...mapRuleSet(ruleRecord), referenceTables: referenceRecords.map(mapReferenceRevision) };
+      const rules = { ...mapRuleSet(ruleRecord), ...(acquisitionOnly ? { brackets: [] } : {}), referenceTables: referenceRecords.map(mapReferenceRevision) };
       if (legacyInput && (legacyInput.criteria || legacyInput.components?.length)) {
         const criteriaReference = rules.referenceTables.find((item) => item.type === 'CALCULATION_CRITERIA' && item.code === legacyInput.criteria?.referenceCode && String(item.version) === legacyInput.criteria?.version && item.effectiveFrom === legacyInput.criteria?.effectiveFrom && item.sourceUrl === legacyInput.criteria?.source);
         if (!criteriaReference) throw new ISRValidationError('CALCULATION_CRITERIA_NOT_VERIFIED', 'El criterio de cálculo no coincide con una revisión fiscal verificada y vigente.', 'criteria');
@@ -578,7 +600,7 @@ export class ISRService {
       const created = await tx.calculoISRVersion.create({ data: { organization_id: user.organizationId, calculo_id: id, version, request_key: requestKey || null, rule_set_id: ruleRecord.id, input_snapshot: json(effectiveInput), ruleset_snapshot: json(v3Input ? buildISRV3RuleSnapshot(rules, legalDate) : rules), breakdown: json(result.breakdown), result: json(result), calculado_por_id: user.id } });
       await tx.calculoISR.update({ where: { id }, data: { estado: v3Input && (result as ISRV3Result).missing.length ? 'REQUIERE_REVISION' : 'CALCULADO', ultima_version: version, datos_modificados: false, actualizado_por_id: user.id } });
       const legacyResult = v3Input ? null : result as ReturnType<typeof calculateISR>;
-      await tx.auditLog.create({ data: { organization_id: user.organizationId, user_id: user.id, accion: version === 1 ? 'GENERAR_CALCULO_ISR' : 'RECALCULAR_ISR', entidad: 'CalculoISR', entidad_id: id, detalles: json({ version, request_key: requestKey || null, ruleset: rules.version, engine: v3Input ? 'ISR-V3.0' : 'ISR-LEGACY', calculation_revision: v3Input ? ISR_V3_CALCULATION_REVISION : null, scope: v3Input ? 'ISR_ENAJENACION_ADQUISICION_IVA' : legacyResult!.scope, provisionalFederalISR: legacyResult?.provisionalFederalISR || null, criteria_reference: legacyInput?.criteria?.referenceCode || null, criteria_version: legacyInput?.criteria?.version || null, adjustment_method: legacyInput?.criteria?.resolvedAdjustmentMethod || null, tariff_selection: legacyInput?.criteria?.tariffSelection || 'AUTO', tariff_authorized_by: legacyInput?.criteria?.authorizedBy || null }) } });
+      await tx.auditLog.create({ data: { organization_id: user.organizationId, user_id: user.id, accion: version === 1 ? 'GENERAR_CALCULO_ISR' : 'RECALCULAR_ISR', entidad: 'CalculoISR', entidad_id: id, detalles: json({ version, request_key: requestKey || null, ruleset: rules.version, engine: v3Input ? 'ISR-V3.0' : 'ISR-LEGACY', calculation_revision: v3Input ? ISR_V3_CALCULATION_REVISION : null, scope: v3Input ? acquisitionOnly ? 'SOLO_ADQUISICION' : 'ISR_ENAJENACION_ADQUISICION_IVA' : legacyResult!.scope, calculation_mode: v3Input?.calculationMode || null, provisionalFederalISR: legacyResult?.provisionalFederalISR || null, criteria_reference: legacyInput?.criteria?.referenceCode || null, criteria_version: legacyInput?.criteria?.version || null, adjustment_method: legacyInput?.criteria?.resolvedAdjustmentMethod || null, tariff_selection: legacyInput?.criteria?.tariffSelection || 'AUTO', tariff_authorized_by: legacyInput?.criteria?.authorizedBy || null }) } });
       return created;
     });
   }
@@ -594,6 +616,7 @@ export class ISRService {
     if (existing) return { data: existing.documento, idempotent: true };
     const latest = current.versiones[0];
     if (!latest || current.ultima_version < 1 || current.datos_modificados) throw new ISRValidationError('ISR_PDF_CALCULATION_REQUIRED', 'Calcula la versión vigente antes de generar el PDF.', undefined, 409);
+    if (current.estado === 'REQUIERE_REVISION') throw new ISRValidationError('ISR_PDF_CALCULATION_PENDING', 'La versión aún requiere revisión y no puede emitirse como una determinación final.', undefined, 409);
     if (options.expectedVersion !== undefined && options.expectedVersion !== current.ultima_version) throw new ISRValidationError('ISR_STALE_VERSION', 'El cálculo cambió en otra sesión. Recarga antes de generar el PDF.', undefined, 409);
     const links = await this.db.catalogoArtefactoDestino.findMany({
       where: { organization_id: user.organizationId, destino: 'CALCULO_ISR_MEMORIA', activo: true, artefacto: { activo: true, versiones: { some: { activa: true, storage_key: { not: null } } } } },
@@ -614,6 +637,7 @@ export class ISRService {
     const input = v3Input ? null : safeInput(rawInput);
     const result = latest.result as unknown as ReturnType<typeof calculateISR> | ISRV3Result;
     const v3Result = v3Input && (result as ISRV3Result).schemaVersion === 3 ? result as ISRV3Result : null;
+    const acquisitionOnly = v3Result?.calculationMode === 'SOLO_ADQUISICION';
     const sumKnown = (items: Array<string | null | undefined>) => items.some((item) => item === null || item === undefined)
       ? 'Pendiente de información' : items.reduce<Prisma.Decimal>((sum, item) => sum.plus(item!), new Prisma.Decimal(0)).toDecimalPlaces(2).toFixed(2);
     const sumAmounts = (items: ISRV3Result['saleISR']) => !items.length || items.every((item) => item.status === 'NO_APLICA') ? 'No aplica' : sumKnown(items.map((item) => item.amount));
@@ -624,24 +648,26 @@ export class ISRService {
         'isr.version': current.ultima_version,
         'isr.fecha_generacion': generatedAt.toISOString().slice(0, 10),
         'isr.ejercicio': current.ejercicio,
-        'isr.tipo_operacion': current.tipo_operacion,
-        'isr.valor_enajenacion': moneyString(v3Input?.values.operation ?? input?.salePrice),
-        'isr.costo_comprobado': moneyString(v3Result
+        'isr.tipo_operacion': acquisitionOnly ? 'SOLO_ADQUISICION' : current.tipo_operacion,
+        'isr.modalidad': v3Result?.calculationMode || '',
+        'isr.valor_operacion': moneyString(v3Input?.values.operation ?? input?.salePrice),
+        'isr.valor_enajenacion': acquisitionOnly ? 'No aplica' : moneyString(v3Input?.values.operation ?? input?.salePrice),
+        'isr.costo_comprobado': acquisitionOnly ? 'No aplica' : moneyString(v3Result
           ? sumKnown(v3Result.saleISR.map((item) => item.acquisitionWorksheet?.updatedCost))
           : input?.deductions.find((item) => item.treatment === 'COSTO_ADQUISICION_ACTUALIZADO')?.updatedAmount || ''),
-        'isr.costo_minimo': v3Result ? sumKnown(v3Result.saleISR.map((item) => item.acquisitionWorksheet?.minimumCost)) : '',
-        'isr.costo_aplicado': v3Result ? sumKnown(v3Result.saleISR.map((item) => item.acquisitionWorksheet?.appliedCost)) : '',
-        'isr.ganancia_fiscal': v3Result ? sumKnown(v3Result.saleISR.map((item) => item.taxableBase)) : '',
-        'isr.pago_entidad_federativa': v3Result ? sumKnown(v3Result.saleISR.map((item) => item.distribution?.statePayment)) : '',
-        'isr.remanente_federal': v3Result ? sumKnown(v3Result.saleISR.map((item) => item.distribution?.federalRemainder)) : '',
-        'isr.hoja_trabajo': v3Result ? v3Result.saleISR.map((item) => ({ persona: item.partyName, adquisicion: item.acquisitionWorksheet, trazas: item.traces, distribucion: item.distribution })) : '',
-        'isr.resultado': moneyString(v3Result ? sumAmounts(v3Result.saleISR) : (result as any).provisionalFederalISR ?? (result as any).taxDue ?? ''),
+        'isr.costo_minimo': acquisitionOnly ? 'No aplica' : v3Result ? sumKnown(v3Result.saleISR.map((item) => item.acquisitionWorksheet?.minimumCost)) : '',
+        'isr.costo_aplicado': acquisitionOnly ? 'No aplica' : v3Result ? sumKnown(v3Result.saleISR.map((item) => item.acquisitionWorksheet?.appliedCost)) : '',
+        'isr.ganancia_fiscal': acquisitionOnly ? 'No aplica' : v3Result ? sumKnown(v3Result.saleISR.map((item) => item.taxableBase)) : '',
+        'isr.pago_entidad_federativa': acquisitionOnly ? 'No aplica' : v3Result ? sumKnown(v3Result.saleISR.map((item) => item.distribution?.statePayment)) : '',
+        'isr.remanente_federal': acquisitionOnly ? 'No aplica' : v3Result ? sumKnown(v3Result.saleISR.map((item) => item.distribution?.federalRemainder)) : '',
+        'isr.hoja_trabajo': v3Result ? (acquisitionOnly ? v3Result.acquisitionISR : v3Result.saleISR).map((item) => ({ persona: item.partyName, adquisicion: item.acquisitionWorksheet, trazas: item.traces, distribucion: item.distribution })) : '',
+        'isr.resultado': moneyString(v3Result ? sumAmounts(acquisitionOnly ? v3Result.acquisitionISR : v3Result.saleISR) : (result as any).provisionalFederalISR ?? (result as any).taxDue ?? ''),
         'isr.isr_enajenacion': v3Result ? sumAmounts(v3Result.saleISR) : moneyString((result as any).provisionalFederalISR ?? ''),
         'isr.isr_adquisicion': v3Result ? sumAmounts(v3Result.acquisitionISR) : '',
         'isr.iva': v3Result ? moneyString(v3Result.iva.amount) : '',
         'isr.motor_version': v3Result?.engineVersion || 'ISR-LEGACY',
         'isr.reglas_version': v3Result?.ruleVersion || (result as any).ruleSet?.version || (result as any).ruleSetVersion || '',
-        'isr.datos_entrada': v3Input || input,
+        'isr.datos_entrada': v3Input ? effectiveISRV3Input(v3Input) : input,
         'isr.desglose': (result as any).breakdown || result,
         'formato.fuente': formatSource,
       }, selected.mapeo_datos_json);

@@ -1,9 +1,13 @@
 import { Prisma } from '@prisma/client';
+import { createHash } from 'node:crypto';
 import type { ISRRateBracket, ISRRuleSetSnapshot } from './isrTaxEngine';
 import { fullFiscalYears, updateISRAcquisition, type ISRAcquisitionHistorical } from './isrAcquisitionUpdate';
 
 const Decimal = Prisma.Decimal;
-export const ISR_V3_CALCULATION_REVISION = '2026-12-01.1';
+export const ISR_V3_CALCULATION_REVISION = '2026-12-01.3';
+export const ISR_CALCULATION_MODES = ['SOLO_TERRENO', 'MISMA_FECHA', 'DIFERENTE_FECHA', 'EXCEDENTE_TERRENO', 'SOLO_ADQUISICION'] as const;
+export type ISRCalculationMode = typeof ISR_CALCULATION_MODES[number];
+export const ISR_ACQUISITION_SCENARIOS = ['DIFERENCIA_AVALUO', 'DONACION', 'HERENCIA_LEGADO', 'PRESCRIPCION', 'OTRO'] as const;
 
 export type ISRV3LegalStatus =
   | 'GRAVADO'
@@ -60,10 +64,27 @@ export type ISRV3Party = {
     requiredDocumentsVerified: boolean;
     noExemptionInPriorThreeYearsVerified: boolean;
   };
+  agrarianExemption?: {
+    status: 'POR_REVISAR' | 'ACREDITADA' | 'NO_ACREDITADA';
+    category: '' | 'DERECHOS_PARCELARIOS' | 'PARCELA_DOMINIO_PLENO' | 'DERECHOS_COMUNEROS';
+    titleDocumentId: string;
+    transferDocumentId: string;
+    titleAndStatusVerified: boolean;
+    firstTransferVerified: boolean;
+    beforeNotaryVerified: boolean;
+    agrarianRequirementsVerified: boolean;
+    reviewedOperationDate?: string;
+    reviewedPartyKey?: string;
+  };
+  excessAllocation?: { updatedCost: string; deductions: string; verified: boolean };
+  updateMethodConfirmation?: { method: 'INPC' | 'FACTORES'; comparisonKey: string };
 };
 
 export type ISRV3Input = {
   schemaVersion: 3;
+  calculationMode?: ISRCalculationMode;
+  acquisitionScenario?: typeof ISR_ACQUISITION_SCENARIOS[number];
+  landExcess?: { terrainArea: string; residentialFootprint: string; saleAmount: string; supportDocumentId?: string; verified: boolean };
   taxYear: number;
   operationDate: string;
   act: { id?: string; name: string; fiscalClassification: 'COMPRAVENTA' | 'PERMUTA' | 'DACION_PAGO' | 'ADJUDICACION' | 'DONACION' | 'FIDEICOMISO' | 'APORTACION' | 'OTRO'; otherDescription?: string };
@@ -137,7 +158,14 @@ export type ISRV3PartyResult = {
   reason: string;
   missing: string[];
   traces: ISRV3Trace[];
+  foreignComparison?: { grossTax: string; gainTax: string; difference: string };
   acquisitionWorksheet?: { updatedCost: string; minimumCost: string; appliedCost: string; appliedDeductions: string; taxableRatio: string };
+  methodComparison?: {
+    comparisonKey: string;
+    recommended: 'INPC' | 'FACTORES' | null;
+    selected: 'INPC' | 'FACTORES' | null;
+    alternatives: Array<{ method: 'INPC' | 'FACTORES'; amount: string | null; taxableBase: string | null; missing: string[] }>;
+  };
   distribution?: { status: 'DETERMINADO' | 'PENDIENTE_INFORMACION' | 'NO_APLICA'; statePayment: string | null; federalRemainder: string | null; reason: string; traces: ISRV3Trace[] };
 };
 
@@ -146,6 +174,8 @@ export type ISRV3Result = {
   engineVersion: 'ISR-V3.0';
   calculationRevision?: string;
   ruleVersion: string;
+  calculationMode?: ISRCalculationMode;
+  landExcess?: { terrainArea: string; residentialFootprint: string; residentialLimit: string; excessArea: string };
   currency: 'MXN';
   saleISR: ISRV3PartyResult[];
   acquisitionISR: ISRV3PartyResult[];
@@ -180,6 +210,45 @@ const percent = (value: string, label: string) => {
 
 const rounded = (value: Prisma.Decimal) => value.toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 const serialized = (value: Prisma.Decimal) => rounded(value).toFixed(2);
+
+/** Modes select a calculation path; hidden drafts still persist verbatim. */
+export function effectiveISRV3Input(input: ISRV3Input): ISRV3Input {
+  switch (input.calculationMode) {
+    case 'SOLO_TERRENO':
+      return {
+        ...input, property: { ...input.property, type: 'TERRENO', sameAcquisitionDate: true },
+        values: { ...input.values, landSale: input.values.operation, constructionSale: '0' },
+        deductions: input.deductions.filter(item => item.component !== 'CONSTRUCCION'),
+        parties: input.parties.map(party => party.role !== 'ENAJENANTE' ? party : {
+          ...party, homeExemption: undefined,
+          acquisitionLayers: party.acquisitionLayers?.filter(layer => layer.component !== 'CONSTRUCCION').map(layer => ({
+            ...layer, adjustedConstructionCost: '0',
+            historical: layer.historical && { ...layer.historical, separation: 'EXPLICIT', construction: '0', total: undefined },
+          })),
+        }),
+      };
+    case 'MISMA_FECHA':
+    case 'DIFERENTE_FECHA':
+      return { ...input, property: { ...input.property, type: input.property.type === 'TERRENO' ? 'TERRENO_CONSTRUCCION' : input.property.type, sameAcquisitionDate: input.calculationMode === 'MISMA_FECHA' } };
+    case 'EXCEDENTE_TERRENO':
+      return { ...input, property: { ...input.property, type: 'CASA_HABITACION' } };
+    case 'SOLO_ADQUISICION':
+      return { ...input, values: { ...input.values, landSale: '', constructionSale: '', cadastral: '' }, parties: input.parties.filter(party => party.role !== 'ENAJENANTE'), deductions: [], calculateIVA: false };
+    default:
+      return input;
+  }
+}
+
+function excessArea(input: ISRV3Input): ISRV3Result['landExcess'] {
+  if (input.calculationMode !== 'EXCEDENTE_TERRENO') return undefined;
+  const { terrainArea, residentialFootprint } = input.landExcess || {};
+  if (!terrainArea || !residentialFootprint) return undefined;
+  const terrain = money(terrainArea, 'superficie del terreno');
+  const footprint = money(residentialFootprint, 'área cubierta habitacional');
+  if (terrain.lte(0) || footprint.lte(0) || footprint.gt(terrain)) return undefined;
+  const limit = footprint.times(3);
+  return { terrainArea: terrain.toFixed(), residentialFootprint: footprint.toFixed(), residentialLimit: limit.toFixed(), excessArea: Decimal.max(0, terrain.minus(limit)).toFixed() };
+}
 
 const trace = (
   parameter: Pick<ISRV3RuleParameter, 'ruleId' | 'legalReference' | 'ruleVersion'>,
@@ -276,6 +345,7 @@ const calculateDifferentDates = (input: ISRV3Input, rules: ISRV3RuleSnapshot, pa
   const land = layers.filter(item => item.component === 'TERRENO');
   const building = layers.filter(item => item.component === 'CONSTRUCCION');
   if (layers.length !== 2 || land.length !== 1 || building.length !== 1) return pending(party, route, ['identifica una adquisición de terreno y una de construcción; no se aplica a toda la ganancia la fecha más antigua']);
+  if (input.calculationMode === 'DIFERENTE_FECHA' && land[0].fiscalDate && land[0].fiscalDate === building[0].fiscalDate) return pending(party, route, ['confirma fechas distintas o selecciona la modalidad de misma fecha']);
   if (party.homeExemption?.requested) return pending(party, route, ['distribución documentada de la exención por componente con fechas distintas']);
   const landCost = acquisitionCost({ ...party, acquisitionLayers: land }, input.operationDate, rules, true);
   const buildingCost = acquisitionCost({ ...party, acquisitionLayers: building }, input.operationDate, rules, false);
@@ -341,11 +411,34 @@ const calculateSale = (input: ISRV3Input, rules: ISRV3RuleSnapshot, party: ISRV3
 
   const share = percent(party.percentage, `porcentaje de ${party.name}`).div(100);
   const gross = money(input.values.operation, 'valor de operación').times(share);
+  const agrarian = party.agrarianExemption;
+  if (agrarian && agrarian.status !== 'NO_ACREDITADA') {
+    const route = 'EXENCION_PRIMERA_TRANSMISION_AGRARIA';
+    const partyKey = JSON.stringify([party.id, party.sourceComparecienteId || '', party.name, party.rfc || '', party.percentage]);
+    const missing = [
+      agrarian.status !== 'ACREDITADA' && 'conclusión de la revisión de primera transmisión agraria',
+      agrarian.status === 'ACREDITADA' && (agrarian.reviewedOperationDate !== input.operationDate || agrarian.reviewedPartyKey !== partyKey) && 'reconfirmar la exención para el enajenante, participación y fecha actuales',
+      !['DERECHOS_PARCELARIOS', 'PARCELA_DOMINIO_PLENO', 'DERECHOS_COMUNEROS'].includes(agrarian.category) && 'derechos o parcela comprendidos en el artículo 93, fracción XXVIII',
+      party.fiscalResidence !== 'MEXICO' && 'criterio fiscal verificado para un enajenante residente en el extranjero',
+      (party.homeExemption?.requested || input.calculationMode === 'EXCEDENTE_TERRENO') && 'una sola ruta de exención aplicable al ingreso; no se acumula con casa habitación',
+      (agrarian.titleAndStatusVerified !== true || !String(agrarian.titleDocumentId || '').trim()) && 'certificado o título que acredita titularidad y calidad de ejidatario o comunero',
+      agrarian.firstTransferVerified !== true && 'primera transmisión por ese titular',
+      (agrarian.beforeNotaryVerified !== true || !String(agrarian.transferDocumentId || '').trim()) && 'instrumento de transmisión ante fedatario público',
+      agrarian.agrarianRequirementsVerified !== true && 'procedencia conforme a la legislación agraria',
+    ].filter(Boolean) as string[];
+    if (missing.length) return pending(party, route, missing);
+    return { partyId: party.id, partyName: party.name, status: 'EXENTO', amount: '0.00', taxableBase: '0.00', exemptAmount: serialized(gross), route,
+      reason: 'Primera transmisión agraria con requisitos y soportes confirmados. Esta exención corresponde sólo al ISR de enajenación de este titular.', missing: [],
+      traces: [trace({ ruleId: 'LISR93_XXVIII_FIRST_TRANSFER', legalReference: 'LISR artículo 93, fracción XXVIII; https://wwwmat.sat.gob.mx/articulo/15199/articulo-93', ruleVersion: ISR_V3_CALCULATION_REVISION },
+        { categoria: agrarian.category, certificadoTitulo: agrarian.titleDocumentId, instrumentoTransmision: agrarian.transferDocumentId, ingreso: serialized(gross) },
+        'exención del ingreso individual acreditado, sin acumular otra exención', gross, 'Primera transmisión por titular acreditado, formalizada ante fedatario conforme a la legislación agraria.')],
+      distribution: { status: 'NO_APLICA', statePayment: '0.00', federalRemainder: '0.00', reason: 'No hay ganancia gravada para distribuir en esta ruta exenta.', traces: [] } };
+  }
   // LISR 160: the gross-income route has no deductions. Missing acquisition
   // evidence must not accidentally turn it into a gain-based calculation.
-  if (party.fiscalResidence === 'EXTRANJERO' && !party.foreignGainOption?.requested) {
+  if (party.fiscalResidence === 'EXTRANJERO' && party.foreignGainOption?.requested !== true) {
     if (!rules.foreignGrossRate) return pending(party, 'EXTRANJERO_INGRESO_BRUTO', ['tasa vigente verificada de LISR 160']);
-    const rate = new Decimal(rules.foreignGrossRate.value);
+    const rate = percent(rules.foreignGrossRate.value, 'tasa de ingreso bruto LISR 160');
     const tax = gross.times(rate.div(100));
     return {
       partyId: party.id, partyName: party.name, status: 'GRAVADO', amount: serialized(tax), taxableBase: serialized(gross), exemptAmount: '0.00',
@@ -353,14 +446,18 @@ const calculateSale = (input: ISRV3Input, rules: ISRV3RuleSnapshot, party: ISRV3
       traces: [trace(rules.foreignGrossRate, { ingresoBruto: serialized(gross), tasa: rate.toFixed() }, 'ingresoBruto × tasa / 100', tax, 'Ruta sobre ingreso bruto para residente en el extranjero.')],
     };
   }
-  if (party.fiscalResidence === 'EXTRANJERO' && !party.foreignGainOption?.requirementsVerified) {
+  if (party.fiscalResidence === 'EXTRANJERO' && party.foreignGainOption?.requirementsVerified !== true) {
     return pending(party, 'EXTRANJERO_OPCION_GANANCIA', ['requisitos verificados para opción sobre ganancia']);
   }
-  if (party.fiscalResidence === 'EXTRANJERO' && !party.foreignGainOption?.source.trim()) return pending(party, 'EXTRANJERO_OPCION_GANANCIA', ['fuente de verificación de la opción sobre ganancia']);
+  if (party.fiscalResidence === 'EXTRANJERO' && (typeof party.foreignGainOption?.source !== 'string' || !party.foreignGainOption.source.trim())) return pending(party, 'EXTRANJERO_OPCION_GANANCIA', ['fuente de verificación de la opción sobre ganancia']);
   if (party.fiscalResidence === 'EXTRANJERO' && !rules.foreignGainRate) return pending(party, 'EXTRANJERO_OPCION_GANANCIA', ['tasa máxima vigente verificada de LISR 152 para LISR 160']);
   if (party.fiscalResidence === 'MEXICO' && !input.property.sameAcquisitionDate && input.property.type !== 'TERRENO') return calculateDifferentDates(input, rules, party);
   let exempt = new Decimal(0);
+  let excessIncome = new Decimal(0);
   const exemptionTraces: ISRV3Trace[] = [];
+  if (input.calculationMode === 'EXCEDENTE_TERRENO' && !party.homeExemption?.requested) {
+    return pending(party, 'EXCEDENTE_TERRENO', ['solicitud expresa y verificación de la exención habitacional; de otro modo selecciona enajenación sin exención']);
+  }
   if (party.homeExemption?.requested) {
     const home = party.homeExemption;
     const missing = [
@@ -372,9 +469,24 @@ const calculateSale = (input: ISRV3Input, rules: ISRV3RuleSnapshot, party: ISRV3
       !rules.homeExemptionLimitPesos && 'límite UDI vigente convertido a pesos',
     ].filter(Boolean) as string[];
     if (missing.length) return pending(party, 'EXENCION_CASA_HABITACION', missing);
+    if (input.calculationMode === 'EXCEDENTE_TERRENO') {
+      const area = excessArea(input);
+      const support = input.landExcess;
+      if (!area || support?.verified !== true || !support.supportDocumentId?.trim()) return pending(party, 'EXCEDENTE_TERRENO', ['superficies válidas y documento de la valoración confirmados']);
+      if (new Decimal(area.excessArea).gt(0)) {
+        const saleAmount = money(support.saleAmount, 'valor de enajenación del excedente');
+        if (saleAmount.lte(0) || saleAmount.gt(money(input.values.landSale, 'precio terreno'))) return pending(party, 'EXCEDENTE_TERRENO', ['valor documentado del excedente positivo y no mayor al precio del terreno']);
+        excessIncome = saleAmount.times(share);
+      }
+      exemptionTraces.push(trace({ ruleId: 'RLISR154_TERRAIN_LIMIT', legalReference: 'RLISR artículo 154', ruleVersion: ISR_V3_CALCULATION_REVISION },
+        { ...area, soporte: support.supportDocumentId, ingresoExcedente: serialized(excessIncome) },
+        'máx(0, superficie del terreno − área cubierta habitacional × 3)', area.excessArea,
+        'El área excedente no fija por sí sola el valor. Sólo se utiliza el precio documentado que corresponde al excedente.'));
+    }
     const limit = new Decimal(rules.homeExemptionLimitPesos!.value).times(share);
-    exempt = Decimal.min(gross, limit);
-    exemptionTraces.push(trace(rules.homeExemptionLimitPesos!, { ingreso: serialized(gross), limiteParticipacion: serialized(limit) }, 'min(ingreso, límite × participación)', exempt, 'Exención de casa habitación limitada por participación y parámetro UDI vigente.'));
+    const eligible = gross.minus(excessIncome);
+    exempt = Decimal.min(eligible, limit);
+    exemptionTraces.push(trace(rules.homeExemptionLimitPesos!, { ingresoHabitacionalElegible: serialized(eligible), limiteParticipacion: serialized(limit) }, 'min(ingreso habitacional elegible, límite × participación)', exempt, 'Exención de casa habitación limitada por participación y parámetro UDI vigente.'));
   }
 
   if (exempt.eq(gross)) return {
@@ -395,22 +507,47 @@ const calculateSale = (input: ISRV3Input, rules: ISRV3RuleSnapshot, party: ISRV3
   const minimumCost = gross.times(percent(rules.minimumAcquisitionPercent.value, 'porcentaje de costo mínimo').div(100));
   const deductibleCost = Decimal.max(costs.total, minimumCost);
   const taxableRatio = gross.eq(0) ? new Decimal(0) : taxableIncome.div(gross);
-  const gain = taxableIncome.minus(deductibleCost.times(taxableRatio)).minus(partyDeductions.times(taxableRatio));
-  const costTraces = [...costs.traces, trace(rules.minimumAcquisitionPercent, { costoActualizado: serialized(costs.total), costoMinimo: serialized(minimumCost), proporcionGravada: taxableRatio.toFixed(10) }, 'max(costo actualizado, ingreso × mínimo fiscal) × proporción gravada', deductibleCost.times(taxableRatio), 'Costo mínimo fiscal y proporción de deducciones cuando existe ingreso parcialmente exento.')];
-  const acquisitionWorksheet = { updatedCost: serialized(costs.total), minimumCost: serialized(minimumCost), appliedCost: serialized(deductibleCost.times(taxableRatio)), appliedDeductions: serialized(partyDeductions.times(taxableRatio)), taxableRatio: taxableRatio.toFixed(10) };
+  let appliedCost = deductibleCost.times(taxableRatio);
+  let appliedDeductions = partyDeductions.times(taxableRatio);
+  const costTraces = [...costs.traces];
+  if (excessIncome.gt(0)) {
+    const allocation = party.excessAllocation;
+    if (allocation?.verified !== true || !String(allocation.updatedCost ?? '').trim() || !String(allocation.deductions ?? '').trim()) return pending(party, 'EXCEDENTE_TERRENO', ['costos actualizados y deducciones propios atribuibles al excedente, documentados por enajenante (cero explícito cuando corresponda)']);
+    if (costs.total.lt(minimumCost)) return pending(party, 'EXCEDENTE_TERRENO', ['criterio verificado para asignar el costo mínimo legal entre excedente y porción habitacional']);
+    const excessCost = money(allocation.updatedCost, 'costo actualizado atribuido al excedente');
+    const excessDeductions = money(allocation.deductions, 'deducciones atribuidas al excedente');
+    if (excessCost.gt(costs.total) || excessDeductions.gt(partyDeductions)) return pending(party, 'EXCEDENTE_TERRENO', ['conciliación de costos y deducciones del excedente con los totales individuales']);
+    const homeGross = gross.minus(excessIncome);
+    if (homeGross.lte(0)) return pending(party, 'EXCEDENTE_TERRENO', ['valor positivo de la porción habitacional, separado del excedente']);
+    const homeRatio = homeGross.minus(exempt).div(homeGross);
+    appliedCost = excessCost.plus(costs.total.minus(excessCost).times(homeRatio));
+    appliedDeductions = excessDeductions.plus(partyDeductions.minus(excessDeductions).times(homeRatio));
+    costTraces.push(trace(rules.minimumAcquisitionPercent, { costoReal: serialized(costs.total), costoMinimo: serialized(minimumCost), costoExcedente: serialized(excessCost), deduccionesExcedente: serialized(excessDeductions), proporcionHabitacionalGravada: homeRatio.toFixed(10) },
+      'costo del excedente + costo habitacional × proporción gravada de la parte habitacional', appliedCost, 'Se respeta la distribución documentada; no se asigna costo ni deducciones por metros cuadrados.'));
+  } else {
+    costTraces.push(trace(rules.minimumAcquisitionPercent, { costoActualizado: serialized(costs.total), costoMinimo: serialized(minimumCost), proporcionGravada: taxableRatio.toFixed(10) }, 'max(costo actualizado, ingreso × mínimo fiscal) × proporción gravada', appliedCost, 'Costo mínimo fiscal y proporción de deducciones cuando existe ingreso parcialmente exento.'));
+  }
+  const gain = taxableIncome.minus(appliedCost).minus(appliedDeductions);
+  const acquisitionWorksheet = { updatedCost: serialized(costs.total), minimumCost: serialized(minimumCost), appliedCost: serialized(appliedCost), appliedDeductions: serialized(appliedDeductions), taxableRatio: taxableRatio.toFixed(10) };
   const ruleParameter = {
     ruleId: rules.saleRuleSet.key,
     legalReference: rules.saleRuleSet.normativeSource,
     ruleVersion: rules.saleRuleSet.version,
+  };
+  const foreignComparison = (gainTax: Prisma.Decimal): NonNullable<ISRV3PartyResult['foreignComparison']> | undefined => {
+    if (party.fiscalResidence !== 'EXTRANJERO' || !rules.foreignGrossRate) return;
+    const grossTax = serialized(gross.times(percent(rules.foreignGrossRate.value, 'tasa de ingreso bruto LISR 160').div(100)));
+    return { grossTax, gainTax: serialized(gainTax), difference: serialized(new Decimal(grossTax).minus(serialized(gainTax))) };
   };
   if (gain.lte(0)) {
     return {
       partyId: party.id, partyName: party.name, status: exempt.eq(gross) ? 'EXENTO' : 'NO_GENERADO', amount: '0.00',
       taxableBase: serialized(Decimal.max(new Decimal(0), gain)), exemptAmount: serialized(exempt), route: party.fiscalResidence === 'EXTRANJERO' ? 'EXTRANJERO_OPCION_GANANCIA' : 'PF_MEXICO',
       reason: exempt.eq(gross) ? 'Ingreso totalmente exento.' : 'La operación no determina ganancia gravable; el resultado no generado se conserva como cero.', missing: [],
-      traces: [...exemptionTraces, ...costTraces, trace(ruleParameter, { ingresoGravable: serialized(taxableIncome), costo: serialized(deductibleCost.times(taxableRatio)), deducciones: serialized(partyDeductions.times(taxableRatio)) }, 'ingresoGravable − costo − deducciones', '0.00', 'No existe ganancia positiva sobre la cual aplicar la tarifa.')],
+      traces: [...exemptionTraces, ...costTraces, trace(ruleParameter, { ingresoGravable: serialized(taxableIncome), costo: serialized(appliedCost), deducciones: serialized(appliedDeductions) }, 'ingresoGravable − costo − deducciones', '0.00', 'No existe ganancia positiva sobre la cual aplicar la tarifa.')],
       distribution: distribution(party, new Decimal(0), new Decimal(0), rules),
       acquisitionWorksheet,
+      foreignComparison: foreignComparison(new Decimal(0)),
     };
   }
   const earliest = costs.earliest!;
@@ -431,6 +568,38 @@ const calculateSale = (input: ISRV3Input, rules: ISRV3RuleSnapshot, party: ISRV3
       : trace(ruleParameter, { ganancia: serialized(gain), anos: String(years), baseAnual: annualBase.toFixed(8), limiteInferior: bracket!.lower, limiteSuperior: bracket!.upper || 'Sin límite superior', cuotaFija: bracket!.fixedFee, porcentaje: bracket!.percentage }, 'tarifa(ganancia / años) × años', tax, 'Cálculo determinístico individual por enajenante y sus capas de adquisición.')],
     distribution: distribution(party, tax, gain, rules),
     acquisitionWorksheet,
+    foreignComparison: foreignComparison(tax),
+  };
+};
+
+const calculateSaleWithMethodChoice = (input: ISRV3Input, rules: ISRV3RuleSnapshot, party: ISRV3Party): ISRV3PartyResult => {
+  if (party.agrarianExemption && party.agrarianExemption.status !== 'NO_ACREDITADA') return calculateSale(input, rules, party);
+  const layers = party.acquisitionLayers || [];
+  if (!layers.some(layer => layer.historical?.method === 'AUTO')) return calculateSale(input, rules, party);
+  // Routes without adjusted costs do not need an artificial comparison.
+  if (party.subjectType !== 'PF' || party.fiscalResidence === 'POR_DETERMINAR' || (party.fiscalResidence === 'EXTRANJERO' && party.foreignGainOption?.requested !== true)) return calculateSale(input, rules, party);
+  const methods = ['INPC', 'FACTORES'] as const;
+  const determinations = methods.map(method => calculateSale(input, rules, {
+    ...party,
+    acquisitionLayers: layers.map(layer => ({ ...layer, historical: layer.historical && { ...layer.historical, method } })),
+  }));
+  if (determinations.every(item => item.status === 'EXENTO' || item.status === 'NO_APLICA')) return determinations[0];
+  // Do not compare alternatives if some layers have been pinned to a single
+  // method or captured as already updated. They are not equivalent inputs.
+  if (layers.some(layer => layer.historical?.method !== 'AUTO')) return pending(party, 'METODO_ACTUALIZACION_INCOMPATIBLE', ['selecciona el mismo método para las adquisiciones históricas o activa Mejor opción en todas sin mezclar costos ya actualizados']);
+  const alternatives = determinations.map((result, index) => ({ method: methods[index], amount: result.amount, taxableBase: result.taxableBase, missing: result.missing }));
+  const comparisonKey = createHash('sha256').update(JSON.stringify({ date: input.operationDate, rules: rules.saleRuleSet.version, determinations })).digest('hex');
+  const complete = alternatives.every(item => item.amount !== null && !item.missing.length);
+  const recommended: typeof methods[number] | null = complete ? new Decimal(alternatives[0].amount!).lte(alternatives[1].amount!) ? 'INPC' : 'FACTORES' : null;
+  const selected = complete && party.updateMethodConfirmation?.comparisonKey === comparisonKey && methods.includes(party.updateMethodConfirmation.method)
+    ? party.updateMethodConfirmation.method : null;
+  const methodComparison = { comparisonKey, recommended, selected, alternatives };
+  if (selected) return { ...determinations[methods.indexOf(selected)], methodComparison };
+  return {
+    ...pending(party, 'METODO_ACTUALIZACION_POR_CONFIRMAR', complete
+      ? ['confirma una de las dos determinaciones completas de actualización']
+      : ['no están disponibles las dos determinaciones completas; comprueba las fuentes o selecciona explícitamente el método disponible']),
+    methodComparison,
   };
 };
 
@@ -439,8 +608,12 @@ const calculateAcquisition = (input: ISRV3Input, rules: ISRV3RuleSnapshot, party
   if (party.fiscalResidence === 'EXTRANJERO' && party.subjectType !== 'PF') return pending(party, 'ADQUISICION_EXTRANJERO_SUJETO', ['tratamiento verificado del adquirente persona moral residente en el extranjero']);
   if (party.subjectType === 'PM_TITULO_II') return noAplica(party, 'ADQUISICION_PM_TITULO_II', 'RLISR 217 no se aplica indiscriminadamente a personas morales del Título II.');
   if (!['PF', 'PM_TITULO_III'].includes(party.subjectType)) return pending(party, 'ADQUISICION_SUJETO', [`clasificación fiscal de ${party.name}`]);
+  if (input.calculationMode === 'SOLO_ADQUISICION' && !input.acquisitionScenario) return pending(party, 'ISR_ADQUISICION_SUPUESTO', ['supuesto fiscal por el que adquiere']);
+  if (input.act.fiscalClassification === 'DONACION' || input.calculationMode === 'SOLO_ADQUISICION' && input.acquisitionScenario !== 'DIFERENCIA_AVALUO') {
+    return pending(party, 'ISR_ADQUISICION_SUPUESTO_ESPECIAL', ['tratamiento verificado del supuesto especial de adquisición; no se aplica la rama de diferencia de avalúo']);
+  }
   if (party.acquisitionExemption?.applies) {
-    if (!party.acquisitionExemption.verified) return pending(party, 'ADQUISICION_EXCEPCION', ['verificación de la excepción legal']);
+    if (party.acquisitionExemption.verified !== true || !party.acquisitionExemption.legalReference?.trim()) return pending(party, 'ADQUISICION_EXCEPCION', ['verificación y fundamento de la excepción legal']);
     return { partyId: party.id, partyName: party.name, status: 'NO_GENERADO', amount: '0.00', taxableBase: '0.00', exemptAmount: '0.00', route: 'ADQUISICION_EXCEPCION', reason: party.acquisitionExemption.legalReference, missing: [], traces: [] };
   }
   const foreign = party.fiscalResidence === 'EXTRANJERO';
@@ -498,6 +671,10 @@ export function calculateISRV3(input: ISRV3Input, rules: ISRV3RuleSnapshot): ISR
   if (rules.engineVersion !== 'ISR-V3.0') throw new Error('La versión normativa no corresponde al motor ISR v3.');
   if (!['TERRENO', 'CASA_HABITACION', 'TERRENO_CONSTRUCCION', 'CONSTRUCCION_COMERCIAL', 'USO_MIXTO', 'OTRO'].includes(input.property.type)) throw new Error('Selecciona un tipo de inmueble válido.');
   if (!Array.isArray(input.parties) || !Array.isArray(input.deductions)) throw new Error('Las partes y deducciones deben tener un formato válido.');
+  if (input.calculationMode !== undefined && !ISR_CALCULATION_MODES.includes(input.calculationMode)) throw new Error('Selecciona una modalidad ISR válida.');
+  if (input.acquisitionScenario !== undefined && !ISR_ACQUISITION_SCENARIOS.includes(input.acquisitionScenario)) throw new Error('Selecciona un supuesto de adquisición válido.');
+  const acquisitionOnly = input.calculationMode === 'SOLO_ADQUISICION';
+  input = effectiveISRV3Input(input);
   if (new Set(input.parties.map((party) => party.id)).size !== input.parties.length || input.parties.some((party) => !party.id || !party.name?.trim())) throw new Error('Identifica cada parte sin duplicar su ID.');
   for (const party of input.parties) {
     if (!['ENAJENANTE', 'ADQUIRENTE'].includes(party.role) || !['PF', 'PM_TITULO_II', 'PM_TITULO_III', 'OTRO'].includes(party.subjectType) || !['MEXICO', 'EXTRANJERO', 'POR_DETERMINAR'].includes(party.fiscalResidence)) throw new Error('El carácter, sujeto y residencia fiscal deben ser válidos.');
@@ -512,9 +689,12 @@ export function calculateISRV3(input: ISRV3Input, rules: ISRV3RuleSnapshot): ISR
   if (!/^\d{4}-\d{2}-\d{2}$/.test(input.operationDate) || !Number.isFinite(operationDate.getTime()) || operationDate.toISOString().slice(0, 10) !== input.operationDate) throw new Error('La fecha fiscal de operación debe ser válida.');
   if (operationDate.getUTCFullYear() !== input.taxYear) throw new Error('La fecha fiscal debe pertenecer al ejercicio del cálculo.');
   const operationValue = money(input.values.operation, 'valor de operación');
-  if (operationValue.lte(0)) throw new Error('El valor de operación debe ser mayor que cero.');
-  const componentValue = money(input.values.landSale, 'valor de terreno').plus(money(input.values.constructionSale, 'valor de construcción'));
-  if (!componentValue.eq(operationValue)) throw new Error('La suma de terreno y construcción debe coincidir exactamente con el valor de operación.');
+  if (!acquisitionOnly && operationValue.lte(0)) throw new Error('El valor de operación debe ser mayor que cero.');
+  const allowUndividedPrice = input.calculationMode === 'MISMA_FECHA' && !input.calculateIVA && !input.values.landSale?.trim() && !input.values.constructionSale?.trim();
+  if (!acquisitionOnly && !allowUndividedPrice) {
+    const componentValue = money(input.values.landSale, 'valor de terreno').plus(money(input.values.constructionSale, 'valor de construcción'));
+    if (!componentValue.eq(operationValue)) throw new Error('La suma de terreno y construcción debe coincidir exactamente con el valor de operación.');
+  }
 
   const sellers = input.parties.filter((party) => party.role === 'ENAJENANTE');
   const buyers = input.parties.filter((party) => party.role === 'ADQUIRENTE');
@@ -523,18 +703,19 @@ export function calculateISRV3(input: ISRV3Input, rules: ISRV3RuleSnapshot): ISR
   if (sellers.length && !sellerTotal.eq(100)) throw new Error('Las participaciones de enajenantes deben sumar exactamente 100%.');
   if (buyers.length && !buyerTotal.eq(100)) throw new Error('Las participaciones de adquirentes deben sumar exactamente 100%.');
 
-  const saleISR = sellers.map((party) => calculateSale(input, rules, party));
+  const saleISR = sellers.map((party) => calculateSaleWithMethodChoice(input, rules, party));
   const acquisitionISR = buyers.map((party) => calculateAcquisition(input, rules, party));
   const iva = calculateIVA(input, rules);
   const missing = [...new Set([...saleISR.flatMap((item) => [...item.missing, ...(item.distribution?.status === 'PENDIENTE_INFORMACION' ? [item.distribution.reason] : [])]), ...acquisitionISR.flatMap((item) => item.missing), ...iva.missing])];
-  if (!sellers.length) missing.push('enajenantes de la operación');
+  if (!acquisitionOnly && !sellers.length) missing.push('enajenantes de la operación');
   if (!buyers.length) missing.push('adquirentes de la operación');
   const breakdown = [
     ...saleISR.map((item) => ({ key: `sale:${item.partyId}`, label: `ISR enajenación · ${item.partyName}`, operation: item.route, amount: item.amount ?? item.status, source: item.traces.map((entry) => entry.legalReference).join('; ') || item.reason })),
     ...acquisitionISR.map((item) => ({ key: `acquisition:${item.partyId}`, label: `ISR adquisición · ${item.partyName}`, operation: item.route, amount: item.amount ?? item.status, source: item.traces.map((entry) => entry.legalReference).join('; ') || item.reason })),
-    { key: 'iva', label: 'IVA', operation: iva.status, amount: iva.amount ?? iva.status, source: iva.traces.map((entry) => entry.legalReference).join('; ') || iva.reason },
+    ...(acquisitionOnly ? [] : [{ key: 'iva', label: 'IVA', operation: iva.status, amount: iva.amount ?? iva.status, source: iva.traces.map((entry) => entry.legalReference).join('; ') || iva.reason }]),
   ];
-  return { schemaVersion: 3, engineVersion: 'ISR-V3.0', calculationRevision: ISR_V3_CALCULATION_REVISION, ruleVersion: rules.saleRuleSet.version, currency: 'MXN', saleISR, acquisitionISR, iva, missing, breakdown };
+  const landExcess = excessArea(input);
+  return { schemaVersion: 3, engineVersion: 'ISR-V3.0', calculationRevision: ISR_V3_CALCULATION_REVISION, ruleVersion: rules.saleRuleSet.version, ...(input.calculationMode ? { calculationMode: input.calculationMode } : {}), ...(landExcess ? { landExcess } : {}), currency: 'MXN', saleISR, acquisitionISR, iva, missing, breakdown };
 }
 
 const parameterCodes = {

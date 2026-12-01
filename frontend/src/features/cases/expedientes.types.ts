@@ -105,6 +105,7 @@ export type ExpedienteArtifactPending = {
 };
 export type ExpedienteArtifacts = {
   data: ExpedienteArtifactPending[];
+  institutions?: Array<{ id: string; nombre: string; tipo: 'BANCO' | 'FIDUCIARIA' | 'OTRA' }>;
   preview: { revision: string; applicable: number; creates: number };
   source: 'CFG-002'; master_rules_editable: false; auto_generated_documents: 0;
 };

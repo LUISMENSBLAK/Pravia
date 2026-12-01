@@ -81,10 +81,18 @@ describe.runIf(enabled)('Predios · propuesta y confirmación con PostgreSQL y S
         return extract(document, { ...context, gateway: { execute } });
       });
       const proposal = await asActor(() => service.proposeFromDocument(actor, property.id, [source.id], randomUUID(), { [source.id]: '6' }));
-      const payload = execute.mock.calls[0][0].payload.body.input[0].content;
-      expect(execute).toHaveBeenCalledTimes(1);
-      expect(payload.filter((item: { type: string }) => item.type === 'input_image')).toHaveLength(1);
-      expect(payload.some((item: { type: string }) => item.type === 'input_file')).toBe(false);
+      expect(execute.mock.calls.length).toBeGreaterThanOrEqual(1);
+      expect(execute.mock.calls.length).toBeLessThanOrEqual(2);
+      const payloads = execute.mock.calls.map(([call]) => call.payload.body.input[0].content);
+      for (const payload of payloads) {
+        expect(payload.filter((item: { type: string }) => item.type === 'input_image')).toHaveLength(1);
+        expect(payload.some((item: { type: string }) => item.type === 'input_file')).toBe(false);
+      }
+      if (payloads.length === 2) {
+        const onlyImage = (payload: Array<{ type: string; image_url?: string }>) => payload.find(item => item.type === 'input_image')?.image_url;
+        expect(onlyImage(payloads[1])).toBe(onlyImage(payloads[0]));
+        expect(execute.mock.calls[1][0].idempotencyKey).toBe(`${execute.mock.calls[0][0].idempotencyKey}:review`);
+      }
       const bounds = proposal.propuestas.find(item => item.campo === 'colindancias');
       expect(bounds).toMatchObject({ pagina: 6, fragmento_fuente: 'Al norte mide 15.50 M con pasillo comun.' });
       expect(JSON.parse(bounds!.valor_propuesto!)).toEqual([expect.objectContaining({ referencia: 'NORTE', medida: '15.5' })]);

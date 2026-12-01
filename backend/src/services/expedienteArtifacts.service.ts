@@ -402,8 +402,15 @@ export class ExpedienteArtifactsService {
       },
       orderBy: [{ en_alcance: "desc" }, { created_at: "asc" }],
     });
+    const institutions = context.institutionIds.length
+      ? await this.prisma.catalogoInstitucion.findMany({
+          where: { organization_id: actor.organizationId, id: { in: context.institutionIds } },
+          select: { id: true, nombre: true, tipo: true },
+        })
+      : [];
     return {
       data: persisted.map((row) => this.toResponse(row)),
+      institutions,
       preview: {
         revision: exp006ResolutionRevision(resolution),
         applicable: resolution.length,

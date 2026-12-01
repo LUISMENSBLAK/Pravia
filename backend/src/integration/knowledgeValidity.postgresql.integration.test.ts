@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { KnowledgeService } from '../services/knowledge.service';
 
 const url=process.env.KNOWLEDGE_VALIDITY_QA_DATABASE_URL;
-if(url){const u=new URL(url);if(u.hostname!=='127.0.0.1'||u.port!=='55521'||u.pathname!=='/pravia_client_qa'||u.searchParams.get('schema')!=='pravia_os')throw Error('KNOWLEDGE_VALIDITY_LOCAL_ONLY');}
+if(url){const u=new URL(url);if(u.hostname!=='127.0.0.1'||!['55521/pravia_client_qa','55536/pravia_release_qa'].includes(`${u.port}${u.pathname}`)||u.searchParams.get('schema')!=='pravia_os')throw Error('KNOWLEDGE_VALIDITY_LOCAL_ONLY');}
 const db=url?new PrismaClient({datasources:{db:{url}}}):null;
 const actor={id:randomUUID(),organizationId:randomUUID()},sourceId=randomUUID(),versions=[randomUUID(),randomUUID(),randomUUID(),randomUUID()];
 let failAudit=false,winner='';

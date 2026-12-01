@@ -22,7 +22,8 @@ import {
   ComparecienteDocuments,
   type WorkspaceDocument,
 } from "./components/ComparecienteDocuments";
-import { ComparecienteForm } from "./components/ComparecienteForm";
+import { ComparecienteForm, historicalCompanyFields } from "./components/ComparecienteForm";
+import { SpousePanel } from "./components/SpousePanel";
 import { ScreeningPanel } from "./components/ScreeningPanel";
 import { OwnershipStructureEditor, type MoralStructureSuggestion } from "./components/OwnershipStructureEditor";
 import styles from "./Comparecientes.module.css";
@@ -66,6 +67,8 @@ function detailToDraft(item: ComparecienteDetail): NewComparecienteDraft {
     item.domicilios.find((entry: any) => entry.tipo === "PARTICULAR") || {};
   const fiscal =
     item.domicilios.find((entry: any) => entry.tipo === "FISCAL") || {};
+  const social =
+    item.domicilios.find((entry: any) => entry.tipo === "SOCIAL") || {};
   const identification =
     item.identificaciones.find((entry: any) => entry.principal) ||
     item.identificaciones[0] ||
@@ -121,6 +124,7 @@ function detailToDraft(item: ComparecienteDetail): NewComparecienteDraft {
     correo: email,
     ...address("dom_particular", particular),
     ...address("dom_fiscal", fiscal),
+    ...address("dom_social", social),
     tipo_identificacion: text(identification.tipo_identificacion || "INE"),
     folio_identificacion: text(identification.numero),
     autoridad_emisora: text(identification.autoridad_emisora),
@@ -152,7 +156,7 @@ const updatePayload = (draft: NewComparecienteDraft) => ({
     .filter(Boolean),
   ...(draft.tipo_persona === "FISICA"
     ? { domicilio_particular: addressPayload(draft, "dom_particular") }
-    : {}),
+    : { domicilio_social: addressPayload(draft, "dom_social") }),
   domicilio_fiscal: addressPayload(draft, "dom_fiscal"),
   ...(draft.tipo_persona === "FISICA" ? { identificacion: {
     tipo_identificacion: draft.tipo_identificacion,
@@ -594,6 +598,7 @@ export function ComparecienteWorkspace() {
         ? await comparecientesService.extractAssisted(
             sessionId,
             documents.map((document) => document.id),
+            draft.tipo_persona,
           )
         : await comparecientesService.extractExisting(id);
       setExtractionState("Completando información");
@@ -687,7 +692,9 @@ export function ComparecienteWorkspace() {
         });
         return;
       }
-      await comparecientesService.update(id, { ...updatePayload(draft), expectedVersion: item?.version });
+      const editable = { ...draft };
+      if (draft.tipo_persona === 'MORAL') for (const [field] of historicalCompanyFields) delete editable[field];
+      await comparecientesService.update(id, { ...updatePayload(editable), expectedVersion: item?.version });
       setMessage("Cambios guardados correctamente.");
       await load();
     } catch (err) {
@@ -857,11 +864,12 @@ export function ComparecienteWorkspace() {
             <ComparecienteForm
               draft={draft}
               readOnly={!canWrite}
-              lockType={!createMode}
+              lockType={!createMode || busy}
               sources={sources}
               ineIdentifiers={ineIdentifiers}
               onChange={change}
             />
+            {draft.tipo_persona === 'FISICA' && (createMode || item?.estatus === 'ACTIVO') && <SpousePanel key={item?.id || 'new'} id={createMode ? undefined : item?.id} canWrite={canWrite} regime={item?.personaFisica?.regimen_matrimonial} />}
           </main>
           <aside>
             <ComparecienteDocuments

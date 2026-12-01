@@ -29,7 +29,11 @@ const stateLabel: Record<ExpedienteArtifactPending["estado"], string> = {
   NO_APLICA: "No aplica",
 };
 
-export function TemplatesFormatsTab({
+export function TemplatesFormatsTab({ expediente }: { expediente: ExpedienteDetail }) {
+  return <TemplatesFormatsWorkspace key={expediente.id} expediente={expediente} />;
+}
+
+function TemplatesFormatsWorkspace({
   expediente,
 }: {
   expediente: ExpedienteDetail;
@@ -41,6 +45,8 @@ export function TemplatesFormatsTab({
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const [batchStatus, setBatchStatus] = useState("");
+  const [batchGroup, setBatchGroup] = useState("");
   const [generation, setGeneration] = useState<{
     pending: ExpedienteArtifactPending;
     preview: Awaited<
@@ -183,26 +189,38 @@ export function TemplatesFormatsTab({
     }
   };
   const generateAll = async (pendingItems: ExpedienteArtifactPending[]) => {
+    if (!canAI || busy || !pendingItems.length) return;
     setBusy("generate-all");
     setError("");
+    setBatchGroup("");
+    setBatchStatus("Preparando borradores del grupo…");
+    let completed = 0;
+    let currentName = '';
+    let failed = false;
     try {
       for (const pending of pendingItems) {
+        currentName = pending.explanation.artifact_name || 'Formato operativo';
         const preview = await expedientesService.previewArtifactGeneration(
           expediente.id,
           pending.id,
         );
+        if (!preview.can_generate || preview.pending_id !== pending.id) throw new Error('Pending is not generatable');
         await expedientesService.generateArtifact(expediente.id, pending.id, {
           expected_version: preview.pending_version,
           source_revision: preview.source_revision,
           idempotency_key: crypto.randomUUID(),
         });
+        completed++;
+        setBatchStatus(`${completed} de ${pendingItems.length} borradores generados. Quedan pendientes de revisión.`);
       }
-      await load();
     } catch {
-      setError(
-        "La generación se detuvo porque una obligación cambió o no tenía fuentes válidas. Los documentos ya creados se conservaron para revisión.",
-      );
+      failed = true;
     } finally {
+      await load();
+      if (failed) {
+        setBatchStatus("");
+        setError(`La generación se detuvo en «${currentName}». Se confirmaron ${completed} de ${pendingItems.length} borradores. Revisa los documentos antes de reintentar; los ya creados se conservaron.`);
+      }
       setBusy("");
     }
   };
@@ -251,33 +269,34 @@ export function TemplatesFormatsTab({
       </section>
     );
   const current = data?.data.filter((item) => item.in_scope) || [];
-  const generatable = current.filter(
-    (item) =>
-      ["COMPARECIENTE", "EXPEDIENTE"].includes(item.subject_type) && item.estado === "PENDIENTE",
-  );
-  const grouped = [
-    ...current
-      .reduce((result, item) => {
-        const owner =
-          item.explanation.owner_type === "INSTITUCION"
-            ? "BANCO / FIDUCIARIA"
-            : item.explanation.normative_revision
-              ? "PLD / NOTARÍA"
-              : "NOTARÍA";
-        const subject = String(item.explanation.subject_name || "EXPEDIENTE");
-        const key = `${owner}:${item.explanation.owner_id || ""}:${subject}`;
-        const group = result.get(key) || {
-          key,
-          owner,
-          subject,
-          items: [] as ExpedienteArtifactPending[],
-        };
-        group.items.push(item);
-        result.set(key, group);
-        return result;
-      }, new Map<string, { key: string; owner: string; subject: string; items: ExpedienteArtifactPending[] }>())
-      .values(),
-  ];
+  const generatable = (item: ExpedienteArtifactPending) =>
+    item.in_scope && !item.document_id && item.estado === 'PENDIENTE' &&
+    (item.subject_type === 'EXPEDIENTE' || item.subject_type === 'COMPARECIENTE' && Boolean(item.subject_id));
+  const institutions = new Map(data?.institutions?.map(item => [item.id, item]));
+  const relations = new Map(expediente.comparecientes?.map(item => [item.id, item]));
+  const subjects = new Map<string, { label: string; kind: string; groups: Map<string, { label: string; items: ExpedienteArtifactPending[] }> }>();
+  for (const item of current) {
+    const relation = item.subject_type === 'COMPARECIENTE' && item.subject_id ? relations.get(item.subject_id) : undefined;
+    const id = item.subject_type === 'EXPEDIENTE' ? expediente.id : relation?.compareciente_id || item.subject_id || item.id;
+    const subjectKey = `${item.subject_type}:${id}`;
+    const subject = subjects.get(subjectKey) || {
+      label: relation?.compareciente.nombre_busqueda || item.explanation.subject_name || (item.subject_type === 'EXPEDIENTE' ? 'Expediente' : 'Sujeto sin nombre'),
+      kind: { EXPEDIENTE: 'Expediente', COMPARECIENTE: 'Compareciente', INMUEBLE: 'Inmueble', FIJO: 'Sujeto fijo' }[item.subject_type],
+      groups: new Map<string, { label: string; items: ExpedienteArtifactPending[] }>(),
+    };
+    const ownerId = String(item.explanation.owner_id || '');
+    const institutional = item.explanation.owner_type === 'INSTITUCION';
+    const institution = institutional ? institutions.get(ownerId) : undefined;
+    const groupKey = institutional ? `institution:${ownerId || item.artifact_id}` : 'notary';
+    const institutionKind = institution?.tipo === 'FIDUCIARIA' ? 'Fiduciaria' : institution?.tipo === 'BANCO' ? 'Banco' : 'Institución';
+    const group = subject.groups.get(groupKey) || {
+      label: institutional ? `${institutionKind}${institution ? ` · ${institution.nombre}` : ''}` : 'Notaría',
+      items: [],
+    };
+    group.items.push(item);
+    subject.groups.set(groupKey, group);
+    subjects.set(subjectKey, subject);
+  }
   return (
     <div className={styles.tabStack} aria-busy={loading}>
       <CaseSheetPanel id={expediente.id} canWrite={canWrite} />
@@ -303,7 +322,7 @@ export function TemplatesFormatsTab({
               <button
                 type="button"
                 className={styles.secondaryButton}
-                disabled={busy === "materialize"}
+                disabled={Boolean(busy)}
                 onClick={() => void materialize()}
               >
                 {busy === "materialize" ? (
@@ -314,19 +333,6 @@ export function TemplatesFormatsTab({
                 Actualizar pendientes
               </button>
             )}
-            {canAI && generatable.length > 0 && (
-              <button
-                type="button"
-                className={styles.primaryButton}
-                disabled={Boolean(busy)}
-                onClick={() => void generateAll(generatable)}
-              >
-                {busy === "generate-all" && (
-                  <LoaderCircle className={styles.spin} size={16} />
-                )}
-                Generar todos
-              </button>
-            )}
           </div>
         </header>
         {error && (
@@ -334,6 +340,7 @@ export function TemplatesFormatsTab({
             {error}
           </div>
         )}
+        {batchStatus && <p className={styles.exp006BatchStatus} role="status">{batchStatus}</p>}
         <div className={styles.exp006Summary}>
           <article>
             <strong>{current.length}</strong>
@@ -356,20 +363,21 @@ export function TemplatesFormatsTab({
             <span>Validados</span>
           </article>
         </div>
-        {grouped.map((group) => (
-          <section key={group.key} className={styles.exp006Group}>
-            <header>
-              <div>
-                <span>
-                  <FileText size={17} />
-                </span>
-                <div>
-                  <h3>{group.owner}</h3>
-                  <p>{group.subject}</p>
-                </div>
-              </div>
-              <small>{group.items.length}</small>
-            </header>
+        {[...subjects].map(([subjectKey, subject], subjectIndex) => (
+          <section key={subjectKey} className={styles.exp006Subject} aria-labelledby={`exp006-subject-${subjectIndex}`}>
+            <header><span>{subject.kind}</span><h3 id={`exp006-subject-${subjectIndex}`}>{subject.label}</h3></header>
+            {[...subject.groups].map(([groupKey, group]) => {
+              const pendingItems = group.items.filter(generatable);
+              const batchKey = JSON.stringify([subjectKey, groupKey, pendingItems.map(item => [item.id, item.version])]);
+              return <details key={groupKey} className={styles.exp006Group} open>
+            <summary><FileText size={17} aria-hidden="true" /> <strong>{group.label}</strong> <span>{group.items.length} formato(s)</span></summary>
+            {canAI && pendingItems.length > 0 && <div className={styles.exp006Batch}>
+              {batchGroup === batchKey ? <>
+                <p>Generar {pendingItems.length} borrador(es) de {group.label} para {subject.label}. Cada documento quedará pendiente de revisión.</p>
+                <button type="button" className={styles.secondaryButton} onClick={() => setBatchGroup('')}>Cancelar</button>
+                <button type="button" className={styles.primaryButton} disabled={Boolean(busy)} onClick={() => void generateAll(pendingItems)}>Confirmar generación del grupo</button>
+              </> : <button type="button" className={styles.secondaryButton} disabled={Boolean(busy)} onClick={() => setBatchGroup(batchKey)}>Generar todos ({pendingItems.length})</button>}
+            </div>}
             <div className={styles.exp006Grid}>
               {group.items.map((pending) => (
                 <article
@@ -404,7 +412,7 @@ export function TemplatesFormatsTab({
                     <div>
                       <dt>Sujeto</dt>
                       <dd>
-                        {group.subject}
+                        {subject.label}
                         {pending.ordinal > 1 ? ` · ${pending.ordinal}` : ""}
                       </dd>
                     </div>
@@ -419,16 +427,14 @@ export function TemplatesFormatsTab({
                     {pending.document_id && (
                       <button
                         type="button"
-                        disabled={busy === pending.id}
+                        disabled={Boolean(busy)}
                         onClick={() => void openDocument(pending)}
                       >
                         <ExternalLink size={14} />
                         Ver documento
                       </button>
                     )}
-                    {canAI &&
-                      ["COMPARECIENTE", "EXPEDIENTE"].includes(pending.subject_type) &&
-                      pending.estado === "PENDIENTE" && (
+                    {canAI && generatable(pending) && (
                         <button
                           type="button"
                           disabled={Boolean(busy)}
@@ -441,7 +447,7 @@ export function TemplatesFormatsTab({
                     {canWrite && pending.estado !== "VALIDADO" && (
                       <button
                         type="button"
-                        disabled={busy === pending.id}
+                        disabled={Boolean(busy)}
                         onClick={() => selectUpload(pending)}
                       >
                         <Upload size={14} />
@@ -452,7 +458,7 @@ export function TemplatesFormatsTab({
                       <button
                         type="button"
                         className={styles.exp006Validate}
-                        disabled={busy === pending.id}
+                        disabled={Boolean(busy)}
                         onClick={() => void validate(pending)}
                       >
                         <Check size={14} />
@@ -466,6 +472,8 @@ export function TemplatesFormatsTab({
                 </article>
               ))}
             </div>
+            </details>;
+            })}
           </section>
         ))}
         {!current.length && (

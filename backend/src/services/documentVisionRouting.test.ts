@@ -65,6 +65,16 @@ describe('Contrato de visión documental · Gateway simulado, no proveedor real'
     expect(result.alertas.join(' ')).toContain('No se calcularon ni trasladaron');
     expect(execute).toHaveBeenCalledTimes(2);
   });
+  it('mantiene pendiente el cero comercial no sustentado y conserva el cero expresamente documentado', async () => {
+    vi.stubEnv('AI_ESCALATION_ENABLED','false');
+    const data = (fragmento: string) => reply({ tipo_documental:'AVALUO', objeto:{ alcance:'UNICO' }, colindancias:[], alertas:[], campos:[{
+      campo:'superficie_construccion_comercial_m2', valor:'0.00', pagina:1, fragmento, confianza:'LECTURA_CLARA',
+    }] });
+    const execute = vi.fn().mockResolvedValueOnce(data('Uso habitacional')).mockResolvedValueOnce(data('La unidad no cuenta con local comercial'));
+    const run = (key: string) => extraerPredioDesdeDocumento(photo(key), { actor, gateway:{execute}, idempotencyKey:key, traceId:key });
+    expect(await run('commercial-unknown')).toMatchObject({ campos:[], alertas:expect.arrayContaining([expect.stringContaining('desconocido')]) });
+    expect((await run('commercial-zero')).campos).toEqual([expect.objectContaining({ campo:'superficie_construccion_comercial_m2', valor:'0.00', pagina:1 })]);
+  });
   it('un importe idéntico con separadores no crea una contradicción en la revisión',async()=>{
     vi.stubEnv('AI_ESCALATION_ENABLED','true');
     const data=(value:string)=>reply({tipo_documental:'AVALUO',objeto:{alcance:'UNICO'},campos:[{campo:'valor_avaluo',valor:value,confianza:'LECTURA_DUDOSA'}],colindancias:[],alertas:[]});
@@ -207,7 +217,7 @@ describe('Contrato de visión documental · Gateway simulado, no proveedor real'
       const context = { actor, idempotencyKey: kind, traceId: kind, gateway: { execute } };
       if (kind === 'predio') await extraerPredioDesdeDocumento(doc, context);
       else await extraerFinanzasDesdeDocumento(doc, 'H5_OPERATION_PAYMENT', 'GENERAL', context);
-      expect(execute.mock.calls[0][0].payload.body.input[0].content[1]).toMatchObject({ type: 'input_image', image_url: expect.stringMatching(/^data:image\/jpeg;base64,/) });
+      expect(execute.mock.calls[0][0].payload.body.input[0].content).toContainEqual(expect.objectContaining({ type: 'input_image', image_url: expect.stringMatching(/^data:image\/jpeg;base64,/) }));
       expect(doc.buffer.equals(before)).toBe(true); expect(doc.mimeType).toBe('image/heic');
     }
   }, 60000);

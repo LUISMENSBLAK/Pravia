@@ -228,7 +228,10 @@ export class ComparecienteAltaSessionController {
         });
       }
 
-      const { carga_id, documentos } = req.body;
+      const { carga_id, documentos, tipo_persona } = req.body;
+      if (tipo_persona !== undefined && tipo_persona !== 'FISICA' && tipo_persona !== 'MORAL') {
+        return res.status(400).json({ success: false, ok: false, error: 'Selecciona persona física o moral para la extracción.' });
+      }
       const file = req.file;
 
       let documentoIds: string[] = [];
@@ -243,6 +246,7 @@ export class ComparecienteAltaSessionController {
         documentoIds,
         file ? file.buffer : undefined,
         String(req.header('Idempotency-Key') || req.body?.request_key || ''),
+        tipo_persona,
       );
 
       return res.status(200).json({

@@ -1,6 +1,6 @@
 import { apiRequest, tokenStore } from '../../services/api/client';
 import { apiUrl } from '../../services/api/config';
-import type { ComparecienteDetail, ComparecienteFilters, ComparecienteListResult, DuplicateCandidate, NewComparecienteDraft, ScreeningHistory, ScreeningQuery, ScreeningResolutionDecision } from './comparecientes.types';
+import type { ComparecienteDetail, ComparecienteFilters, ComparecienteListResult, DuplicateCandidate, NewComparecienteDraft, ScreeningHistory, ScreeningQuery, ScreeningResolutionDecision, SpouseRelationship } from './comparecientes.types';
 
 export type OwnershipNode = { id:string; party_kind:'PF'|'PM'; identity_mode:'LINKED'|'STRUCTURED_ONLY'; linked_compareciente_id?:string|null; display_name?:string|null; canonical_label?:string|null; incomplete?:boolean; metadata?:Record<string,unknown> };
 export type OwnershipEdge = { id:string; owner_node_id:string; owned_node_id:string; percentage?:string|null; evidence_document_id?:string|null; evidence_document_version?:string|null; evidence_document_checksum?:string|null };
@@ -28,6 +28,8 @@ const clean = (value?: string) => value?.trim() || undefined;
 export const comparecientesService = {
   list(filters: ComparecienteFilters, signal?: AbortSignal) { return apiRequest<ComparecienteListResult>(`/comparecientes?${query(filters)}`, { signal }); },
   detail(id: string, signal?: AbortSignal) { return apiRequest<{ data: ComparecienteDetail }>(`/comparecientes/${encodeURIComponent(id)}`, { signal }).then(unwrap); },
+  spouse(id: string, signal?: AbortSignal) { return apiRequest<{ data: SpouseRelationship }>(`/comparecientes/${encodeURIComponent(id)}/conyuge`, { signal }).then(unwrap); },
+  updateSpouse(id: string, input: { operation: 'LINK'; compareciente_id: string } | { operation: 'UNLINK'; relation_id: string }) { return apiRequest<{ data: SpouseRelationship }>(`/comparecientes/${encodeURIComponent(id)}/conyuge`, { method: 'PUT', body: JSON.stringify(input) }).then(unwrap); },
   catalogs(signal?: AbortSignal) { return apiRequest<{ data: { caracteresCompareciente: Array<{ id: string; nombre: string }> } }>('/comparecientes/catalogos', { signal }).then(unwrap); },
   searchCases(search: string, signal?: AbortSignal) { const params = new URLSearchParams({ page: '1', pageSize: '20', search }); return apiRequest<{ data: Array<{ id: string; numero_pravia: string; cliente_principal?: string; tipo_acto?: { nombre: string } }> }>(`/expedientes?${params}`, { signal }).then((payload) => payload.data); },
   duplicates(draft: NewComparecienteDraft, signal?: AbortSignal) {
@@ -46,7 +48,7 @@ export const comparecientesService = {
   resolveConflict(id: string, sourceId: string, action: 'CONSERVAR_ACTUAL' | 'ACTUALIZAR') { return apiRequest(`/comparecientes/${encodeURIComponent(id)}/provenance/${encodeURIComponent(sourceId)}/resolve`, { method: 'PATCH', body: JSON.stringify({ action }) }); },
   startAssisted(type: string, originExpedienteId?: string | null) { return apiRequest<{ session: { id: string } }>('/comparecientes/altas', { method: 'POST', body: JSON.stringify({ tipo_persona: type, idempotency_key: globalThis.crypto?.randomUUID?.() || String(Date.now()), origen_expediente_id: originExpedienteId || undefined }) }); },
   uploadAssisted(sessionId: string, file: File, type = 'OTRO') { const body = new FormData(); body.set('archivo', file); body.set('tipo_documento', type); return apiRequest<{ documento: { id: string; nombre_original: string } }>(`/comparecientes/altas/${sessionId}/documentos`, { method: 'POST', body }); },
-  extractAssisted(sessionId: string, ids: string[]) { const requestKey=crypto.randomUUID(); return apiRequest<any>(`/comparecientes/altas/${sessionId}/extraer`, { method: 'POST', headers:{'Idempotency-Key':requestKey}, body: JSON.stringify({ documentos: ids, request_key: requestKey }) }); },
+  extractAssisted(sessionId: string, ids: string[], type: NewComparecienteDraft['tipo_persona']) { const requestKey=crypto.randomUUID(); return apiRequest<any>(`/comparecientes/altas/${sessionId}/extraer`, { method: 'POST', headers:{'Idempotency-Key':requestKey}, body: JSON.stringify({ documentos: ids, request_key: requestKey, tipo_persona: type }) }); },
   confirmAssisted(sessionId: string, draft: NewComparecienteDraft, ids: string[]) { return apiRequest<{ compareciente: { id: string } }>(`/comparecientes/altas/${sessionId}/confirmar`, { method: 'POST', body: JSON.stringify({
     ...draft,
     aliases: (draft.aliases || '').split(',').map((value) => value.trim()).filter(Boolean),

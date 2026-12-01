@@ -32,4 +32,19 @@ describe('ISR · accesorios separados del original', () => {
     expect(screen.getByRole('button', { name: 'Estimar actualización y recargos', hidden: true })).toBeDisabled();
     rerender(<ISRSurcharges calculationId="calc" version={2} parties={[{ ...parties[0], amount: null }]} disabled={false} />); expect(screen.queryByText('Calcular actualización y recargos')).not.toBeInTheDocument();
   });
+  it('permite abonos al principal de adquisición sin editar el impuesto guardado', async () => {
+    api.surcharges.mockResolvedValue({ originalPrincipal: '1000.00', priorPrincipal: '500.00', principal: '500.00', total: '500.00', updateAmount: '0.00', surcharges: '0.00', delayMonths: 0, updateFactor: '1' });
+    render(<ISRSurcharges calculationId="calc" version={2} parties={[]} acquisitionParties={[{ ...parties[0], partyId: 'buyer' }]} disabled={false} />);
+    await userEvent.click(screen.getByText('Calcular actualización y recargos'));
+    await userEvent.selectOptions(screen.getByLabelText('Contribuyente e ISR original'), 'buyer');
+    await userEvent.type(screen.getByLabelText('Fecha legal de vencimiento confirmada'), '2026-01-31');
+    await userEvent.type(screen.getByLabelText('Fecha hipotética de pago'), '2026-01-30');
+    await userEvent.click(screen.getByRole('button', { name: 'Agregar abono a capital' }));
+    await userEvent.type(screen.getByLabelText('Fecha del abono'), '2026-01-10');
+    await userEvent.type(screen.getByLabelText('Importe abonado a capital'), '500');
+    await userEvent.type(screen.getByLabelText('Referencia de acreditación'), 'Acuse QA');
+    await userEvent.click(screen.getByRole('button', { name: 'Estimar actualización y recargos' }));
+    expect(await screen.findByRole('region', { name: 'Estimación de actualización y recargos' })).toHaveTextContent('Principal pendiente');
+    expect(api.surcharges).toHaveBeenCalledWith(expect.objectContaining({ party_id: 'buyer', obligation: 'ADQUISICION', prior_payments: [{ date: '2026-01-10', amount: '500', evidence: 'Acuse QA' }] }));
+  });
 });

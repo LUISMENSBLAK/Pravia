@@ -59,6 +59,12 @@ describe('ISRService, RBAC e inmutabilidad',()=>{
     const { db } = dbMock(); await expect(new ISRService(db).surcharges(user('CONSULTA', ROLE_PERMISSIONS.CONSULTA), { calculation_id: 'calc-1' })).rejects.toMatchObject({ code: 'ISR_SURCHARGES_PERMISSION_DENIED', status: 403 });
     expect(db.calculoISR.findFirst).not.toHaveBeenCalled(); expect(db.auditLog.create).not.toHaveBeenCalled();
   });
+  it('accesorios por adquisición toma el principal federal de su versión, no el importe editable', async () => {
+    const { db } = dbMock(record({ ultima_version: 2, versiones: [{ id: 'v2', version: 2, input_snapshot: { schemaVersion: 3, operationDate: '2026-01-01' }, result: { schemaVersion: 3, saleISR: [], acquisitionISR: [{ partyId: 'buyer', amount: '40000.00' }] } }] }));
+    const out = await new ISRService(db).surcharges(user(), { calculation_id: 'calc-1', expected_version: 2, party_id: 'buyer', obligation: 'ADQUISICION', principal: '1.00', due_date: '2026-01-31', payment_date: '2026-01-29', prior_payments: [{ date: '2026-01-09', amount: '1000', evidence: 'Acuse QA' }] });
+    expect(out).toMatchObject({ originalPrincipal: '40000.00', principal: '39000.00', total: '39000.00', surcharges: '0.00', source: { obligation: 'ADQUISICION', partyId: 'buyer' }, originalCalculationModified: false });
+    expect(db.fiscalReferenceRevision.findMany).not.toHaveBeenCalled();
+  });
   it('asigna permisos mínimos por rol y excluye recepción/gestoría',()=>{
     expect(roleHasPermission('DIRECCION','isr.admin')).toBe(true);expect(roleHasPermission('ADMINISTRACION','isr.calculate')).toBe(true);expect(roleHasPermission('ADMINISTRACION','isr.export')).toBe(true);expect(roleHasPermission('ABOGADO','isr.write')).toBe(true);expect(roleHasPermission('ABOGADO','isr.export')).toBe(true);expect(roleHasPermission('CONSULTA','isr.read')).toBe(true);expect(roleHasPermission('CONSULTA','isr.export')).toBe(false);expect(roleHasPermission('CONSULTA','isr.write')).toBe(false);expect(roleHasPermission('RECEPCION','isr.read')).toBe(false);expect(roleHasPermission('GESTORIA','isr.read')).toBe(false);
   });

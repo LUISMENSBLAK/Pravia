@@ -30,6 +30,15 @@ export type DuplicateCandidate = {
 
 export type HealthDimension = { key: string; label: string; state: HealthState };
 
+export type SpouseRelationship = {
+  state: 'SIN_VINCULO' | 'REQUIERE_REVISION'; relation_id: null; spouse: null;
+} | {
+  state: 'VINCULADO'; relation_id: string;
+  spouse: { id: string; nombre: string; can_read_identity: boolean; identificacion: null | {
+    tipo_identificacion: string; numero: string | null; fecha_vencimiento: string | null; estatus: string;
+  } };
+};
+
 export type ComparecienteDetail = ComparecienteListItem & {
   nombre_busqueda: string; estatus: string; created_at: string; updated_at_material: string; version: number;
   personaFisica?: Record<string, any> | null; personaMoral?: Record<string, any> | null;

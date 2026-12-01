@@ -2,7 +2,7 @@ import { Request, Response } from 'express';
 import { AgendaVisibilidad, EventoAgendaEstatus, Prisma } from '@prisma/client';
 import prisma from '../config/prisma';
 import { activeOrganizationMembershipWhere, organizationMembershipRoleSelect, usersWithEffectiveMembershipRoles } from '../auth/organizationMembership';
-import { AGENDA_TIME_ZONE, AgendaError, agendaRangesOverlap, canAssignAgendaResponsibility, canManageAgendaTeam, normalizeAgendaType, normalizeReminders, parseAgendaRange } from '../domain/agenda';
+import { AGENDA_TIME_ZONE, DEFAULT_AGENDA_EVENT_DURATION_MS, AgendaError, agendaRangesOverlap, canAssignAgendaResponsibility, canManageAgendaTeam, normalizeAgendaType, normalizeReminders, parseAgendaRange } from '../domain/agenda';
 import { expedienteAccessWhere } from '../middleware/auth.middleware';
 import { comparecienteObjectWhere } from '../services/objectAccess.service';
 import { agendaEditableWhere, agendaReadableWhere } from '../services/agendaVisibility.service';
@@ -279,10 +279,14 @@ export class AgendaController {
       if (!['TODOS', 'ACTIVO', 'COMPLETADO', 'CANCELADO'].includes(status)) {
         throw new AgendaError('El estado solicitado no es válido.', 'AGENDA_STATUS_INVALID');
       }
+      const overlap: Prisma.EventoAgendaWhereInput = {
+        fecha_inicio: { lte: to },
+        OR: [{ fecha_fin: { gte: from } }, { fecha_fin: null, fecha_inicio: { gt: new Date(+from - DEFAULT_AGENDA_EVENT_DURATION_MS) } }],
+      };
       if (req.query.mode === 'markers') {
         if (+to - +from > 43 * 24 * 60 * 60 * 1000) throw new AgendaError('Consulta como máximo 42 días de indicadores.', 'AGENDA_QUERY_RANGE_TOO_LONG');
         const events = await prisma.eventoAgenda.findMany({
-          where: { AND: [agendaObjectWhere(req), { estatus: 'ACTIVO', fecha_inicio: { lte: to }, OR: [{ fecha_fin: { gte: from } }, { fecha_fin: null, fecha_inicio: { gte: from } }] }] },
+          where: { AND: [agendaObjectWhere(req), { ...overlap, estatus: 'ACTIVO' }] },
           // No 750-row UI limit: indicators cover every visible event. Only
           // dates/status/owner are returned; no hidden titles or private counts.
           select: { fecha_inicio: true, fecha_fin: true, estatus: true, user_id: true },
@@ -291,8 +295,7 @@ export class AgendaController {
       }
       const events = await prisma.eventoAgenda.findMany({
         where: {
-          fecha_inicio: { lte: to },
-          OR: [{ fecha_fin: { gte: from } }, { fecha_fin: null, fecha_inicio: { gte: from } }],
+          ...overlap,
           ...(status !== 'TODOS' ? { estatus: status as EventoAgendaEstatus } : {}),
           ...(req.query.tipo && req.query.tipo !== 'TODOS' ? { tipo: normalizeAgendaType(req.query.tipo) } : {}),
           ...agendaObjectWhere(req),

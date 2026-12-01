@@ -54,6 +54,55 @@ function mockApi(options:{empty?:boolean;fail?:boolean;permissions?:string[];fai
 const renderPath=(path:string)=>render(<MemoryRouter initialEntries={[path]}><App/></MemoryRouter>);
 
 describe('Comparecientes client workspace',()=>{
+  it('no pide campos societarios históricos en el alta de una persona moral', async () => {
+    mockApi();
+    const user = userEvent.setup();
+    renderPath('/comparecientes/nuevo');
+    await screen.findByRole('heading', { name: 'Nuevo compareciente' }, { timeout: 15_000 });
+    await user.click(screen.getByRole('button', { name: 'Persona moral' }));
+    expect(screen.getByLabelText(/Razón social/)).toBeVisible();
+    expect(screen.queryByText('Datos societarios históricos')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Nombre comercial')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Folio mercantil')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Objeto social resumido')).not.toBeInTheDocument();
+  });
+  it('conserva los seis datos societarios históricos al editar y volver a cargar una ficha', async () => {
+    mockApi();
+    const normalFetch = fetch;
+    const historic = { nombre_comercial: 'NOMBRE HISTÓRICO QA', duracion: '99 años', folio_mercantil: 'FOLIO QA',
+      fecha_inscripcion_mercantil: '2021-08-03', estatus_societario: 'VIGENTE QA', objeto_social_resumido: 'OBJETO HISTÓRICO QA' };
+    let profile = { razon_social: 'SOCIEDAD QA', ...historic };
+    const handleFetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (!String(input).endsWith('/comparecientes/party-1')) return normalFetch(input, init);
+      if (init?.method === 'PATCH') {
+        const payload = JSON.parse(String(init.body));
+        expect(payload).toMatchObject({ razon_social: 'SOCIEDAD ACTUALIZADA', domicilio_social: { calle: 'Calle social QA' }, domicilio_fiscal: { calle: 'Calle fiscal QA' } });
+        for (const key of Object.keys(historic)) expect(payload).not.toHaveProperty(key);
+        profile = { ...profile, ...payload };
+        return Promise.resolve(json({ success: true, data: {} }));
+      }
+      return Promise.resolve(json({ success: true, data: { ...detail, tipo_persona: 'MORAL', personaFisica: null, personaMoral: profile,
+        domicilios: [{ tipo: 'SOCIAL', calle: 'Calle social QA' }, { tipo: 'FISCAL', calle: 'Calle fiscal QA' }],
+      } }));
+    });
+    vi.stubGlobal('fetch', handleFetch);
+    const user = userEvent.setup();
+    const view = renderPath('/comparecientes/party-1');
+    const reason = await screen.findByLabelText(/Razón social/);
+    expect(screen.getByText('Datos societarios históricos').parentElement).not.toHaveAttribute('open');
+    expect(screen.queryByLabelText('Nombre comercial')).not.toBeInTheDocument();
+    await user.clear(reason);
+    await user.type(reason, 'SOCIEDAD ACTUALIZADA');
+    await user.click(screen.getByRole('button', { name: 'Guardar cambios' }));
+    await waitFor(() => expect(profile.razon_social).toBe('SOCIEDAD ACTUALIZADA'));
+    view.unmount();
+    renderPath('/comparecientes/party-1');
+    expect(await screen.findByDisplayValue('SOCIEDAD ACTUALIZADA')).toBeVisible();
+    expect(screen.getByDisplayValue('Calle social QA')).toHaveAttribute('name', 'dom_social_calle');
+    expect(screen.getByDisplayValue('Calle fiscal QA')).toHaveAttribute('name', 'dom_fiscal_calle');
+    await user.click(screen.getByText('Datos societarios históricos'));
+    for (const value of Object.values(historic)) expect(screen.getByText(value, { exact: true })).toBeVisible();
+  });
   it('carga un lote, reintenta sólo documentos fallidos y conserva campos editados', async () => {
     mockApi({failUploadOnce:'segundo.pdf'});
     const user = userEvent.setup();
@@ -174,7 +223,7 @@ describe('Comparecientes client workspace',()=>{
 
   it('distingue documentos vigentes e históricos y permite reclasificarlos',async()=>{mockApi();const user=userEvent.setup();renderPath('/comparecientes/party-1');await screen.findByRole('button',{name:'Previsualizar INE.pdf'});expect(screen.getByText('Histórico · 12 KB')).toBeInTheDocument();await user.click(screen.getByRole('button',{name:'Pasar a histórico INE.pdf'}));await waitFor(()=>expect(vi.mocked(fetch).mock.calls.some(([url,init])=>String(url).endsWith('/documentos/doc-1/vigencia')&&init?.method==='PATCH')).toBe(true))});
 
-  it('adapta el mismo formulario a Persona moral sin campos inventados',async()=>{mockApi();const user=userEvent.setup();renderPath('/comparecientes/nuevo');await user.click(await screen.findByRole('button',{name:'Persona moral'}));expect(screen.getByLabelText('Razón social *')).toBeInTheDocument();expect(screen.getByLabelText('Folio mercantil')).toBeInTheDocument();expect(screen.getByLabelText('Objeto social resumido')).toBeInTheDocument();expect(screen.queryByLabelText('CURP')).not.toBeInTheDocument()});
+  it('adapta el mismo formulario a Persona moral sin campos de identidad personal',async()=>{mockApi();const user=userEvent.setup();renderPath('/comparecientes/nuevo');await user.click(await screen.findByRole('button',{name:'Persona moral'}));expect(screen.getByLabelText('Razón social *')).toBeInTheDocument();expect(screen.getByRole('heading',{name:'Domicilio social'})).toBeInTheDocument();expect(screen.getByRole('heading',{name:'Domicilio fiscal'})).toBeInTheDocument();expect(screen.queryByRole('heading',{name:'Domicilio particular'})).not.toBeInTheDocument();expect(screen.queryByLabelText('CURP')).not.toBeInTheDocument()});
 
   it('muestra estados vacío y error humanos',async()=>{mockApi({empty:true});const first=renderPath('/comparecientes');expect(await screen.findByText('No hay comparecientes.')).toBeInTheDocument();first.unmount();mockApi({fail:true});renderPath('/comparecientes');expect(await screen.findByText('No pudimos cargar los comparecientes.')).toBeInTheDocument()});
 });
