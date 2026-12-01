@@ -33,7 +33,7 @@ export const TENANT_SCOPED_MODELS = new Set([
   'CatalogoNormativaRevision', 'CatalogoBibliotecaImportacion',
   'ExpedienteActo', 'ExpedienteDocumentoSnapshot', 'ExpedienteDocumentoSnapshotItem',
   'ExpedienteSeguimientoActividad', 'ExpedienteSeguimientoOrigen', 'ExpedienteSeguimientoDependencia', 'ExpedienteSeguimientoHistorial',
-  'Predio', 'PredioColindancia', 'ExpedientePredio', 'ExpedienteActoPredio', 'PredioDocumento', 'PredioDatoFuente',
+  'Predio', 'PredioColindancia', 'ExpedientePredio', 'ExpedienteActoPredio', 'PredioDocumento', 'PredioDatoFuente', 'PredioIndicePagina',
   'ExpedienteArtefactoPendiente', 'ExpedienteArtefactoDocumento', 'ExpedienteCuestionarioRespuesta',
   'ExpedientePresupuesto', 'ExpedientePresupuestoConcepto', 'ExpedientePresupuestoDistribucion',
   'ExpedientePresupuestoDocumento',
