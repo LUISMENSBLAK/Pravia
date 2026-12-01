@@ -221,3 +221,7 @@ Se corrigió la ruta de escalamiento para que el perfil aprobado realmente pueda
 ### Cierre no alcanzado
 
 No está terminado el Word. Continúan pendientes las filas no cerradas, en particular persona moral, cónyuge, reintento incremental completo, nutrición legal/reglas y todos los supuestos PLD/DeclaraNOT, agrupación integral de formatos, proyección, reglas completas de cotizaciones y modalidades/deducciones/exenciones del ISR. Los cinco casos anonimizados con calculadora notarial externa siguen requiriendo ese insumo/acceso. No se ha certificado ni desplegado este lote a producción, ni se afirma que la facturación PAC esté resuelta por estas pruebas.
+
+### Publicación posterior por orden expresa
+
+Tras el cierre de pruebas, el usuario ordenó publicar el lote completo. Código funcional `e839e22` en `main`, backend Render y frontend Netlify verificados activos, migración de ruta aplicada y cinco jobs CI aprobados. Se conserva el inventario de pendientes anterior: publicar no termina las filas que no fueron implementadas. Evidencia: `PRAVIA_PUBLICATION_DOCUMENT_REVIEW_20261201.md`. No se certifica timbrado PAC real ni se afirman pruebas productivas de los supuestos pendientes.

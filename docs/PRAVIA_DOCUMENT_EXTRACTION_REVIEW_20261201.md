@@ -44,3 +44,7 @@ Las últimas siete ejecuciones de grupos terminaron sin errores de proveedor. Hu
 - Migración del perfil: probada en transacción PostgreSQL local con rollback; modelo deshabilitado impide activación, se conserva ruta primaria, se exige modelo previamente aprobado y coste vigente, repetición idempotente. No crea precios, saldo ni permisos de IA.
 - Se conserva la matriz general del Word en `docs/PRAVIA_PENDIENTES_ISR_20261201.md`: este lote no cierra sus demás requisitos.
 - No se ha hecho commit, push ni deploy de este lote. No se certifica producción, PAC ni ausencia de todos los errores. El trabajo mejora validación, lectura y selección; no es entrenamiento/fine-tuning de los modelos con datos personales.
+
+### Publicación posterior autorizada
+
+El estado anterior corresponde al cierre de pruebas previo a la orden de publicar. Tras esa orden, el lote completo se subió a `main` en `e839e22` y se verificó activo en Render y Netlify. Detalle y comprobaciones: `PRAVIA_PUBLICATION_DOCUMENT_REVIEW_20261201.md`. Los límites de extracción y pendientes del Word no se dan por resueltos con el deploy.
