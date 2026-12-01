@@ -35,6 +35,19 @@ describe('ISR · save/requery response real sin relaciones', () => {
     expect(await screen.findByText(/Cálculo v3 generado/)).toBeInTheDocument();
     expect(api.calculate).toHaveBeenCalledWith('calc-real-shape', 0); expect(api.detail).toHaveBeenCalledTimes(3);
   });
+  it('adquirente extranjero conserva evidencia del avalúo y exige reconfirmar si cambia su fuente', async () => {
+    const current = record();
+    api.detail.mockResolvedValue({ ...current, input_data: { ...current.input_data, parties: [{ id: 'foreign-buyer', role: 'ADQUIRENTE', name: 'ADQUIRENTE QA', subjectType: 'PF', nationalityCode: 'MX', fiscalResidence: 'EXTRANJERO', percentage: '100', foreignAcquisitionAssessment: { authorityAppraisalVerified: true, source: 'Avalúo QA' } }] } });
+    show(); await screen.findByRole('heading', { name: 'ISR-QA-PERSISTENCE' });
+    const checked = screen.getByRole('checkbox', { name: /Avalúo practicado por autoridad fiscal verificado/ });
+    expect(checked).toBeChecked();
+    const source = screen.getByRole('textbox', { name: 'Fuente del avalúo de autoridad' });
+    await userEvent.clear(source); await userEvent.type(source, 'Nueva fuente');
+    expect(checked).not.toBeChecked();
+    await userEvent.click(screen.getByRole('button', { name: 'Guardar borrador' }));
+    await screen.findByText('Datos fiscales guardados.');
+    expect(api.update).toHaveBeenCalledWith('calc-real-shape', expect.objectContaining({ parties: [expect.objectContaining({ fiscalResidence: 'EXTRANJERO', foreignAcquisitionAssessment: { authorityAppraisalVerified: false, source: 'Nueva fuente' } })] }), expect.any(Object));
+  });
   it('interpretación guarda sólo borrador y deja las propuestas para revisión humana', async () => {
     api.interpretOperation.mockResolvedValue({}); show(); await screen.findByRole('heading', { name: 'ISR-QA-PERSISTENCE' });
     const description = screen.getByLabelText('Descripción de la operación');

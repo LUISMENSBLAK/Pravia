@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import path from 'path';
-import { Prisma } from '@prisma/client';
+import { Prisma, TipoDocumentoCompareciente } from '@prisma/client';
 import { prisma } from '../config/prisma';
 import { uploadFile, deleteFile, downloadFile } from './supabase.service';
 import {
@@ -15,6 +15,7 @@ import {
 import { validateCurp, validateOptionalDate, validateRfc } from '../domain/mexicanIdentity';
 import { consolidateExtractedFields } from '../domain/documentExtraction';
 import { consolidatePartyDocuments, documentedPartyName, partyDocumentSources, proposePartyAddresses } from '../domain/partyDocumentPolicy';
+import { classifyPartyDocument } from '../domain/partyDocumentClassification';
 import { cotejarIneCurp } from '../domain/ineCurpCotejo';
 import { requireActorContext } from '../auth/actorContext';
 import { enqueueComparecienteCreatedTx } from './complianceScreening.service';
@@ -295,6 +296,7 @@ export class ComparecienteAltaSessionService {
    * Clasifica individualmente un documento temporal
    */
   static async clasificarDocumentoTemporal(cargaId: string, tipoDocumento: string) {
+    classifyPartyDocument(tipoDocumento === 'OTRO' ? 'OTROS' : tipoDocumento);
     return await prisma.cargaTemporalDocumento.update({
       where: { id: cargaId },
       data: { tipo_documento: tipoDocumento }
@@ -921,13 +923,14 @@ export class ComparecienteAltaSessionService {
 
         for (const tempDoc of temporalesIntegrar) {
           const hint = String(tempDoc.tipo_documento || '').toUpperCase();
-          const categoria = hint.includes('FISCAL') || hint.includes('CSF') ? 'CONSTANCIA_FISCAL'
+          const categoria = Object.values(TipoDocumentoCompareciente).includes(hint as TipoDocumentoCompareciente) || ['INE', 'PASAPORTE', 'TARJETA_RESIDENTE'].includes(hint) ? hint : hint.includes('FISCAL') || hint.includes('CSF') ? 'CONSTANCIA_FISCAL'
             : hint.includes('DOMICILIO') || hint.includes('CFE') ? 'COMPROBANTE_DOMICILIO'
               : hint.includes('CURP') ? 'CURP'
                 : hint.includes('NACIMIENTO') ? 'ACTA_NACIMIENTO'
                   : hint.includes('CONSTITUT') ? 'ACTA_CONSTITUTIVA'
                     : hint.includes('INE') || hint.includes('PASAPORTE') || hint.includes('IDENTIFICACION') ? 'IDENTIFICACION'
                       : 'OTROS';
+          const classification = classifyPartyDocument(categoria);
           const docMaestro = await tx.documento.create({
             data: {
               nombre_original: tempDoc.nombre_original,
@@ -946,7 +949,7 @@ export class ComparecienteAltaSessionService {
             data: {
               compareciente_id: compareciente.id,
               documento_id: docMaestro.id,
-              categoria: categoria as any,
+              ...classification,
               creado_por_id: finalUsuarioId
             }
           });

@@ -430,7 +430,7 @@ export class PrediosService {
         attempted.push(...await Promise.allSettled(links.slice(offset, offset + 2).map(extract)));
       }
       const succeeded = attempted.filter((entry): entry is PromiseFulfilledResult<{ link: typeof links[number]; result: Awaited<ReturnType<typeof extraerPredioDesdeDocumento>> }> => entry.status === 'fulfilled').map((entry) => entry.value);
-      const extractionErrors = attempted.flatMap((entry, index) => entry.status === 'rejected' ? [{ documento_id: links[index].documento_id, nombre: links[index].documento.nombre_original, ...(entry.reason instanceof DocumentarySourceError ? { code: entry.reason.code } : {}), error: entry.reason instanceof Error ? entry.reason.message : 'No fue posible procesar el documento.' }] : []);
+      const extractionErrors: Array<{documento_id:string;nombre:string;code?:string;error:string}> = attempted.flatMap((entry, index) => entry.status === 'rejected' ? [{ documento_id: links[index].documento_id, nombre: links[index].documento.nombre_original, ...(entry.reason instanceof DocumentarySourceError ? { code: entry.reason.code } : {}), error: entry.reason instanceof Error ? entry.reason.message : 'No fue posible procesar el documento.' }] : []);
       if (!succeeded.length) {
         // A configuration, balance or provider gate is not a corrupt document.
         const gatewayFailure = attempted.find((entry) => entry.status === 'rejected' && entry.reason instanceof PlatformDomainError);
@@ -439,6 +439,9 @@ export class PrediosService {
         throw new PredioError(422, 'PREDIO_AI_NO_READABLE_SOURCE', 'No fue posible interpretar ninguno de los documentos seleccionados. Revisa el formato y la disponibilidad de los archivos y vuelve a intentar.');
       }
       const results = succeeded.map((entry) => entry.result);
+      // A fulfilled first pass may still contain a failed review. Keep that
+      // failure in the API and audit instead of presenting the batch as clean.
+      extractionErrors.push(...succeeded.flatMap(({link,result})=>(result.errores || []).map(error=>({documento_id:link.documento_id,nombre:link.documento.nombre_original,code:error.code,error:error.error}))));
       const extractionId = crypto.randomUUID();
       const currentData = current as unknown as Record<string, unknown>;
       const rankAlerts: string[] = [];

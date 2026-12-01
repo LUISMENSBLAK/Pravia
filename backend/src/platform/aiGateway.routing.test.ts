@@ -56,6 +56,23 @@ const adapter = (providerCode: string, output: string, execute = vi.fn()) => ({
 }) as AiProviderAdapter;
 
 describe('AI Gateway versioned routing contract', () => {
+  it('escalamiento usa el modelo aprobado de revisión, no el modelo primario ni el nombre solicitado en payload', async () => {
+    const db = fakeDb({ candidates: [{ providerCode: 'QA_PROVIDER', modelCode: 'economy' }], enabled: [{ provider_code: 'QA_PROVIDER', model_code: 'economy' }, { provider_code: 'QA_PROVIDER', model_code: 'review' }] });
+    db.aiRoutingPolicyVersion.findFirst.mockResolvedValue({ routing_rules_json: { candidates: [{ providerCode: 'QA_PROVIDER', modelCode: 'economy' }], escalation_candidates: [{ providerCode: 'QA_PROVIDER', modelCode: 'review' }] } });
+    const provider = adapter('QA_PROVIDER', 'approved-review');
+    await new AiGateway(db, [provider]).execute({ actor, operationCode: 'QA_STANDARD', billingClass: 'PLATFORM_INCLUDED', idempotencyKey: 'escalation', traceId: 'escalation', routingProfile: 'ESCALATED', payload: { body: { model: 'unapproved-model' } } });
+    expect(provider.execute).toHaveBeenCalledWith(expect.objectContaining({ modelCode: 'review' }));
+    expect(db.aiUsageEvent.update).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ model_code: 'review' }) }));
+  });
+  it('sin política de escalamiento o con modelo deshabilitado no consume ni sustituye por el primario', async () => {
+    for (const configured of [false, true]) {
+      const db = fakeDb();
+      if (configured) db.aiRoutingPolicyVersion.findFirst.mockResolvedValue({ routing_rules_json: { candidates: [{ providerCode: 'QA_PROVIDER', modelCode: 'economy' }], escalation_candidates: [{ providerCode: 'QA_PROVIDER', modelCode: 'disabled-review' }] } });
+      const provider = adapter('QA_PROVIDER', 'should-not-run');
+      await expect(new AiGateway(db, [provider]).execute({ actor, operationCode: 'QA_STANDARD', billingClass: 'PLATFORM_INCLUDED', idempotencyKey: 'blocked-escalation', traceId: 'blocked-escalation', routingProfile: 'ESCALATED', payload: {} })).rejects.toMatchObject({ code: configured ? 'AI_ROUTE_UNAVAILABLE' : 'AI_ESCALATION_NOT_CONFIGURED' });
+      expect(provider.execute).not.toHaveBeenCalled(); expect(db.aiUsageEvent.create).not.toHaveBeenCalled();
+    }
+  });
   it('acota claves compuestas largas sin truncar ni colisionar sus sufijos', async () => {
     const keys = ['A', 'B', 'A'].map(suffix => 'composite-domain-prefix:'.repeat(12) + suffix);
     const traces: string[] = [];

@@ -13,6 +13,7 @@ import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { PageContainer } from "../../components/layout/PageContainer";
 import { useAuth } from "../auth/AuthProvider";
 import { comparecientesService } from "./comparecientes.service";
+import { classificationKey } from './documentClassification';
 import type {
   ComparecienteDetail,
   NewComparecienteDraft,
@@ -290,7 +291,7 @@ export function ComparecienteWorkspace() {
             name: link.documento.nombre_original,
             mimeType: link.documento.mime_type,
             size: link.documento.size_bytes,
-            category: link.categoria,
+            category: classificationKey(link),
             vigencia: link.vigencia || "VIGENTE",
           })),
     [createMode, temporaryDocuments, item],
@@ -418,12 +419,18 @@ export function ComparecienteWorkspace() {
   const classify = async (
     document: WorkspaceDocument,
     vigencia: "VIGENTE" | "HISTORICO",
+    options: { categoria?: string; replaceDocumentId?: string } = {},
   ) => {
     setBusy(true);
     setError("");
     try {
-      await comparecientesService.classifyDocument(id, document.id, vigencia);
-      await refreshDocuments();
+      if (document.temporary) {
+        await comparecientesService.classifyAssistedDocument(sessionId, document.id, options.categoria || document.category || 'OTROS');
+        setTemporaryDocuments(current => current.map(item => item.id === document.id ? { ...item, category: options.categoria || item.category } : item));
+      } else {
+        await comparecientesService.classifyDocument(id, document.id, vigencia, options);
+        await refreshDocuments();
+      }
       setExtractionState("");
     } catch (err) {
       setError(
@@ -431,6 +438,7 @@ export function ComparecienteWorkspace() {
           ? err.message
           : "No pudimos reclasificar el documento.",
       );
+      throw err;
     } finally {
       setBusy(false);
     }
@@ -867,7 +875,7 @@ export function ComparecienteWorkspace() {
               extractionState={extractionState}
               onUpload={upload}
               onDelete={remove}
-              onClassify={createMode ? undefined : classify}
+              onClassify={classify}
               onExtract={extract}
             />
             {!createMode && (item?.datosFuente || []).some((source: any) => source.campo === 'regimen_fiscal') && (

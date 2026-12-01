@@ -11,6 +11,7 @@ const release = [
   '20261130101000_quote_property_simulation',
   '20261130102000_exp006_configured_mapping_origin',
   '20261130103000_predio_page_index_checkpoint',
+  '20261201010000_document_review_routing_profile',
 ] as const;
 const projectRef = 'mkiwijbampubccrpvgga';
 const serviceId = 'srv-d9ts149t0dsc73c0e540';

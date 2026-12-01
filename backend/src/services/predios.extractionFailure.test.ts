@@ -41,6 +41,17 @@ describe('Predios: errores reales de extracción', () => {
     expect(traces.size).toBe(2);
     expect(result.persisted_master).toBe(false);
   });
+  it('informa la revisión parcial por documento y conserva la propuesta sin modificar el maestro',async()=>{
+    const tx={predioDatoFuente:{create:vi.fn().mockResolvedValue({})},auditLog:{create:vi.fn().mockResolvedValue({})}};
+    const service=new PrediosService({$transaction:vi.fn(async work=>work(tx))} as any);
+    vi.spyOn(service,'get').mockResolvedValue({documentos:[source],colindancias:[]} as any);
+    mocks.extract.mockResolvedValue({proveedor:'OpenAI',modelo:'qa',tipo_documental:'PREDIAL',campos:[{campo:'clave_catastral',valor:'CAT-SINTETICO',confianza:'LECTURA_DUDOSA'}],colindancias:[],alertas:['Revisión pendiente'],errores:[{code:'AI_ESCALATION_NOT_CONFIGURED',error:'Revisión ampliada pendiente.'}]});
+    const result=await service.proposeFromDocument(actor,'property',['doc'],'partial');
+    expect(result.errores).toEqual([{documento_id:'doc',nombre:'titulo.pdf',code:'AI_ESCALATION_NOT_CONFIGURED',error:'Revisión ampliada pendiente.'}]);
+    expect(result.propuestas).toHaveLength(1);
+    expect(result.persisted_master).toBe(false);
+    expect(tx.auditLog.create.mock.calls[0][0].data.valores_nuevos.errores).toHaveLength(1);
+  });
   it.each(['AI_EXTERNAL_DISABLED', 'AI_BALANCE_EXHAUSTED', 'AI_OPERATION_DISABLED'])('no atribuye %s a un archivo corrupto', async (code) => {
     const { service, prisma } = setup();
     mocks.extract.mockRejectedValue(new PlatformDomainError(code, 'Revisa la configuración de IA.', 503));

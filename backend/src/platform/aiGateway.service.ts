@@ -18,6 +18,7 @@ export type AiGatewayRequest = {
   traceId: string;
   payload: unknown;
   timeoutMs?: number;
+  routingProfile?: 'ESCALATED';
 };
 
 export type AiProviderResult<T = unknown> = {
@@ -154,7 +155,7 @@ export class AiGateway {
     if (!request.actor.permissions.includes(operation.required_capability as Permission)) {
       throw new PlatformDomainError('AI_PERMISSION_DENIED', 'No tienes permiso para ejecutar esta operación IA.', 403);
     }
-    const candidates = await this.routingCandidates(request.operationCode);
+    const candidates = await this.routingCandidates(request.operationCode, request.routingProfile);
     if (candidates.length === 0) throw new PlatformDomainError('AI_ROUTE_UNAVAILABLE', 'No existe una ruta IA disponible.', 503);
     if (request.billingClass !== 'CUSTOMER_WALLET') return this.executeIncluded<T>(request, operation.allow_fallback, candidates);
     const sku = await this.pricing.activeCommercialSku(`AI_USAGE:${request.operationCode}`);
@@ -353,13 +354,16 @@ export class AiGateway {
     throw lastError || new PlatformDomainError('AI_ROUTE_UNAVAILABLE', 'No existe una ruta IA disponible.', 503);
   }
 
-  private async routingCandidates(operationCode: string): Promise<RoutingCandidate[]> {
+  private async routingCandidates(operationCode: string, profile?: 'ESCALATED'): Promise<RoutingCandidate[]> {
     const policy = await this.db.aiRoutingPolicyVersion.findFirst({
       where: { operation_code: operationCode, active: true, effective_from: { lte: new Date() } },
       orderBy: { version: 'desc' },
     });
-    const rules = policy?.routing_rules_json as { candidates?: RoutingCandidate[] } | null;
-    const candidates = Array.isArray(rules?.candidates) ? rules!.candidates : [];
+    const rules = policy?.routing_rules_json as { candidates?: RoutingCandidate[]; escalation_candidates?: RoutingCandidate[] } | null;
+    if (profile && profile !== 'ESCALATED') throw new PlatformDomainError('AI_ROUTING_PROFILE_INVALID', 'El perfil de revisión IA no es válido.', 400);
+    const route = profile === 'ESCALATED' ? rules?.escalation_candidates : rules?.candidates;
+    if (profile === 'ESCALATED' && (!Array.isArray(route) || !route.length)) throw new PlatformDomainError('AI_ESCALATION_NOT_CONFIGURED', 'La revisión ampliada no tiene un modelo aprobado. Se conserva la primera lectura pendiente de revisión.', 503);
+    const candidates = Array.isArray(route) ? route : [];
     if (candidates.length === 0) throw new PlatformDomainError('AI_ROUTING_NOT_CONFIGURED', 'La ruta IA todavía no está configurada.', 503);
     const enabled = await this.db.aiModelRegistry.findMany({
       where: { enabled: true, OR: candidates.map((candidate) => ({ provider_code: candidate.providerCode, model_code: candidate.modelCode })) },

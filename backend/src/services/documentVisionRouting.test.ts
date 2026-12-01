@@ -24,6 +24,111 @@ const field = (id: string, campo: string, valor: string, confianza: string) => (
 afterEach(() => vi.unstubAllEnvs());
 
 describe('Contrato de visión documental · Gateway simulado, no proveedor real', () => {
+  it('revisa una unidad indeterminada sólo si hay identificador de ficha y nunca aplica el de otra unidad',async()=>{
+    vi.stubEnv('AI_ESCALATION_ENABLED','true');
+    const first=reply({tipo_documental:'AVALUO',objeto:{alcance:'INDETERMINADO'},campos:[],colindancias:[],alertas:[]});
+    const second=reply({tipo_documental:'AVALUO',objeto:{alcance:'MULTIPLE',campo:'cuenta_predial',valor:'QA123',fragmento:'Cuenta predial QA123',pagina:1,paginas_unidad:[1]},campos:[{campo:'cuenta_predial',valor:'QA123',pagina:1,fragmento:'Cuenta predial QA123',confianza:'LECTURA_CLARA'}],colindancias:[],alertas:[]});
+    const execute=vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+    const context={actor,idempotencyKey:'known-unit',traceId:'known-unit',gateway:{execute},propertyTarget:{cuenta_predial:'QA123'}};
+    const result=await extraerPredioDesdeDocumento(photo('unit'),context);
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(result.campos).toEqual([expect.objectContaining({campo:'cuenta_predial',valor:'QA123',confianza:'LECTURA_DUDOSA'})]);
+    const unknown=vi.fn().mockResolvedValue(first);
+    expect((await extraerPredioDesdeDocumento(photo('unit'),{...context,gateway:{execute:unknown},propertyTarget:{}})).campos).toEqual([]);
+    expect(unknown).toHaveBeenCalledTimes(1);
+  });
+  it('conserva la primera lectura pero no su etiqueta CLARA si la revisión requerida falla',async()=>{
+    vi.stubEnv('AI_ESCALATION_ENABLED','true');
+    const execute=vi.fn().mockResolvedValueOnce(reply({tipo_documental:'AVALUO',objeto:{alcance:'UNICO'},campos:[{campo:'valor_avaluo',valor:'1000000.00',confianza:'LECTURA_CLARA'}],colindancias:[],alertas:[]})).mockRejectedValueOnce(new Error('synthetic review failure'));
+    const result=await extraerPredioDesdeDocumento(photo('failed-review'),{actor,idempotencyKey:'review-failure',traceId:'review-failure',gateway:{execute}});
+    expect(result.campos).toEqual([expect.objectContaining({valor:'1000000.00',confianza:'LECTURA_DUDOSA'})]);
+    expect(result.errores?.[0].code).toBe('PROPERTY_REVIEW_FAILED');
+  });
+  it('no conserva el valor del año anterior si la tabla nativa del periodo nuevo está corrupta',async()=>{
+    vi.stubEnv('AI_ESCALATION_ENABLED','false');
+    const pdf=await PDFDocument.create();const page=pdf.addPage();
+    page.drawText('VALOR FISCAL TARIFA PERIODO\n1,234,000.00 0.3 1/2025 - 6/2025\n1,34S,000.00 0.3 1/2026 - 6/2026');
+    const execute=vi.fn().mockResolvedValue(reply({tipo_documental:'PREDIAL',objeto:{alcance:'UNICO'},campos:[{campo:'valor_catastral',valor:'1234000.00',confianza:'LECTURA_CLARA'}],colindancias:[],alertas:[]}));
+    const result=await extraerPredioDesdeDocumento({buffer:Buffer.from(await pdf.save()),mimeType:'application/pdf',nombreOriginal:'predial.pdf',tipoDocumento:'PREDIAL',documentoId:'predial'}, {actor,idempotencyKey:'bad-period',traceId:'bad-period',gateway:{execute}});
+    expect(result.campos).toEqual([]);expect(result.alertas.join(' ')).toContain('No se propuso un valor anterior');
+  });
+  it('no propone la superficie matriz aunque ambas lecturas del avalúo la repitan como clara',async()=>{
+    vi.stubEnv('AI_ESCALATION_ENABLED','true');
+    const data=reply({tipo_documental:'AVALUO',objeto:{alcance:'UNICO',es_condominio:true},campos:[
+      {campo:'superficie_terreno_m2',valor:'550',ambito_superficie:'PREDIO_COMPLETO',fragmento:'Terreno matriz 550 m2',confianza:'LECTURA_CLARA'},
+      {campo:'superficie_construccion_m2',valor:'90.70',ambito_superficie:'UNIDAD_PRIVATIVA',fragmento:'Superficie según escrituras 90.70 m2',confianza:'LECTURA_CLARA'},
+      {campo:'valor_avaluo',valor:'1000000.00',confianza:'LECTURA_CLARA'},
+    ],colindancias:[],alertas:[]});
+    const execute=vi.fn().mockResolvedValue(data);
+    const result=await extraerPredioDesdeDocumento(photo('unit'),{actor,idempotencyKey:'unit-area',traceId:'unit-area',gateway:{execute}});
+    expect(result.campos.map(f=>f.campo)).toEqual(['valor_avaluo']);
+    expect(result.alertas.join(' ')).toContain('No se calcularon ni trasladaron');
+    expect(execute).toHaveBeenCalledTimes(2);
+  });
+  it('un importe idéntico con separadores no crea una contradicción en la revisión',async()=>{
+    vi.stubEnv('AI_ESCALATION_ENABLED','true');
+    const data=(value:string)=>reply({tipo_documental:'AVALUO',objeto:{alcance:'UNICO'},campos:[{campo:'valor_avaluo',valor:value,confianza:'LECTURA_DUDOSA'}],colindancias:[],alertas:[]});
+    const execute=vi.fn().mockResolvedValueOnce(data('1776558.04')).mockResolvedValueOnce(data('1,776,558.040'));
+    const result=await extraerPredioDesdeDocumento(photo('amount'),{actor,idempotencyKey:'decimal-format',traceId:'decimal-format',gateway:{execute}});
+    expect(result.campos).toHaveLength(1);
+    expect(result.alertas.join(' ')).not.toContain('lecturas contradictorias');
+  });
+  it('un aviso SRE no acredita campos ni linderos aunque el modelo los devuelva como claros', async () => {
+    vi.stubEnv('AI_ESCALATION_ENABLED','false');
+    const execute = vi.fn().mockResolvedValue(reply({ tipo_documental:'OTRO', objeto:{ alcance:'UNICO' }, campos:[{campo:'apodo',valor:'UNIDAD INVENTADA',confianza:'LECTURA_CLARA'},{campo:'superficie_terreno_m2',valor:'550',confianza:'LECTURA_CLARA'}], colindancias:[{referencia:'Norte',medida:'20',colindante:'CALLE'}],alertas:[] }));
+    const result = await extraerPredioDesdeDocumento(photo('sre'),{actor,idempotencyKey:'sre-not-title',traceId:'sre-not-title',gateway:{execute}});
+    expect(result.campos).toEqual([]); expect(result.colindancias).toEqual([]);
+    expect(result.alertas.join(' ')).toContain('no acredita el antecedente');
+  });
+  it('un PDF escaneado exige contraste independiente aunque el modelo afirme lectura clara', async () => {
+    vi.stubEnv('AI_ESCALATION_ENABLED','true');
+    const pdf = await PDFDocument.create(); pdf.addPage([180,90]);
+    const execute = vi.fn().mockResolvedValue(reply({ tipo_documental:'CNA',objeto:{alcance:'UNICO'},campos:[{campo:'cuenta_predial',valor:'171111',confianza:'LECTURA_CLARA'}],colindancias:[],alertas:[] }));
+    await extraerPredioDesdeDocumento({buffer:Buffer.from(await pdf.save()),mimeType:'application/pdf',nombreOriginal:'scan.pdf',documentoId:'scan',tipoDocumento:'OTRO'}, {actor,idempotencyKey:'scan-review',traceId:'scan-review',gateway:{execute}});
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(execute.mock.calls[1][0]).toMatchObject({routingProfile:'ESCALATED'});
+  });
+  it('revisa ambas caras de una identificación fotográfica completa aunque la primera se etiquete CLARA', async () => {
+    vi.stubEnv('AI_IDENTITY_LOCAL_ONLY', 'false'); vi.stubEnv('AI_ESCALATION_ENABLED', 'true');
+    const execute = vi.fn().mockResolvedValueOnce(reply({ campos: [field('front','nombre','ELISA','LECTURA_CLARA')], alertas: [] }))
+      .mockResolvedValueOnce(reply({ campos: [field('front','nombre','ELISA','LECTURA_CLARA')], alertas: [] }));
+    await extraerMultiplesDocumentos([{...photo('front'),tipoDocumento:'INE'}, {...photo('back'),tipoDocumento:'INE'}], { actor, idempotencyKey:'both-faces',traceId:'both-faces',gateway:{execute},fullProfile:true });
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(execute.mock.calls[1][0]).toMatchObject({routingProfile:'ESCALATED',payload:{body:{reasoning:{effort:'medium'}}}});
+    const content = execute.mock.calls[1][0].payload.body.input[0].content[0].text;
+    expect(content).toContain('ID: front'); expect(content).toContain('ID: back');
+  }, 15_000); // Includes two bounded local OCR passes, not just the mock.
+  it('Predios descarta domicilio del contribuyente y relee con ruta aprobada sin sobrescribir discrepancias', async () => {
+    vi.stubEnv('AI_ESCALATION_ENABLED', 'true');
+    const scope = { alcance:'UNICO' };
+    const execute = vi.fn().mockResolvedValueOnce(reply({tipo_documental:'CNA',objeto:scope,campos:[{campo:'calle',valor:'DOMICILIO DEL DUEÑO',seccion:'DATOS DEL CONTRIBUYENTE',confianza:'LECTURA_CLARA'},{campo:'cuenta_predial',valor:'171111',confianza:'LECTURA_CLARA'}],colindancias:[],alertas:[]}))
+      .mockResolvedValueOnce(reply({tipo_documental:'CNA',objeto:scope,campos:[{campo:'calle',valor:'CALLE DEL PREDIO',seccion:'DATOS DEL PREDIO',confianza:'LECTURA_CLARA'},{campo:'cuenta_predial',valor:'171112',confianza:'LECTURA_CLARA'}],colindancias:[],alertas:[]}));
+    const result = await extraerPredioDesdeDocumento(photo('property'),{actor,idempotencyKey:'property-review',traceId:'property-review',gateway:{execute}});
+    expect(result.campos).not.toContainEqual(expect.objectContaining({valor:'DOMICILIO DEL DUEÑO'}));
+    expect(result.campos).toContainEqual(expect.objectContaining({campo:'calle',valor:'CALLE DEL PREDIO'}));
+    expect(result.campos.filter(field=>field.campo==='cuenta_predial')).toHaveLength(2);
+    expect(result.campos.filter(field=>field.campo==='cuenta_predial').every(field=>field.confianza==='LECTURA_DUDOSA')).toBe(true);
+    expect(execute.mock.calls[1][0]).toMatchObject({routingProfile:'ESCALATED'});
+    expect(execute.mock.calls[0][0].payload.body.reasoning.effort).toBe('low');
+    expect(execute.mock.calls[1][0].payload.body.reasoning.effort).toBe('medium');
+    expect(execute.mock.calls[0][0].payload.body.max_output_tokens).toBe(8192);
+    expect(execute.mock.calls[1][0].payload.body.max_output_tokens).toBe(16384);
+  });
+  it('no inventa persona física cuando una fuente no permite determinar el tipo', async () => {
+    vi.stubEnv('AI_IDENTITY_LOCAL_ONLY', 'false'); vi.stubEnv('AI_ESCALATION_ENABLED', 'false');
+    const execute = vi.fn().mockResolvedValue(reply({ tipo_persona_detectado: null, campos: [], alertas: [] }));
+    const result = await extraerMultiplesDocumentos([photo('unclassified')], { actor, idempotencyKey: 'person-type-null', traceId: 'person-type-null', gateway: { execute } });
+    expect(result.tipo_persona_detectado).toBeUndefined();
+    expect(execute).toHaveBeenCalledOnce();
+  });
+  it('lotes con PF y PM distintas requieren revisión y no escogen la primera', async () => {
+    vi.stubEnv('AI_IDENTITY_LOCAL_ONLY', 'false'); vi.stubEnv('AI_ESCALATION_ENABLED', 'false'); vi.stubEnv('AI_IDENTITY_EXTRACTION_BATCH_DOCUMENTS', '1');
+    const execute = vi.fn().mockResolvedValueOnce(reply({ tipo_persona_detectado: 'MORAL', campos: [], alertas: [] })).mockResolvedValueOnce(reply({ tipo_persona_detectado: 'FISICA', campos: [], alertas: [] }));
+    const result = await extraerMultiplesDocumentos([photo('company'), photo('representative')], { actor, idempotencyKey: 'person-type-conflict', traceId: 'person-type-conflict', gateway: { execute } });
+    expect(result.tipo_persona_detectado).toBeUndefined();
+    expect(result.alertas.join(' ')).toContain('discrepan sobre el tipo de persona');
+    expect(execute).toHaveBeenCalledTimes(2);
+  });
   it('bloquea un condominio de 97 páginas sin unidad o selección y transmite sólo los rásteres escogidos', async () => {
     const pdf = await PDFDocument.create();
     for (let i=1;i<=97;i+=1) {
@@ -190,6 +295,7 @@ describe('Contrato de visión documental · Gateway simulado, no proveedor real'
   });
 
   it('una foto sin campos provoca una segunda lectura high y no inventa datos si sigue ilegible', async () => {
+    vi.stubEnv('OPENAI_DOCUMENT_ESCALATION_REASONING_EFFORT', 'high');
     vi.stubEnv('AI_IDENTITY_LOCAL_ONLY', 'false'); vi.stubEnv('AI_ESCALATION_ENABLED', 'true');
     const execute = vi.fn().mockResolvedValue(reply({ campos: [], alertas: ['Texto ilegible'] }));
     const result = await extraerMultiplesDocumentos([photo('illegible')], { actor, idempotencyKey: 'blank', traceId: 'blank', gateway: { execute } });
@@ -218,6 +324,7 @@ describe('Contrato de visión documental · Gateway simulado, no proveedor real'
   });
 
   it('si falla la revisión ampliada conserva la primera lectura como parcial, sin ocultar el fallo', async () => {
+    vi.stubEnv('OPENAI_DOCUMENT_ESCALATION_REASONING_EFFORT', 'high');
     vi.stubEnv('AI_IDENTITY_LOCAL_ONLY', 'false'); vi.stubEnv('AI_ESCALATION_ENABLED', 'true');
     const execute = vi.fn().mockResolvedValueOnce(reply({ campos: [field('photo', 'nombre', 'ELISA', 'LECTURA_DUDOSA')], alertas: [] }))
       .mockRejectedValueOnce(new PlatformDomainError('AI_PROVIDER_TIMEOUT', 'Tiempo agotado', 504));

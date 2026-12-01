@@ -1,6 +1,6 @@
 import { canonicalExtractedValue, consolidateExtractedFields, isAbsentDocumentValue, type ExtractionField } from './documentExtraction';
 import { hasValidIdentifierStructure } from './mexicanIdentity';
-import { mrzCheckDigit } from './machineReadableIdentity';
+import { mrzCheckDigit, readInePrintedValidity } from './machineReadableIdentity';
 
 export type PartySource = 'INE' | 'PASSPORT' | 'CURP' | 'CSF' | 'BIRTH' | 'MARRIAGE' | 'ADDRESS' | 'GENERAL';
 type SourceDocument = { documentoId: string; tipoDocumento?: string; nombreOriginal: string };
@@ -20,6 +20,7 @@ export function partySource(label: string): PartySource | undefined {
 /** Treat the default upload category as a hint, not proof of document type.
  * This only routes supplemental readers; their results still need evidence. */
 export function partySupplementalReaderKind(declared: string, filename: string): string {
+  if (declared === 'INE') return 'IDENTIFICACION';
   if (declared !== 'OTRO' && declared !== 'IDENTIFICACION') return declared;
   const source = partySource(filename);
   if (source === 'PASSPORT') return 'PASAPORTE';
@@ -47,12 +48,13 @@ export function readBirthCertificateDate(text: string) {
   return /^\d{4}-\d{2}-\d{2}$/.test(value) ? { value, fragmento: `Datos de la persona registrada · Fecha de nacimiento: ${literals[0]}` } : undefined;
 }
 
-type Sources = Map<string, { kind: PartySource; name: string }>;
+type Sources = Map<string, { kind: PartySource; name: string; explicitAddress?: boolean }>;
 export function partyDocumentSources(documents: SourceDocument[], readings: Array<{ documento_id?: string; tipo_documental?: string }> = []): Sources {
   const sources: Sources = new Map();
   for (const doc of documents) {
     const kind = partySource(doc.tipoDocumento || '') || partySource(doc.nombreOriginal);
-    if (kind) sources.set(doc.documentoId, { kind, name: doc.nombreOriginal });
+    if (kind) sources.set(doc.documentoId, { kind, name: doc.nombreOriginal,
+      ...(partySource(doc.tipoDocumento || '') === 'ADDRESS' ? { explicitAddress: true } : {}) });
   }
   for (const reading of readings) {
     if (!reading.documento_id || !reading.tipo_documental) continue;
@@ -90,13 +92,34 @@ export function consolidatePartyDocuments(fields: ExtractionField[], sources: So
   input = input.filter(field => field.verificacion_local !== 'MRZ_TD3_AMBIGUO');
   if (personType === 'MORAL') return { ...consolidateExtractedFields(input), excludedDocumentIds, reviewWarnings };
   input = input.map(field => {
+    if (field.campo === 'sexo' && byId(field) === 'INE' && /^SEXO\s+(?:M|H)$/.test(normalizeDocumentText(field.fragmento || ''))) {
+      if (field.valor.trim().toUpperCase() === 'M') return { ...field, valor: 'FEMENINO' };
+      if (field.valor.trim().toUpperCase() === 'H') return { ...field, valor: 'MASCULINO' };
+    }
     const isIssue = field.campo === 'fecha_expedicion_identificacion';
     const label = isIssue ? /\b(?:EMISION|EXPEDICION)\b/ : /\b(?:VIGENCIA|VENCIMIENTO)\b/;
-    if (byId(field) !== 'INE' || (!isIssue && field.campo !== 'fecha_vencimiento_identificacion') || !/^(?:19|20)\d{2}$/.test(field.valor.trim()) || !label.test(normalizeDocumentText(field.fragmento || '')) || !field.fragmento?.includes(field.valor.trim())) return field;
+    const validityStart = isIssue && readInePrintedValidity(field.fragmento || '')?.startYear === field.valor.trim();
+    if (byId(field) !== 'INE' || (!isIssue && field.campo !== 'fecha_vencimiento_identificacion') || !/^(?:19|20)\d{2}$/.test(field.valor.trim()) || (!label.test(normalizeDocumentText(field.fragmento || '')) && !validityStart) || !field.fragmento?.includes(field.valor.trim())) return field;
     const year = field.valor.trim(); // The extractor emits a bare year only for the labelled field.
     const fragmento = `${field.fragmento || year} · Convención PRAVIA: ${isIssue ? '1 de enero del año de expedición' : '31 de diciembre del año de vencimiento'}.`;
     return { ...field, valor: `${year}-${isIssue ? '01-01' : '12-31'}`, fragmento };
   });
+  // A visual reader may return only the validity range. Complete the user's
+  // explicit INE date convention from that labelled evidence, not from the
+  // registration year or from a passport's MRZ.
+  for (const [id, source] of sources) {
+    if (source.kind !== 'INE') continue;
+    const own = input.filter(field => field.documento_id === id);
+    const labelled = own.map(field => ({ field, validity: readInePrintedValidity(field.fragmento || '') })).filter(row => row.validity);
+    const intervals = new Set(labelled.map(row => `${row.validity!.startYear}-${row.validity!.year}`));
+    if (intervals.size !== 1) continue;
+    const evidence = labelled[0];
+    for (const [campo, valor] of [
+      ['fecha_expedicion_identificacion', `${evidence.validity!.startYear}-01-01`],
+      ['fecha_vencimiento_identificacion', `${evidence.validity!.year}-12-31`],
+    ]) if (!own.some(field => field.campo === campo)) input.push({ ...evidence.field, campo, valor,
+      fragmento: `${evidence.validity!.fragmento} · Convención PRAVIA: ${campo.includes('expedicion') ? '1 de enero del año inicial' : '31 de diciembre del año final'}.` });
+  }
   const candidates = [...sources.keys()].flatMap(id => {
     const own = input.filter(field => field.documento_id === id && nameKeys.includes(field.campo));
     if (!own.some(field => field.campo === 'nombre')) return [];
@@ -216,8 +239,18 @@ export function consolidatePartyDocuments(fields: ExtractionField[], sources: So
     result.needsEscalation = true;
   } else if (selectedName) {
     const seen = new Set([selectedName.key, ...(corroboratedSurname ? [`${selectedName.key} ${compareName(corroboratedSurname.valor)}`] : [])]);
+    const incompletePrimary = !selectedName.own.some(field => field.campo === 'apellido_materno');
     const aliases = candidates.filter(item => {
       if (excludedDocumentIds.includes(item.id) || !item.unambiguous || !item.own.every(field => field.confianza === 'LECTURA_CLARA') || seen.has(item.key)) return false;
+      if (incompletePrimary && item.key.startsWith(`${selectedName.key} `) && ['nombre', 'apellido_paterno'].every(key => {
+        const primary = selectedName.own.find(field => field.campo === key);
+        return primary && item.own.some(field => field.campo === key && compareName(field.valor) === compareName(primary.valor));
+      })) {
+        // A missing component is not a second legal identity. Do not invent its
+        // segmentation; keep its documentary evidence for human review.
+        reviewWarnings.push(`${sources.get(item.id)?.name || 'Documento'}: el nombre incluye un apellido que no se obtuvo de la identificación principal. Coteja el apellido pendiente; no se registró como alias.`);
+        return false;
+      }
       seen.add(item.key); return true;
     });
     if (aliases.length) {
@@ -237,7 +270,7 @@ export function proposePartyAddresses(addresses: Address[], sources: Sources, pr
   const eligible = addresses.flatMap(address => {
     const source = sources.get(address.documento_id || '');
     if (!source || address.confianza === 'LECTURA_DEFICIENTE' || !address.calle) return [];
-    return [{ ...address, localidad: address.localidad || address.ciudad, kind: source.kind, fuente: source.name }];
+    return [{ ...address, localidad: address.localidad || address.ciudad, kind: source.kind, fuente: source.name, explicitAddress: source.explicitAddress }];
   });
   const firstUnambiguous = (items: typeof eligible) => new Set(items.map(item => Object.keys(addressFields).map(key => compareName(item[key as keyof typeof addressFields] || '')).join('|'))).size === 1 ? items[0] : undefined;
   const fiscalAddresses = eligible.filter(item => item.kind === 'CSF' && item.tipo_sugerido === 'FISCAL');
@@ -262,7 +295,14 @@ export function proposePartyAddresses(addresses: Address[], sources: Sources, pr
   }
   const nameParts = (value: string) => normalizeDocumentText(value).split(' ').filter(Boolean).sort().join(' ');
   const documentedHolder = nameParts(holderName);
-  const groups = [eligible.filter(item => item.kind === 'ADDRESS' && item.titular_confirmado === true && documentedHolder.includes(' ') && nameParts(item.titular_literal || '') === documentedHolder), eligible.filter(item => item.kind === 'INE' && item.numero_exterior && item.colonia && item.codigo_postal && item.municipio && item.estado), eligible.filter(item => item.kind === 'GENERAL'), fiscal ? [fiscal] : []];
+  const ownerMatches = (item: (typeof eligible)[number]) => item.titular_confirmado === true
+    && documentedHolder.includes(' ') && nameParts(item.titular_literal || '') === documentedHolder;
+  // The user's explicit classification selects address evidence, not the
+  // identity of the utility account holder. Do not silently use an old generales address.
+  const explicitAddresses = eligible.filter(item => item.kind === 'ADDRESS' && item.explicitAddress).map(item =>
+    ownerMatches(item) ? item : { ...item, confianza: 'LECTURA_DUDOSA' as const,
+      fragmento: [item.fragmento, 'Comprobante clasificado expresamente como domicilio; titular no corroborado. Confirma su relación con el compareciente.'].filter(Boolean).join(' · ') });
+  const groups = [explicitAddresses, eligible.filter(item => item.kind === 'ADDRESS' && ownerMatches(item)), eligible.filter(item => item.kind === 'INE' && item.numero_exterior && item.colonia && item.codigo_postal && item.municipio && item.estado), eligible.filter(item => item.kind === 'GENERAL'), fiscal ? [fiscal] : []];
   const residential = firstUnambiguous(groups.find(group => group.length) || []);
   const fiscalFallback = !fiscalFileUnavailable && ![...sources.values()].some(item => item.kind === 'CSF') && !fiscal;
   return ([['particular', residential], ['fiscal', fiscal || (fiscalFallback ? residential : undefined)]] as const).flatMap(([type, address]) => address ? Object.entries(addressFields).flatMap(([key, suffix]) => {

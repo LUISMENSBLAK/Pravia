@@ -3,7 +3,8 @@ import { pendingReleaseMigrations, releaseMigrationApplies, releaseMigrationUrl,
 
 const historical = '20261126000000_exp006_manual_selection';
 const release = ['20261130100000_quote_provisional_client', '20261130101000_quote_property_simulation',
-  '20261130102000_exp006_configured_mapping_origin', '20261130103000_predio_page_index_checkpoint'];
+  '20261130102000_exp006_configured_mapping_origin', '20261130103000_predio_page_index_checkpoint',
+  '20261201010000_document_review_routing_profile'];
 const manifest = new Map([historical, ...release].map(name => [name, 'fixture-hash']));
 const applied = (name: string) => ({ migration_name: name, checksum: 'fixture-hash', finished_at: new Date(), rolled_back_at: null });
 const prodEnv = { NODE_ENV: 'production' as const, RENDER: 'true', RENDER_SERVICE_ID: 'srv-d9ts149t0dsc73c0e540',
@@ -47,5 +48,10 @@ describe('conjunto fijo para la migración de release en Render', () => {
   it('detiene el arranque si hubo una aplicación fallida o cambió un archivo aplicado', () => {
     expect(() => pendingReleaseMigrations(manifest, [applied(historical), { ...applied(release[0]), finished_at: null }])).toThrow('RELEASE_MIGRATION_LEDGER_FAILED');
     expect(() => pendingReleaseMigrations(manifest, [{ ...applied(historical), checksum: 'no coincide' }])).toThrow('RELEASE_MIGRATION_CHECKSUM_MISMATCH');
+  });
+  it('admite sólo la migración nueva cuando el corte anterior ya está aplicado',()=>{
+    const rows=[applied(historical),...release.slice(0,-1).map(applied)];
+    expect(pendingReleaseMigrations(manifest,rows)).toEqual(['20261201010000_document_review_routing_profile']);
+    expect(pendingReleaseMigrations(manifest,[...rows,applied(release[release.length-1])])).toEqual([]);
   });
 });

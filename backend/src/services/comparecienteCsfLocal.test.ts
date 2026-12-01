@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
 import { extraerMultiplesDocumentos } from './openaiDocument.service';
 
@@ -19,6 +19,19 @@ async function syntheticPdf() {
 }
 
 describe('Compareciente · CSF local compartible', () => {
+  afterEach(() => vi.unstubAllEnvs());
+  it('un lote local no declara leídos actas/generales que no pudo analizar y conserva los datos fiscales obtenidos', async () => {
+    vi.stubEnv('AI_IDENTITY_LOCAL_ONLY', 'true');
+    const execute = vi.fn(async () => { throw new Error('No external call allowed'); });
+    const result = await extraerMultiplesDocumentos([
+      { buffer: await syntheticPdf(), mimeType: 'application/pdf', tipoDocumento: 'CONSTANCIA_FISCAL', documentoId: 'csf', nombreOriginal: 'CSF-QA.pdf' },
+      { buffer: Buffer.from('not analyzed'), mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', tipoDocumento: 'OTROS', documentoId: 'general', nombreOriginal: 'GENERALES-QA.docx' },
+    ], { actor: {} as any, idempotencyKey: 'local-partial', traceId: 'local-partial', fullProfile: true, gateway: { execute } as any });
+    expect(execute).not.toHaveBeenCalled();
+    expect(result.errores).toEqual([expect.objectContaining({ documento_id: 'general', code: 'DOCUMENT_LOCAL_MODE_REQUIRES_EXTERNAL' })]);
+    expect(result.campos).toContainEqual(expect.objectContaining({ campo: 'rfc', documento_id: 'csf' }));
+    expect(result.resumen_ejecutivo).toContain('parcial');
+  });
   it('lee bytes reales, detecta los dos regímenes y no invoca AI Gateway ni wallet', async () => {
     const buffer = await syntheticPdf();
     let gatewayCalled = false;

@@ -2,6 +2,26 @@ import { describe, expect, it } from 'vitest';
 import { consolidateExtractedFields } from './documentExtraction';
 
 describe('consolidateExtractedFields', () => {
+  it('un intervalo INE idéntico con espacios no es una vigencia contradictoria', () => {
+    const result = consolidateExtractedFields(['2023 - 2033','2023–2033'].map(valor=>({campo:'vigencia_ine',valor,confianza:'LECTURA_CLARA' as const})));
+    expect(result.values.vigencia_ine).toBe('2023-2033'); expect(result.conflicts).toEqual([]);
+  });
+  it('no propone separadores de tablas ni un prefijo de país como teléfono', () => {
+    for (const value of ['|', ' | | ', '___', '—']) expect(consolidateExtractedFields([{ campo:'dom_fiscal_interior', valor:value, confianza:'LECTURA_CLARA' }]).values).toEqual({});
+    const incomplete = consolidateExtractedFields([{ campo:'telefono', valor:'+52', confianza:'LECTURA_CLARA', documento_id:'generales' }]);
+    expect(incomplete.values.telefono).toBeUndefined();
+    expect(incomplete.proposals.telefono.estado).toBe('EN_CONFLICTO');
+    expect(incomplete.escalationDocumentIds).toEqual(['generales']);
+    expect(consolidateExtractedFields([{ campo:'telefono', valor:'+52 (311) 123-4567', confianza:'LECTURA_CLARA' }]).values.telefono).toBe('+52 (311) 123-4567');
+  });
+  it('correo sólo cambia en mayúsculas: no crea conflicto y conserva documento, página y fragmento literal', () => {
+    const result = consolidateExtractedFields([
+      { campo: 'correo', valor: 'Contacto@Example.test', confianza: 'LECTURA_CLARA', documento_id: 'generales', fuente: 'Generales.docx', pagina: 2, fragmento: 'Correo: Contacto@Example.test' },
+      { campo: 'correo_electronico', valor: 'CONTACTO@EXAMPLE.TEST', confianza: 'LECTURA_CLARA', documento_id: 'generales-2', pagina: 3 },
+    ]);
+    expect(result.conflicts).toEqual([]);
+    expect(result.proposals.correo).toMatchObject({ documento_id: 'generales', pagina: 2, fragmento: 'Correo: Contacto@Example.test', valor: 'Contacto@Example.test' });
+  });
   it('no convierte N/A ni pendientes documentales en datos; conserva nombres reales como SIN NOMBRE y S/N', () => {
     for (const value of ['N/A','NO APLICA','NO_APLICA','PENDIENTE DE INFORMACIÓN','DATO NO ENCONTRADO','SIN DATOS']) {
       expect(consolidateExtractedFields([{campo:'regimen_matrimonial',valor:value,confianza:'LECTURA_CLARA'}]).values).toEqual({});

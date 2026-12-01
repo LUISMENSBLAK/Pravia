@@ -1,8 +1,24 @@
 import { describe, expect, it } from 'vitest';
-import { locateLiteralPropertyDescription, orderPropertyCandidates, propertyDocumentKind, propertyIdentityMismatch, propertyScopePages, propertyTargetFrom, type PropertyDocumentKind } from './propertyDocumentPolicy';
+import { locateLiteralPropertyDescription, orderPropertyCandidates, propertyDocumentKind, propertyIdentityMismatch, propertyScopePages, propertyTargetFrom, isUnitSurfaceEvidence, propertyNumericLiteralMatches, type PropertyDocumentKind } from './propertyDocumentPolicy';
 
 const reading = (campo: string, valor: string, tipo: PropertyDocumentKind, principal = false) => ({ campo, valor, tipo, principal, confianza: 'LECTURA_CLARA' });
 describe('Predios: evidencia por campo', () => {
+  it('no acredita una cifra distinta al literal ni repara números por su importe escrito',()=>{
+    expect(propertyNumericLiteralMatches('1776558.04','Valor final: $1,776,558.04')).toBe(true);
+    expect(propertyNumericLiteralMatches('$ 1,776,558.040 MXN','Valor final: $1,776,558.04')).toBe(true);
+    expect(propertyNumericLiteralMatches('1176558.04','Valor final: $1,776,558.04')).toBe(false);
+    expect(propertyNumericLiteralMatches('1000','Valor final: mil pesos')).toBe(false);
+    expect(propertyNumericLiteralMatches('345000','Valor $1,34S,000.00')).toBe(false);
+    expect(propertyNumericLiteralMatches('90.70','Unidad QA construcción: 90.700 m2')).toBe(true);
+  });
+  it('no traslada terreno matriz, áreas comunes ni superficie genérica al área privativa',()=>{
+    expect(isUnitSurfaceEvidence({campo:'superficie_terreno_m2',ambito_superficie:'PREDIO_COMPLETO',fragmento:'Terreno 550 m2'},true)).toBe(false);
+    expect(isUnitSurfaceEvidence({campo:'superficie_construccion_m2',ambito_superficie:'UNIDAD_PRIVATIVA',fragmento:'Superficie según escrituras 90.70 m2'},true)).toBe(false);
+    expect(isUnitSurfaceEvidence({campo:'superficie_construccion_m2',ambito_superficie:'UNIDAD_PRIVATIVA',fragmento:'Construcción total del condominio 2271.47 m2'},true)).toBe(false);
+    expect(isUnitSurfaceEvidence({campo:'superficie_construccion_m2',fragmento:'Construcción 90.70 m2'},true)).toBe(false);
+    expect(isUnitSurfaceEvidence({campo:'superficie_construccion_m2',ambito_superficie:'UNIDAD_PRIVATIVA',fragmento:'Unidad QA superficie construida 90.70 m2'},true)).toBe(true);
+    expect(isUnitSurfaceEvidence({campo:'superficie_terreno_m2',fragmento:'Terreno 550 m2'},false)).toBe(true);
+  });
   it('jerarquiza independientemente dirección y descripción y no propone datos manuales', () => {
     const fields = [reading('calle','Acta','ANTECEDENTE'), reading('calle','Predial','PREDIAL'), reading('descripcion','Pasaje exacto','ANTECEDENTE'), reading('descripcion','Resumen','CNA'), reading('valor_operacion','3000','ANTECEDENTE'), reading('apodo','LOTE','ANTECEDENTE')];
     expect(orderPropertyCandidates('calle',fields)).toMatchObject({ selected:{ valor:'Predial' }, conflict:true, unresolved:false });

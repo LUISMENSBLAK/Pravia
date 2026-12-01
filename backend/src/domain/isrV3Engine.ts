@@ -3,7 +3,7 @@ import type { ISRRateBracket, ISRRuleSetSnapshot } from './isrTaxEngine';
 import { fullFiscalYears, updateISRAcquisition, type ISRAcquisitionHistorical } from './isrAcquisitionUpdate';
 
 const Decimal = Prisma.Decimal;
-export const ISR_V3_CALCULATION_REVISION = '2026-11-21.2';
+export const ISR_V3_CALCULATION_REVISION = '2026-12-01.1';
 
 export type ISRV3LegalStatus =
   | 'GRAVADO'
@@ -25,6 +25,7 @@ export type ISRV3PropertyType =
 
 export type ISRV3AcquisitionLayer = {
   id: string;
+  component?: 'TERRENO' | 'CONSTRUCCION' | 'AMBOS';
   percentage: string;
   acquisitionAct: 'ONEROSA' | 'HERENCIA' | 'DONACION' | 'OTRO';
   legalDate: string;
@@ -51,6 +52,7 @@ export type ISRV3Party = {
   percentage: string;
   acquisitionLayers?: ISRV3AcquisitionLayer[];
   foreignGainOption?: { requested: boolean; requirementsVerified: boolean; source: string };
+  foreignAcquisitionAssessment?: { authorityAppraisalVerified: boolean; source: string };
   acquisitionExemption?: { applies: boolean; legalReference: string; verified: boolean };
   homeExemption?: {
     requested: boolean;
@@ -264,6 +266,72 @@ const distribution = (party: ISRV3Party, tax: Prisma.Decimal, gain: Prisma.Decim
     traces: [trace(rules.statePaymentRate, { ganancia: serialized(gain), tasa: rate.toFixed(), isrDeterminado: serialized(tax) }, 'min(ISR determinado, ganancia × tasa / 100); remanente = ISR − pago entidad', state, 'Distribución LISR 127; conserva la suma exacta del pago provisional.')] };
 };
 
+/** RLISR 200: one effective rate over the sum of annualized component gains.
+ * Component ownership percentages are independent, never added together as if
+ * a later construction were a second purchase of ownership in the land. Old,
+ * ambiguous acquisition layers remain pending until classified by the user. */
+const calculateDifferentDates = (input: ISRV3Input, rules: ISRV3RuleSnapshot, party: ISRV3Party): ISRV3PartyResult => {
+  const route = 'PF_MEXICO_FECHAS_DISTINTAS';
+  const layers = party.acquisitionLayers || [];
+  const land = layers.filter(item => item.component === 'TERRENO');
+  const building = layers.filter(item => item.component === 'CONSTRUCCION');
+  if (layers.length !== 2 || land.length !== 1 || building.length !== 1) return pending(party, route, ['identifica una adquisición de terreno y una de construcción; no se aplica a toda la ganancia la fecha más antigua']);
+  if (party.homeExemption?.requested) return pending(party, route, ['distribución documentada de la exención por componente con fechas distintas']);
+  const landCost = acquisitionCost({ ...party, acquisitionLayers: land }, input.operationDate, rules, true);
+  const buildingCost = acquisitionCost({ ...party, acquisitionLayers: building }, input.operationDate, rules, false);
+  const missing = [...landCost.missing, ...buildingCost.missing];
+  if (!rules.minimumAcquisitionPercent) missing.push('porcentaje de costo mínimo LISR121_MIN_ACQUISITION_PERCENT verificado');
+  // Each layer must describe ONLY its component, even if it is historical.
+  if (land[0].historical ? land[0].historical.separation !== 'EXPLICIT' || money(land[0].historical.construction || '0', 'construcción en terreno').gt(0) : money(land[0].adjustedConstructionCost, 'construcción en terreno').gt(0)) missing.push('la adquisición de terreno no debe incluir costo de construcción');
+  if (building[0].historical ? building[0].historical.separation !== 'EXPLICIT' || !String(building[0].historical.land ?? '').trim() || money(building[0].historical.land!, 'terreno en construcción').gt(0) : money(building[0].adjustedLandCost, 'terreno en construcción').gt(0)) missing.push('la adquisición de construcción debe declarar costo de terreno cero y separación explícita');
+  const deductions = input.deductions.filter(item => !item.paidByPartyId || item.paidByPartyId === party.id);
+  missing.push(...deductions.filter(item => !item.verified).map(item => `verificación de deducción ${item.concept || item.id}`));
+  if (missing.length) return pending(party, route, [...new Set(missing)]);
+  const share = percent(party.percentage, `porcentaje de ${party.name}`).div(100);
+  const landIncome = money(input.values.landSale, 'precio terreno').times(share);
+  const buildingIncome = money(input.values.constructionSale, 'precio construcción').times(share);
+  if (landIncome.lte(0) || buildingIncome.lte(0)) return pending(party, route, ['precio positivo documentado para terreno y construcción']);
+  const gross = landIncome.plus(buildingIncome);
+  const totalCost = landCost.total.plus(buildingCost.total);
+  const minimumCost = gross.times(percent(rules.minimumAcquisitionPercent!.value, 'porcentaje de costo mínimo').div(100));
+  if (totalCost.lt(minimumCost)) return pending(party, route, ['criterio verificado de distribución del costo mínimo entre componentes con fechas distintas']);
+  const appliedCost = Decimal.max(totalCost, minimumCost);
+  // Apply the 10% floor ONCE, then allocate that same cost. No second floor
+  // per component and no second ownership proration on documented costs.
+  const appliedLand = appliedCost.times(totalCost.gt(0) ? landCost.total.div(totalCost) : landIncome.div(gross));
+  const appliedBuilding = appliedCost.minus(appliedLand);
+  let landDeductions = new Decimal(0), buildingDeductions = new Decimal(0);
+  for (const item of deductions) {
+    const amount = money(item.amount, item.concept).times(item.paidByPartyId ? 1 : share);
+    if (item.component === 'TERRENO') landDeductions = landDeductions.plus(amount);
+    else if (item.component === 'CONSTRUCCION') buildingDeductions = buildingDeductions.plus(amount);
+    else { const allocatedLand = amount.times(landIncome.div(gross)); landDeductions = landDeductions.plus(allocatedLand); buildingDeductions = buildingDeductions.plus(amount.minus(allocatedLand)); }
+  }
+  const landGain = landIncome.minus(appliedLand).minus(landDeductions);
+  const buildingGain = buildingIncome.minus(appliedBuilding).minus(buildingDeductions);
+  if (landGain.lt(0) || buildingGain.lt(0)) return pending(party, route, ['tratamiento verificado de pérdidas por componente; no se compensan automáticamente']);
+  const operation = new Date(`${input.operationDate}T00:00:00Z`);
+  const landYears = Math.max(1, Math.min(rules.saleRuleSet.yearsCap, fullFiscalYears(landCost.earliest!, operation)));
+  const buildingYears = Math.max(1, Math.min(rules.saleRuleSet.yearsCap, fullFiscalYears(buildingCost.earliest!, operation)));
+  const annualBase = landGain.div(landYears).plus(buildingGain.div(buildingYears));
+  const gain = landGain.plus(buildingGain);
+  if (annualBase.gt(0) && !rules.saleRuleSet.brackets.some(item => annualBase.gte(item.lower) && (item.upper === null || annualBase.lte(item.upper)))) return pending(party, route, ['tramo vigente de tarifa para la base acumulable conjunta']);
+  const annualTax = annualBase.gt(0) ? tariffTax(annualBase, rules.saleRuleSet.brackets) : new Decimal(0);
+  const effectiveRate = annualBase.gt(0) ? annualTax.div(annualBase) : new Decimal(0);
+  const tax = gain.times(effectiveRate);
+  return {
+    partyId: party.id, partyName: party.name, status: gain.gt(0) ? 'GRAVADO' : 'NO_GENERADO', amount: serialized(tax), taxableBase: serialized(gain), exemptAmount: '0.00', route,
+    reason: 'Terreno y construcción con fechas distintas: ganancias y años separados, tasa efectiva conjunta conforme al RLISR 200.', missing: [],
+    traces: [...landCost.traces, ...buildingCost.traces, trace({ ruleId: 'RLISR200_DIFFERENT_DATES', ruleVersion: ISR_V3_CALCULATION_REVISION, legalReference: 'RLISR artículo 200; https://wwwmat.sat.gob.mx/articulo/18859/articulo-200' }, {
+      ingresoTerreno: serialized(landIncome), ingresoConstruccion: serialized(buildingIncome), costoTerreno: serialized(appliedLand), costoConstruccion: serialized(appliedBuilding),
+      deduccionesTerreno: serialized(landDeductions), deduccionesConstruccion: serialized(buildingDeductions), gananciaTerreno: serialized(landGain), gananciaConstruccion: serialized(buildingGain),
+      anosTerreno: String(landYears), anosConstruccion: String(buildingYears), baseAcumulable: annualBase.toFixed(8), impuestoTarifa: annualTax.toFixed(8), tasaEfectiva: effectiveRate.toFixed(12), tarifa: rules.saleRuleSet.key, versionTarifa: rules.saleRuleSet.version,
+    }, 'base = gananciaTerreno / añosTerreno + gananciaConstrucción / añosConstrucción; tasa = tarifa(base) / base; ISR = tasa × (gananciaTerreno + gananciaConstrucción)', tax, 'Una sola tarifa sobre la suma de ganancias acumulables, sin redondear prematuramente la tasa efectiva.')],
+    acquisitionWorksheet: { updatedCost: serialized(totalCost), minimumCost: serialized(minimumCost), appliedCost: serialized(appliedCost), appliedDeductions: serialized(landDeductions.plus(buildingDeductions)), taxableRatio: '1.0000000000' },
+    distribution: distribution(party, tax, gain, rules),
+  };
+};
+
 const calculateSale = (input: ISRV3Input, rules: ISRV3RuleSnapshot, party: ISRV3Party): ISRV3PartyResult => {
   if (party.subjectType === 'PM_TITULO_II' || party.subjectType === 'PM_TITULO_III') {
     return noAplica(party, 'PERSONA_MORAL', 'La herramienta notarial v3 no aplica automáticamente la ruta de persona física a una persona moral.');
@@ -290,6 +358,7 @@ const calculateSale = (input: ISRV3Input, rules: ISRV3RuleSnapshot, party: ISRV3
   }
   if (party.fiscalResidence === 'EXTRANJERO' && !party.foreignGainOption?.source.trim()) return pending(party, 'EXTRANJERO_OPCION_GANANCIA', ['fuente de verificación de la opción sobre ganancia']);
   if (party.fiscalResidence === 'EXTRANJERO' && !rules.foreignGainRate) return pending(party, 'EXTRANJERO_OPCION_GANANCIA', ['tasa máxima vigente verificada de LISR 152 para LISR 160']);
+  if (party.fiscalResidence === 'MEXICO' && !input.property.sameAcquisitionDate && input.property.type !== 'TERRENO') return calculateDifferentDates(input, rules, party);
   let exempt = new Decimal(0);
   const exemptionTraces: ISRV3Trace[] = [];
   if (party.homeExemption?.requested) {
@@ -366,13 +435,17 @@ const calculateSale = (input: ISRV3Input, rules: ISRV3RuleSnapshot, party: ISRV3
 };
 
 const calculateAcquisition = (input: ISRV3Input, rules: ISRV3RuleSnapshot, party: ISRV3Party): ISRV3PartyResult => {
+  if (party.fiscalResidence === 'POR_DETERMINAR') return pending(party, 'ADQUISICION_RESIDENCIA_POR_DETERMINAR', [`residencia fiscal de ${party.name}`]);
+  if (party.fiscalResidence === 'EXTRANJERO' && party.subjectType !== 'PF') return pending(party, 'ADQUISICION_EXTRANJERO_SUJETO', ['tratamiento verificado del adquirente persona moral residente en el extranjero']);
   if (party.subjectType === 'PM_TITULO_II') return noAplica(party, 'ADQUISICION_PM_TITULO_II', 'RLISR 217 no se aplica indiscriminadamente a personas morales del Título II.');
   if (!['PF', 'PM_TITULO_III'].includes(party.subjectType)) return pending(party, 'ADQUISICION_SUJETO', [`clasificación fiscal de ${party.name}`]);
   if (party.acquisitionExemption?.applies) {
     if (!party.acquisitionExemption.verified) return pending(party, 'ADQUISICION_EXCEPCION', ['verificación de la excepción legal']);
     return { partyId: party.id, partyName: party.name, status: 'NO_GENERADO', amount: '0.00', taxableBase: '0.00', exemptAmount: '0.00', route: 'ADQUISICION_EXCEPCION', reason: party.acquisitionExemption.legalReference, missing: [], traces: [] };
   }
-  const missing = [!rules.acquisitionThresholdPercent && 'umbral vigente de ISR por adquisición', !rules.acquisitionRate && 'tasa vigente de ISR por adquisición'].filter(Boolean) as string[];
+  const foreign = party.fiscalResidence === 'EXTRANJERO';
+  const rateParameter = foreign ? rules.foreignGrossRate : rules.acquisitionRate;
+  const missing = [!rules.acquisitionThresholdPercent && 'umbral vigente de ISR por adquisición', !rateParameter && (foreign ? 'tasa vigente LISR 160 para adquisición de residente en el extranjero' : 'tasa vigente de ISR por adquisición')].filter(Boolean) as string[];
   if (missing.length) return pending(party, 'ISR_ADQUISICION', missing);
   const consideration = money(input.values.operation, 'valor de operación');
   const appraisal = money(input.values.appraisal, 'valor de avalúo');
@@ -387,15 +460,16 @@ const calculateAcquisition = (input: ISRV3Input, rules: ISRV3RuleSnapshot, party
       traces: [trace(rules.acquisitionThresholdPercent!, { contraprestacion: serialized(consideration), avaluo: serialized(appraisal), umbral: rules.acquisitionThresholdPercent!.value }, 'avalúo ≤ contraprestación × (1 + umbral)', '0.00', 'No se actualiza el supuesto que genera ISR por adquisición.')],
     };
   }
+  if (foreign && (!party.foreignAcquisitionAssessment?.authorityAppraisalVerified || !party.foreignAcquisitionAssessment.source.trim())) return pending(party, 'EXTRANJERO_ISR_ADQUISICION', ['avalúo practicado por autoridad fiscal y fuente de verificación del supuesto LISR 160']);
   const excess = appraisal.minus(consideration).times(share);
-  const rate = new Decimal(rules.acquisitionRate!.value);
+  const rate = new Decimal(rateParameter!.value);
   const tax = excess.times(rate.div(100));
   return {
-    partyId: party.id, partyName: party.name, status: 'GRAVADO', amount: serialized(tax), taxableBase: serialized(excess), exemptAmount: '0.00', route: 'ISR_ADQUISICION',
+    partyId: party.id, partyName: party.name, status: 'GRAVADO', amount: serialized(tax), taxableBase: serialized(excess), exemptAmount: '0.00', route: foreign ? 'EXTRANJERO_ISR_ADQUISICION' : 'ISR_ADQUISICION',
     reason: 'Diferencia individual gravada conforme al umbral y tasa vigentes verificados.', missing: [],
     traces: [
       trace(rules.acquisitionThresholdPercent!, { contraprestacion: serialized(consideration), avaluo: serialized(appraisal), umbral: rules.acquisitionThresholdPercent!.value }, 'avalúo > contraprestación × (1 + umbral)', excess, 'Se actualiza el supuesto de diferencia gravable.'),
-      trace(rules.acquisitionRate!, { diferenciaIndividual: serialized(excess), tasa: rate.toFixed() }, 'diferenciaIndividual × tasa / 100', tax, 'ISR por adquisición individual del adquirente.'),
+      trace(rateParameter!, { diferenciaIndividual: serialized(excess), tasa: rate.toFixed(), ...(foreign ? { avaluoAutoridad: party.foreignAcquisitionAssessment!.source } : {}) }, 'diferenciaIndividual × tasa / 100', tax, foreign ? 'LISR 160: adquisición por residente en el extranjero; diferencia íntegra sin deducciones, sin pago estatal adicional.' : 'ISR por adquisición individual del adquirente.'),
     ],
   };
 };
@@ -429,6 +503,7 @@ export function calculateISRV3(input: ISRV3Input, rules: ISRV3RuleSnapshot): ISR
     if (!['ENAJENANTE', 'ADQUIRENTE'].includes(party.role) || !['PF', 'PM_TITULO_II', 'PM_TITULO_III', 'OTRO'].includes(party.subjectType) || !['MEXICO', 'EXTRANJERO', 'POR_DETERMINAR'].includes(party.fiscalResidence)) throw new Error('El carácter, sujeto y residencia fiscal deben ser válidos.');
     if (percent(party.percentage, `participación de ${party.name}`).lte(0)) throw new Error('La participación de cada parte debe ser mayor que cero.');
     if (party.acquisitionLayers && new Set(party.acquisitionLayers.map((layer) => layer.id)).size !== party.acquisitionLayers.length) throw new Error('Las adquisiciones de una persona no pueden duplicar su ID.');
+    if (party.acquisitionLayers?.some(layer => layer.component && !['TERRENO', 'CONSTRUCCION', 'AMBOS'].includes(layer.component))) throw new Error('El componente de cada adquisición debe ser válido.');
   }
   if (input.deductions.some((item) => item.paidByPartyId && !input.parties.some((party) => party.id === item.paidByPartyId && party.role === 'ENAJENANTE'))) throw new Error('El pagador de una deducción debe ser un enajenante del cálculo.');
   if (!input.act.id && input.act.fiscalClassification !== 'OTRO') throw new Error('Selecciona un acto del catálogo real de la Notaría.');

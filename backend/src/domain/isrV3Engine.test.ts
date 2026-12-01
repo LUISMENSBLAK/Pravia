@@ -115,6 +115,106 @@ describe('ISR v3 · 38 fixtures contractuales independientes', () => {
     const input = baseInput({ values: { ...baseInput().values, appraisal: '1200000' } });
     expect(calculateISRV3(input, rules).acquisitionISR[0]).toMatchObject({ status: 'GRAVADO', taxableBase: '200000.00', amount: '40000.00' });
   });
+  it('adquirente con residencia fiscal extranjera no recibe la tasa de residente en México', () => {
+    const input = baseInput({ values: { ...baseInput().values, appraisal: '1200000' }, parties: [seller(), buyer({ fiscalResidence: 'EXTRANJERO', foreignAcquisitionAssessment: { authorityAppraisalVerified: true, source: 'Avalúo de autoridad confirmado' } })] });
+    expect(calculateISRV3(input, rules).acquisitionISR[0]).toMatchObject({ status: 'GRAVADO', amount: '50000.00', taxableBase: '200000.00', route: 'EXTRANJERO_ISR_ADQUISICION' });
+    expect(calculateISRV3(input, { ...rules, foreignGrossRate: undefined }).acquisitionISR[0]).toMatchObject({ status: 'PENDIENTE_INFORMACION', amount: null });
+  });
+  it('adquisición extranjera requiere avalúo de autoridad acreditado; nacionalidad o migración no determinan residencia', () => {
+    const input = baseInput({ values: { ...baseInput().values, appraisal: '1200000' }, parties: [seller(), buyer({ fiscalResidence: 'EXTRANJERO' })] });
+    expect(calculateISRV3(input, rules).acquisitionISR[0]).toMatchObject({ status: 'PENDIENTE_INFORMACION', amount: null });
+    input.parties[1] = buyer({ fiscalResidence: 'POR_DETERMINAR', nationalityCode: 'US', immigrationStatus: 'RESIDENTE_PERMANENTE' });
+    expect(calculateISRV3(input, rules).acquisitionISR[0]).toMatchObject({ status: 'PENDIENTE_INFORMACION', amount: null });
+    input.parties[1] = buyer({ fiscalResidence: 'MEXICO', nationalityCode: 'US' });
+    expect(calculateISRV3(input, rules).acquisitionISR[0]).toMatchObject({ amount: '40000.00' });
+  });
+
+  it('Word ISR-1 · terreno y construcción con fechas distintas usa tasa efectiva conjunta, no dos tarifas', () => {
+    const input = baseInput({ operationDate: '2026-11-11',
+      property: { type: 'TERRENO_CONSTRUCCION', sameAcquisitionDate: false },
+      values: { operation: '2500000', appraisal: '2500000', cadastral: '', landSale: '1000000', constructionSale: '1500000' },
+      parties: [seller({ acquisitionLayers: [
+        { id: 'land', component: 'TERRENO', percentage: '100', acquisitionAct: 'ONEROSA', legalDate: '2016-11-11', fiscalDate: '2016-11-11', adjustedLandCost: '612000', adjustedConstructionCost: '0', verified: true, source: 'Antecedente terreno; factor 1.53 confirmado' },
+        { id: 'building', component: 'CONSTRUCCION', percentage: '100', acquisitionAct: 'ONEROSA', legalDate: '2021-11-11', fiscalDate: '2021-11-11', adjustedLandCost: '0', adjustedConstructionCost: '622200', verified: true, source: 'Obra; depreciación 15% y factor 1.22 confirmados' },
+      ] }), buyer()],
+    });
+    const result = calculateISRV3(input, rules).saleISR[0];
+    expect(result).toMatchObject({ status: 'GRAVADO', route: 'PF_MEXICO_FECHAS_DISTINTAS', taxableBase: '1265800.00', amount: '136566.60', distribution: { statePayment: '63290.00', federalRemainder: '73276.60' } });
+    expect(result.traces.find(item => item.ruleId === 'RLISR200_DIFFERENT_DATES')?.inputsUsed).toMatchObject({ gananciaTerreno: '388000.00', gananciaConstruccion: '877800.00', anosTerreno: '10', anosConstruccion: '5', baseAcumulable: '214360.00000000' });
+  });
+
+  const differentDates = (): ISRV3Input => baseInput({ operationDate: '2026-11-11',
+    property: { type: 'TERRENO_CONSTRUCCION', sameAcquisitionDate: false },
+    values: { operation: '2500000', appraisal: '2500000', cadastral: '', landSale: '1000000', constructionSale: '1500000' },
+    parties: [seller({ acquisitionLayers: [
+      { ...seller().acquisitionLayers![0], id: 'land', component: 'TERRENO', fiscalDate: '2016-11-11', adjustedLandCost: '612000' },
+      { ...seller().acquisitionLayers![0], id: 'building', component: 'CONSTRUCCION', fiscalDate: '2021-11-11', adjustedLandCost: '0', adjustedConstructionCost: '622200' },
+    ] }), buyer()],
+  });
+
+  it('Word ISR-1 · costos históricos completos reproducen casos 2 y 3 con factores oficiales, sin importar totales preajustados', () => {
+    const historicalRules = { ...rules, saleRuleSet: { ...rules.saleRuleSet, referenceTables: [
+      { id: 'policy', type: 'CALCULATION_CRITERIA', code: 'ISR_ACQUISITION_UPDATE_POLICY', version: 1, effectiveFrom: '2026-01-01', effectiveTo: null, value: { constructionAnnualDepreciationPercent: '3', constructionMinimumRemainingPercent: '20', annex9ConstructionBase: 'APPLY_BEFORE_FACTOR' }, sourceTitle: 'LISR 124 y opción RMF verificada para este cálculo', sourceUrl: 'https://www.diputados.gob.mx/LeyesBiblio/pdf/LISR.pdf' },
+      { id: 'annex', type: 'FACTOR', code: annex.code, version: annex.version, effectiveFrom: annex.effectiveFrom, effectiveTo: annex.effectiveTo, value: annex, sourceTitle: annex.sourceTitle, sourceUrl: annex.sourceUrl },
+    ] } };
+    const input = differentDates();
+    input.parties[0].acquisitionLayers![0].historical = { method: 'FACTORES', separation: 'EXPLICIT', land: '400000', construction: '0' };
+    input.parties[0].acquisitionLayers![1].historical = { method: 'FACTORES', separation: 'EXPLICIT', land: '0', construction: '600000' };
+    expect(calculateISRV3(input, historicalRules).saleISR[0]).toMatchObject({ amount: '136566.60', acquisitionWorksheet: { updatedCost: '1234200.00' } });
+    input.property.sameAcquisitionDate = true;
+    input.parties[0].acquisitionLayers = [{ ...seller().acquisitionLayers![0], fiscalDate: '2016-11-11', historical: { method: 'FACTORES', separation: 'EXPLICIT', land: '400000', construction: '600000' } }];
+    expect(calculateISRV3(input, historicalRules).saleISR[0]).toMatchObject({ amount: '92421.15', taxableBase: '1245400.00', acquisitionWorksheet: { updatedCost: '1254600.00' }, distribution: { statePayment: '62270.00', federalRemainder: '30151.15' } });
+  });
+
+  it('fechas distintas · deducciones específicas y comunes se distribuyen una vez por precio, no por costo', () => {
+    const input = differentDates();
+    input.deductions = [
+      { id: 'l', concept: 'Terreno', amount: '10000', component: 'TERRENO', verified: true },
+      { id: 'b', concept: 'Construcción', amount: '20000', component: 'CONSTRUCCION', verified: true },
+      { id: 'both', concept: 'Gasto común', amount: '25000', component: 'AMBOS', verified: true },
+    ];
+    const result = calculateISRV3(input, rules).saleISR[0];
+    expect(result.traces.at(-1)?.inputsUsed).toMatchObject({ deduccionesTerreno: '20000.00', deduccionesConstruccion: '35000.00', gananciaTerreno: '368000.00', gananciaConstruccion: '842800.00' });
+    expect(result.acquisitionWorksheet?.appliedDeductions).toBe('55000.00');
+    expect(calculateISRV3({ ...input, deductions: input.deductions.slice().reverse() }, rules).saleISR[0].amount).toBe(result.amount);
+  });
+
+  it('fechas distintas · copropiedad conserva porcentajes por componente y costos individuales sin doble prorrateo', () => {
+    const input = differentDates();
+    const half = (id: string) => seller({ ...input.parties[0], id, name: id, percentage: '50', acquisitionLayers: input.parties[0].acquisitionLayers!.map(item => ({ ...item, percentage: '50', adjustedLandCost: String(Number(item.adjustedLandCost) / 2), adjustedConstructionCost: String(Number(item.adjustedConstructionCost) / 2) })) });
+    input.parties = [half('one'), half('two'), buyer()];
+    const result = calculateISRV3(input, rules);
+    expect(result.saleISR.map(item => item.taxableBase)).toEqual(['632900.00', '632900.00']);
+    expect(result.saleISR.map(item => item.acquisitionWorksheet?.updatedCost)).toEqual(['617100.00', '617100.00']);
+    expect(result.saleISR.every(item => item.status === 'GRAVADO')).toBe(true);
+    expect(result.saleISR[0].amount).not.toBe('68283.30');
+  });
+
+  it.each(['source', 'date', 'verified', 'component', 'ownership', 'floor', 'loss', 'home', 'missing-rate', 'wrong-cost'] as const)('fechas distintas · %s no produce una cifra sin respaldo', kind => {
+    const input = differentDates();
+    const layer = input.parties[0].acquisitionLayers![0];
+    if (kind === 'source') layer.source = '';
+    if (kind === 'date') layer.fiscalDate = '2016-02-30';
+    if (kind === 'verified') layer.verified = false;
+    if (kind === 'component') layer.component = undefined;
+    if (kind === 'ownership') layer.percentage = '50';
+    if (kind === 'floor') { layer.adjustedLandCost = '1'; input.parties[0].acquisitionLayers![1].adjustedConstructionCost = '1'; }
+    if (kind === 'loss') layer.adjustedLandCost = '1100000';
+    if (kind === 'home') input.parties[0].homeExemption = { requested: true, homeUseVerified: true, requiredDocumentsVerified: true, noExemptionInPriorThreeYearsVerified: true };
+    if (kind === 'wrong-cost') layer.adjustedConstructionCost = '10';
+    const result = calculateISRV3(input, kind === 'missing-rate' ? { ...rules, minimumAcquisitionPercent: undefined } : rules).saleISR[0];
+    expect(result).toMatchObject({ status: 'PENDIENTE_INFORMACION', amount: null });
+    expect(result.missing.length).toBeGreaterThan(0);
+  });
+
+  it('fechas distintas · cambiar el orden de las fuentes no cambia resultado ni muta el borrador', () => {
+    const input = differentDates();
+    const original = structuredClone(input);
+    const first = calculateISRV3(input, rules).saleISR[0];
+    expect(input).toEqual(original);
+    input.parties[0].acquisitionLayers!.reverse();
+    expect(calculateISRV3(input, rules).saleISR[0]).toEqual(first);
+  });
 
   it('CASO 14. Excepción legal al ISR adquisición', () => {
     const input = baseInput({ parties: [seller(), buyer({ acquisitionExemption: { applies: true, legalReference: 'Excepción confirmada', verified: true } })] });

@@ -35,7 +35,39 @@ export function locateLiteralPropertyDescription(nativeText: string, proposed: s
 
 const identifier = (value: string) => normalizeDocumentText(value).replace(/\s/g, '');
 
+/** Presentation-only decimal comparison; never repair OCR characters or use
+ * binary floats to compare monetary values. */
+export function propertyDecimalComparison(value: string) {
+  const raw = value.trim().replace(/^\$\s*/,'').replace(/\s*(?:MXN|M[²2])$/i,'').trim();
+  if (!/^(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/.test(raw)) return raw;
+  const [whole,fraction=''] = raw.replace(/,/g,'').split('.');
+  const tail = fraction.replace(/0+$/,'');
+  return BigInt(whole).toString() + (tail ? `.${tail}` : '');
+}
+
+export function propertyNumericLiteralMatches(value: string, fragment: string) {
+  const expected = propertyDecimalComparison(value);
+  if (!/^\d+(?:\.\d+)?$/.test(expected)) return false;
+  const literals = fragment.match(/(?<![A-Za-z0-9.,])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![A-Za-z0-9.,])/g) || [];
+  return literals.some(literal => propertyDecimalComparison(literal) === expected);
+}
+
 export const PROPERTY_ANCHORS = ['folio_real', 'clave_catastral', 'cuenta_predial'] as const;
+export type PropertySurfaceScope = 'UNIDAD_PRIVATIVA' | 'PREDIO_COMPLETO' | 'AREAS_COMUNES' | 'PROINDIVISO' | 'INDETERMINADO';
+
+/** A total for a condominium is not the unit's terrain/construction area.
+ * Require area-type evidence, not a percentage calculation or an unlabelled
+ * "superficie según escritura". Ambiguous areas remain a manual task. */
+export function isUnitSurfaceEvidence(field: { campo: string; ambito_superficie?: PropertySurfaceScope | null; fragmento?: string | null }, condominium: boolean) {
+  if (!field.campo.startsWith('superficie_')) return true;
+  if (!condominium) return true;
+  if (field.ambito_superficie !== 'UNIDAD_PRIVATIVA' || !field.fragmento?.trim()) return false;
+  const text = normalizeDocumentText(field.fragmento);
+  if (/\b(?:TERRENO MATRIZ|TOTAL DEL CONDOMINIO|TOTAL DEL CONJUNTO|AREAS COMUNES|PROINDIVISO)\b/.test(text)) return false;
+  if (field.campo === 'superficie_terreno_m2') return /\bTERRENO\b/.test(text);
+  if (field.campo === 'superficie_construccion_m2') return /\b(?:CONSTRUCCION|CONSTRUIDA|CONSTRUIDO|HABITABLE)\b/.test(text);
+  return /\bLOCAL COMERCIAL\b/.test(text);
+}
 type PropertyAnchorKey = typeof PROPERTY_ANCHORS[number];
 export type PropertyTarget = Partial<Record<PropertyAnchorKey, string>>;
 export type PropertyScopeReading = { alcance?: string; campo?: string; valor?: string; pagina?: number; fragmento?: string; paginas_unidad?: number[] };

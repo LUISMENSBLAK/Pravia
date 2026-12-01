@@ -69,14 +69,17 @@ export function readInePrintedValidity(text: string) {
   const plain = text.toUpperCase().normalize('NFD').replace(/\p{M}/gu, '');
   const ranges = [...plain.matchAll(/\bVIGENCIA\s*[:.]?\s*(20\d{2})\s*[-–—]\s*(20\d{2})(?!\d)/g)];
   const valid = ranges.filter(row => Number(row[2]) > Number(row[1]) && Number(row[2]) - Number(row[1]) <= 15);
-  const expiry = new Set(valid.map(row => row[2]));
-  if (expiry.size !== 1) return undefined;
-  return { year: valid[0][2], fragmento: valid[0][0].replace(/\s+/g,' ') };
+  const intervals = new Set(valid.map(row => `${row[1]}-${row[2]}`));
+  if (intervals.size !== 1) return undefined;
+  return { year: valid[0][2], startYear: valid[0][1], fragmento: valid[0][0].replace(/\s+/g,' ') };
 }
 
 export function readInePrintedIssue(text: string) {
   const plain = text.toUpperCase().normalize('NFD').replace(/\p{M}/gu, '');
   const rows = [...plain.matchAll(/\b(?:(?:ANO|FECHA)\s+DE\s+)?(?:EMISION|EXPEDICION)\s*[:.]?\s*((?:19|20)\d{2})(?!\d|\s*[-–—/]\s*\d)/g)];
   const years = new Set(rows.map(row => row[1]));
-  return years.size === 1 ? { year: rows[0][1], fragmento: rows[0][0].replace(/\s+/g, ' ') } : undefined;
+  if (years.size === 1) return { year: rows[0][1], fragmento: rows[0][0].replace(/\s+/g, ' ') };
+  if (rows.length || /\b(?:EMISION|EXPEDICION)\b/.test(plain)) return undefined;
+  const validity = readInePrintedValidity(plain);
+  return validity ? { year: validity.startYear, fragmento: `${validity.fragmento} · Inicio del intervalo de vigencia; fecha convencional PRAVIA, no día de expedición transcrito.` } : undefined;
 }

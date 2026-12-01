@@ -87,14 +87,17 @@ router.get(
 
 router.put(
   '/:sessionId/documentos/:cargaId/clasificar',
+  requirePermission('documentos.write'),
   ComparecienteAltaSessionController.clasificarDocumentoTemporal
 );
 router.put(
   '/altas/:sessionId/documentos/:cargaId/clasificar',
+  requirePermission('documentos.write'),
   ComparecienteAltaSessionController.clasificarDocumentoTemporal
 );
 router.put(
   '/session/:sessionId/documentos/:cargaId/clasificar',
+  requirePermission('documentos.write'),
   ComparecienteAltaSessionController.clasificarDocumentoTemporal
 );
 

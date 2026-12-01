@@ -13,6 +13,38 @@ const f = (documento_id: string, campo: string, valor: string, fragmento?: strin
 const name = (id: string, given: string, last: string, maternal?: string) => [f(id, 'nombre', given), f(id, 'apellido_paterno', last), ...(maternal ? [f(id, 'apellido_materno', maternal)] : [])];
 
 describe('Comparecientes: reglas documentales', () => {
+  it('M rotulada en INE es mujer, no el código masculino de un pasaporte', () => {
+    expect(consolidatePartyDocuments([f('ine','sexo','M','SEXO M')],sources).values.sexo).toBe('FEMENINO');
+    expect(consolidatePartyDocuments([f('ine','sexo','H','SEXO H')],sources).values.sexo).toBe('MASCULINO');
+    expect(consolidatePartyDocuments([f('pass','sexo','M','Sex M')],sources).values.sexo).toBeUndefined();
+  });
+  it('prioriza el comprobante clasificado por el usuario aunque no esté a nombre del compareciente, sin atribuirle su titular', () => {
+    const classified = partyDocumentSources([
+      { documentoId: 'cd', nombreOriginal: 'archivo.pdf', tipoDocumento: 'COMPROBANTE_DOMICILIO' },
+      { documentoId: 'general', nombreOriginal: 'Anexo 3.docx' },
+      { documentoId: 'csf', nombreOriginal: 'CSF.pdf' },
+    ]);
+    const fields = proposePartyAddresses([
+      { documento_id: 'cd', fuente: 'archivo.pdf', tipo_sugerido: 'PARTICULAR', titular_confirmado: false, titular_literal: 'OTRA PERSONA',
+        calle: 'Calle del comprobante', numero_exterior: '15', codigo_postal: '63735', pagina: 2, fragmento: 'Calle del comprobante 15', confianza: 'LECTURA_CLARA' },
+      { documento_id: 'general', fuente: 'Anexo 3.docx', tipo_sugerido: 'PARTICULAR', calle: 'Domicilio antiguo' },
+      { documento_id: 'csf', fuente: 'CSF.pdf', tipo_sugerido: 'FISCAL', calle: 'Domicilio fiscal' },
+    ], classified, false, false, 'PERSONA DE PRUEBA');
+    expect(fields.find(field => field.campo === 'dom_particular_calle')).toMatchObject({
+      valor: 'Calle del comprobante', documento_id: 'cd', pagina: 2, confianza: 'LECTURA_DUDOSA',
+    });
+    expect(fields.find(field => field.campo === 'dom_fiscal_calle')).toMatchObject({ valor: 'Domicilio fiscal', documento_id: 'csf' });
+    expect(fields.some(field => /titular|nombre/.test(field.campo))).toBe(false);
+    expect(proposePartyAddresses([], classified, false)).toEqual([]);
+    expect(proposePartyAddresses([{ documento_id: 'cd', fuente: 'archivo.pdf', tipo_sugerido: 'PARTICULAR', calle: 'Calle', confianza: 'LECTURA_DEFICIENTE' }], classified, false)).toEqual([]);
+  });
+  it('dos comprobantes explícitos contradictorios no se combinan ni se resuelven por orden de carga', () => {
+    const documents = ['a', 'b'].map(documentoId => ({ documentoId, nombreOriginal: `${documentoId}.pdf`, tipoDocumento: 'COMPROBANTE_DOMICILIO' }));
+    const sources = partyDocumentSources(documents);
+    const addresses = documents.map((document, i) => ({ documento_id: document.documentoId, fuente: document.nombreOriginal, tipo_sugerido: 'PARTICULAR', calle: i ? 'Segunda calle' : 'Primera calle' }));
+    expect(proposePartyAddresses(addresses, sources, false).filter(field => field.campo.startsWith('dom_particular'))).toEqual([]);
+    expect(proposePartyAddresses(addresses.reverse(), sources, false).filter(field => field.campo.startsWith('dom_particular'))).toEqual([]);
+  });
   it('corrobora un apellido faltante con dos tipos de fuente y deja de marcar el nombre completo como alias', () => {
     const fields = [...name('pass','Mónica','Prueba'), ...name('birth','Mónica','Prueba','Muestra'), ...name('curp','Mónica','Prueba','Muestra'), ...name('general','Mónica','Prueba','Muestra'), f('general','estado_civil','SOLTERA')];
     const result = consolidatePartyDocuments(fields,sources);
@@ -20,11 +52,21 @@ describe('Comparecientes: reglas documentales', () => {
     expect(result.values.aliases).toBeUndefined();
     expect(consolidatePartyDocuments(fields.filter(field => field.documento_id !== 'birth'),sources).values.apellido_materno).toBeUndefined();
   });
+  it('un apellido omitido no convierte automáticamente la lectura más completa en un alias', () => {
+    const result = consolidatePartyDocuments([...name('pass', 'ELENA', 'PRUEBA'), ...name('curp', 'ELENA', 'PRUEBA', 'MUESTRA')], sources);
+    expect(result.values.nombre).toBe('ELENA');
+    expect(result.values.apellido_materno).toBeUndefined();
+    expect(result.values.aliases).toBeUndefined();
+    expect(result.reviewWarnings.join(' ')).toContain('apellido');
+    const differentSpelling = consolidatePartyDocuments([...name('pass', 'ELENA', 'PRUEBA'), ...name('curp', 'ELENA', 'PRUEVA', 'MUESTRA')], sources);
+    expect(differentSpelling.values.aliases).toBe('ELENA PRUEVA MUESTRA');
+  });
   it('elige el lector para lotes cargados todos como Identificación sin sustituir el tipo explícito', () => {
     const files = ['Acta de nacimiento.pdf','Anexo 3.docx','Recibo CFE.pdf','CSF-Prueba.pdf','CURP Prueba.pdf','Pasaporte.pdf','credencial INE.jpg'];
     expect(files.map(file => partySupplementalReaderKind('IDENTIFICACION', file))).toEqual(['OTRO','OTRO','OTRO','CONSTANCIA_FISCAL','CURP','PASAPORTE','IDENTIFICACION']);
     expect(partySupplementalReaderKind('CURP', 'archivo llamado pasaporte.pdf')).toBe('CURP');
     expect(partySupplementalReaderKind('IDENTIFICACION', 'Escaneo 1.pdf')).toBe('IDENTIFICACION');
+    expect(partySupplementalReaderKind('INE', 'Escaneo 1.pdf')).toBe('IDENTIFICACION');
   });
   it('coteja la fecha rotulada del acta escaneada y no la confunde con el registro o la filiación', () => {
     const start = 'Acta de nacimiento\nFecha de registro: 03/04/1994\nDatos de la persona registrada\nMónica Prueba\n';
@@ -108,9 +150,16 @@ describe('Comparecientes: reglas documentales', () => {
     const data = consolidatePartyDocuments([f('ine','fecha_expedicion_identificacion','2026','EMISIÓN 2026'),f('ine','fecha_vencimiento_identificacion','2036','VIGENCIA 2036')],sources);
     expect(data.values).toMatchObject({ fecha_expedicion_identificacion:'2026-01-01', fecha_vencimiento_identificacion:'2036-12-31' });
     expect(data.proposals.fecha_expedicion_identificacion.fragmento).toContain('Convención PRAVIA');
+    expect(consolidatePartyDocuments([f('ine','fecha_expedicion_identificacion','2023','VIGENCIA 2023-2033'),f('ine','fecha_vencimiento_identificacion','2033','VIGENCIA 2023-2033')],sources).values).toMatchObject({ fecha_expedicion_identificacion:'2023-01-01', fecha_vencimiento_identificacion:'2033-12-31' });
     expect(consolidatePartyDocuments([f('ine','fecha_expedicion_identificacion','2026','AÑO DE REGISTRO 2026')],sources).values).toEqual({});
     expect(consolidatePartyDocuments([f('pass','fecha_vencimiento_identificacion','15/10/2036')],sources).values).toEqual({ fecha_vencimiento_identificacion:'2036-10-15' });
     expect(consolidatePartyDocuments([f('pass','fecha_vencimiento_identificacion','2036','VIGENCIA 2036')],sources).values).toEqual({});
+  });
+  it('propone las fechas de INE desde un rango rotulado sin campos fecha y no completa rangos contradictorios', () => {
+    const validity = f('ine','vigencia_ine','2023-2033','VIGENCIA 2023-2033');
+    expect(consolidatePartyDocuments([validity],sources).values).toMatchObject({ fecha_expedicion_identificacion:'2023-01-01', fecha_vencimiento_identificacion:'2033-12-31' });
+    expect(consolidatePartyDocuments([validity, f('ine','vigencia_ine','2021-2031','VIGENCIA 2021-2031')],sources).values.fecha_expedicion_identificacion).toBeUndefined();
+    expect(consolidatePartyDocuments([{...validity,documento_id:'pass'}],sources).values.fecha_expedicion_identificacion).toBeUndefined();
   });
   it('prioriza comprobante del titular, no mezcla domicilios y usa respaldo fiscal sólo sin CSF', () => {
     const base = { fuente: 'qa', calle: 'Agua', codigo_postal: '63000' };

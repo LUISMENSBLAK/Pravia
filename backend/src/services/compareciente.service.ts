@@ -4,6 +4,7 @@ import * as crypto from 'crypto';
 import { validateCurp, validateOptionalDate, validateRfc } from '../domain/mexicanIdentity';
 import { consolidateExtractedFields } from '../domain/documentExtraction';
 import { consolidatePartyDocuments, documentedPartyName, partyDocumentSources, proposePartyAddresses } from '../domain/partyDocumentPolicy';
+import { classifyPartyDocument, occupiedPartyDocumentError, partyDocumentCategory, partyDocumentSingleSlot } from '../domain/partyDocumentClassification';
 import { cotejarIneCurp } from '../domain/ineCurpCotejo';
 import { extraerMultiplesDocumentos, missingApplicableComparecienteFields, type DocumentoParaExtraccion } from './openaiDocument.service';
 import { requireActorContext } from '../auth/actorContext';
@@ -1163,8 +1164,10 @@ export class ComparecienteService {
     replaceDocumentId?: string;
   }) {
     const { comparecienteId, userId, buffer, fileName, mimeType } = params;
-    const categoria = params.categoria || 'OTROS';
-    if (params.replaceDocumentId && (params.vigencia === 'HISTORICO' || ['OTROS', 'IDENTIFICACION'].includes(categoria) || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(params.replaceDocumentId))) {
+    const categoryKey = params.categoria || 'OTROS';
+    const classification = classifyPartyDocument(categoryKey);
+    const categoria = classification.categoria;
+    if (params.replaceDocumentId && (params.vigencia === 'HISTORICO' || ['OTROS', 'IDENTIFICACION'].includes(categoryKey) || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(params.replaceDocumentId))) {
       throw new Error('Para sustituir, elige un documento vigente de la misma categoría determinada.');
     }
     const allowedMimeTypes = new Set([
@@ -1213,9 +1216,10 @@ export class ComparecienteService {
         }, select: { id: true } });
         if (duplicate) throw new Error('Este archivo ya está vinculado a la ficha, aunque tenga otro nombre. Revisa también los históricos.');
         const replaced = params.replaceDocumentId ? await tx.comparecienteDocumento.findFirst({ where: {
-          ...documentScope, documento_id: params.replaceDocumentId, categoria: categoria as TipoDocumentoCompareciente, vigencia: 'VIGENTE',
+          ...documentScope, documento_id: params.replaceDocumentId, ...classification, vigencia: 'VIGENTE',
         }, select: { id: true } }) : null;
         if (params.replaceDocumentId && !replaced) throw new Error('El archivo anterior ya no está vigente o no corresponde a la categoría seleccionada.');
+        if (params.vigencia !== 'HISTORICO' && partyDocumentSingleSlot(categoryKey) && await tx.comparecienteDocumento.findFirst({ where: { ...documentScope, ...classification, vigencia: 'VIGENTE', ...(replaced ? { id: { not: replaced.id } } : {}) }, select: { id: true } })) throw occupiedPartyDocumentError();
         const docMaster = await tx.documento.create({
           data: {
             nombre_original: fileName,
@@ -1240,6 +1244,7 @@ export class ComparecienteService {
             compareciente_id: comparecienteId,
             documento_id: docMaster.id,
             categoria: categoria as TipoDocumentoCompareciente,
+            subcategoria: classification.subcategoria,
             fecha_documento: fechaEmision,
             fecha_vencimiento: fechaVencimiento,
             observaciones: params.observaciones,
@@ -1280,15 +1285,32 @@ export class ComparecienteService {
   }
 
   /** Reclasifica la relación documental sin alterar ni duplicar el blob. */
-  public async actualizarVigenciaDocumentoMaster(comparecienteId: string, documentoId: string, vigencia: 'VIGENTE' | 'HISTORICO', actorUserId: string) {
+  public async actualizarVigenciaDocumentoMaster(comparecienteId: string, documentoId: string, vigencia: 'VIGENTE' | 'HISTORICO', actorUserId: string, options: { categoria?: string; replaceDocumentId?: string } = {}) {
+    const actorContext = requireActorContext();
+    if (!['VIGENTE', 'HISTORICO'].includes(vigencia)) throw new Error('Selecciona Vigente o Histórico.');
     return this.prisma.$transaction(async (tx) => {
-      const link = await tx.comparecienteDocumento.findFirst({ where: { compareciente_id: comparecienteId, documento_id: documentoId, archived_at: null, estatus: 'ACTIVO' } });
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`party-document:${actorContext.organizationId}:${comparecienteId}`}))`;
+      const scope = { organization_id: actorContext.organizationId, compareciente_id: comparecienteId, archived_at: null, estatus: 'ACTIVO' as const };
+      const link = await tx.comparecienteDocumento.findFirst({ where: { ...scope, documento_id: documentoId } });
       if (!link) throw new Error('El documento no está disponible para este compareciente.');
-      if (link.vigencia === vigencia) return link;
-      const updated = await tx.comparecienteDocumento.update({ where: { id: link.id }, data: { vigencia } });
+      const classification = options.categoria ? classifyPartyDocument(options.categoria) : { categoria: link.categoria, subcategoria: link.subcategoria };
+      const categoryKey = partyDocumentCategory(classification);
+      if (options.replaceDocumentId && (vigencia !== 'VIGENTE' || !partyDocumentSingleSlot(categoryKey) || options.replaceDocumentId === documentoId)) throw new Error('Selecciona otro documento vigente de la misma categoría para sustituir.');
+      const replaced = options.replaceDocumentId ? await tx.comparecienteDocumento.findFirst({ where: { ...scope, ...classification, documento_id: options.replaceDocumentId, vigencia: 'VIGENTE' } }) : null;
+      if (options.replaceDocumentId && !replaced) throw new Error('El archivo anterior cambió o no corresponde a la categoría seleccionada.');
+      if (vigencia === 'VIGENTE' && partyDocumentSingleSlot(categoryKey)) {
+        const occupied = await tx.comparecienteDocumento.findFirst({ where: { ...scope, ...classification, vigencia: 'VIGENTE', id: { notIn: [link.id, ...(replaced ? [replaced.id] : [])] } }, select: { id: true } });
+        if (occupied) throw occupiedPartyDocumentError();
+      }
+      if (link.vigencia === vigencia && link.categoria === classification.categoria && (link.subcategoria || null) === (classification.subcategoria || null) && !replaced) return link;
+      if (replaced) {
+        await tx.comparecienteDocumento.update({ where: { id: replaced.id }, data: { vigencia: 'HISTORICO' } });
+        await tx.auditLog.create({ data: { user_id: actorUserId, accion: 'CLASIFICAR_DOCUMENTO_COMPARECIENTE', entidad: 'ComparecienteDocumento', entidad_id: replaced.id, valores_anteriores: { vigencia: 'VIGENTE' }, valores_nuevos: { vigencia: 'HISTORICO', sustituto: documentoId }, detalles: { modulo: 'COMPARECIENTES', compareciente_id: comparecienteId }, correlation_id: crypto.randomUUID() } });
+      }
+      const updated = await tx.comparecienteDocumento.update({ where: { id: link.id }, data: { vigencia, ...classification } });
       await tx.auditLog.create({ data: {
         user_id: actorUserId, accion: 'CLASIFICAR_DOCUMENTO_COMPARECIENTE', entidad: 'ComparecienteDocumento', entidad_id: link.id,
-        valores_anteriores: { vigencia: link.vigencia }, valores_nuevos: { vigencia },
+        valores_anteriores: { vigencia: link.vigencia, categoria: link.categoria, subcategoria: link.subcategoria || null }, valores_nuevos: { vigencia, ...classification },
         detalles: { modulo: 'COMPARECIENTES', compareciente_id: comparecienteId, documento_id: documentoId }, correlation_id: crypto.randomUUID(),
       } });
       return updated;
@@ -1342,7 +1364,7 @@ export class ComparecienteService {
         assertDocumentarySourceScope(actorOrganizationId, link.documento.organization_id);
         const buffer = await downloadFile(link.documento.storage_key);
         verifyDocumentaryBytes(buffer, { sha256: link.documento.checksum_sha256, sizeBytes: link.documento.size_bytes });
-        readable.push({ buffer, mimeType: link.documento.mime_type || 'application/octet-stream', tipoDocumento: String(link.categoria || link.documento.tipo || 'OTRO'), documentoId: link.documento.id, nombreOriginal: link.documento.nombre_original });
+        readable.push({ buffer, mimeType: link.documento.mime_type || 'application/octet-stream', tipoDocumento: partyDocumentCategory(link), documentoId: link.documento.id, nombreOriginal: link.documento.nombre_original });
       } catch (error) {
         skipped.push(link.documento.nombre_original);
         sourceErrors.push({ documento_id: link.documento.id, nombre: link.documento.nombre_original,
@@ -1371,7 +1393,7 @@ export class ComparecienteService {
       // Folio is selected by the human in the existing identification field.
       if (ineIdentifiers.cic && ineIdentifiers.ocr) extraction.campos = (extraction.campos || []).filter((field) => field.campo !== 'folio_identificacion');
       const personType = compareciente.tipo_persona as 'FISICA' | 'MORAL';
-      const sources = partyDocumentSources(links.map(link => ({ documentoId: link.documento.id, nombreOriginal: link.documento.nombre_original, tipoDocumento: String(link.categoria || link.documento.tipo || 'OTRO') })), extraction.tipos_documentales);
+      const sources = partyDocumentSources(links.map(link => ({ documentoId: link.documento.id, nombreOriginal: link.documento.nombre_original, tipoDocumento: partyDocumentCategory(link) })), extraction.tipos_documentales);
       const cotejo = personType === 'FISICA' ? cotejarIneCurp(extraction.campos || [], { ine: extraction.documentos_ine,
         supporting: extraction.curp_cotejo_sources, confirmedCurp: compareciente.personaFisica?.curp })
         : { fields: extraction.campos || [], warnings: [] };

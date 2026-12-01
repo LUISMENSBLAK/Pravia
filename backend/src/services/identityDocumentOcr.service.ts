@@ -97,7 +97,7 @@ async function recognizeImages(images: Buffer[], kind?: IdentityKind) {
   } finally { await worker.terminate(); }
 }
 
-function assertBoundedImage(buffer: Buffer, mimeType: string) {
+export function assertBoundedImage(buffer: Buffer, mimeType: string) {
   let width = 0;
   let height = 0;
   if (mimeType === 'image/png' && buffer.length >= 33 &&

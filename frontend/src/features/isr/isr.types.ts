@@ -74,8 +74,9 @@ export type ISRV3Party = {
   id: string; role: 'ENAJENANTE' | 'ADQUIRENTE'; name: string; rfc?: string; curp?: string; sourceComparecienteId?: string;
   subjectType: 'PF' | 'PM_TITULO_II' | 'PM_TITULO_III' | 'OTRO'; nationalityCode: string;
   immigrationStatus?: string; fiscalResidence: 'MEXICO' | 'EXTRANJERO' | 'POR_DETERMINAR'; percentage: string;
-  acquisitionLayers?: Array<{ id: string; percentage: string; acquisitionAct: 'ONEROSA' | 'HERENCIA' | 'DONACION' | 'OTRO'; legalDate: string; fiscalDate: string; adjustedLandCost: string; adjustedConstructionCost: string; source: string; priorLayerId?: string; verified: boolean; historical?: { method: 'AUTO' | 'INPC' | 'FACTORES'; separation: 'EXPLICIT' | 'STATUTORY'; land?: string; construction?: string; total?: string } }>;
+  acquisitionLayers?: Array<{ id: string; component?: 'TERRENO' | 'CONSTRUCCION' | 'AMBOS'; percentage: string; acquisitionAct: 'ONEROSA' | 'HERENCIA' | 'DONACION' | 'OTRO'; legalDate: string; fiscalDate: string; adjustedLandCost: string; adjustedConstructionCost: string; source: string; priorLayerId?: string; verified: boolean; historical?: { method: 'AUTO' | 'INPC' | 'FACTORES'; separation: 'EXPLICIT' | 'STATUTORY'; land?: string; construction?: string; total?: string } }>;
   foreignGainOption?: { requested: boolean; requirementsVerified: boolean; source: string };
+  foreignAcquisitionAssessment?: { authorityAppraisalVerified: boolean; source: string };
   acquisitionExemption?: { applies: boolean; legalReference: string; verified: boolean };
   homeExemption?: { requested: boolean; homeUseVerified: boolean; requiredDocumentsVerified: boolean; noExemptionInPriorThreeYearsVerified: boolean };
 };

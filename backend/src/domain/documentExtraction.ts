@@ -41,11 +41,17 @@ const normalize = (value: string) => value.trim().normalize('NFD').replace(/[\u0
 
 export function isAbsentDocumentValue(value: unknown) {
   if (typeof value !== 'string' || !value.trim()) return true;
+  // Empty table cells often OCR as a border rather than an absent value.
+  if (/^[|¦_\s—–-]+$/.test(value)) return true;
   return /^(?:N\s*\/\s*A|NO APLICA|DATO NO ENCONTRADO|PENDIENTE(?: DE INFORMACION)?|NO PROPORCIONAD[OA]|SIN DATOS?|NO DISPONIBLE)$/.test(normalize(value).replace(/_/g, ' '));
 }
 
 export function canonicalExtractedValue(campo: string, literal: string) {
   if (['curp', 'rfc'].includes(campo)) return literal.replace(/\s+/g, '').toUpperCase();
+  if (campo === 'vigencia_ine') {
+    const interval = literal.trim().match(/^(20\d{2})\s*[-–—]\s*(20\d{2})$/);
+    if (interval && Number(interval[2]) > Number(interval[1]) && Number(interval[2]) - Number(interval[1]) <= 15) return `${interval[1]}-${interval[2]}`;
+  }
   const key = normalize(literal).replace(/[\s-]+/g, '_');
   const aliases: Record<string, Record<string, string>> = {
     nacionalidad: { MEX: 'MEXICANA', MEXICO: 'MEXICANA', MEXICANO: 'MEXICANA', MEXICANA: 'MEXICANA', MEXICAN: 'MEXICANA' },
@@ -124,6 +130,18 @@ export function consolidateExtractedFields(fields: ExtractionField[], options: {
 
   for (const [campo, candidates] of grouped) {
     const ordered = [...candidates].sort((a, b) => sourceRank(a) - sourceRank(b));
+    if (campo === 'telefono' && ordered.some(candidate => {
+      const literal = candidate.valor.trim();
+      const digits = literal.replace(/\D/g, '');
+      return !/^[+\d\s().-]+$/.test(literal) || digits.length < 7 || digits.length > 15;
+    })) {
+      const conflict = { campo, alternativas: ordered.map(candidate => ({ ...candidate, documento_id: candidate.documento_id || '', fuente: candidate.fuente || 'Documento' })),
+        motivo: 'Teléfono incompleto o no válido. Un prefijo de país no es un número de contacto; coteja el documento sin completar dígitos.' };
+      conflicts.push(conflict);
+      proposals[campo] = { estado: 'EN_CONFLICTO', alternativas: conflict.alternativas, nota: conflict.motivo };
+      for (const candidate of ordered) if (candidate.documento_id) escalationDocumentIds.add(candidate.documento_id);
+      continue;
+    }
     if (ordered.some(candidate => !hasValidIdentifierStructure(campo, candidate.valor))) {
       const conflict = { campo, alternativas: ordered.map(candidate => ({ ...candidate, documento_id: candidate.documento_id || '', fuente: candidate.fuente || 'Documento' })),
         motivo: 'La lectura del identificador no cumple su estructura. Revisa el original; no se corrigieron caracteres automáticamente.' };
