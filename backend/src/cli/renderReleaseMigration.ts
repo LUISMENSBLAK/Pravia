@@ -33,7 +33,18 @@ export function releaseMigrationUrl(raw: string | undefined) {
   const sslMode = parsed.searchParams.get('sslmode');
   if (sslMode && !['require', 'verify-ca', 'verify-full'].includes(sslMode)) throw new Error('RELEASE_MIGRATION_TLS_REQUIRED');
   if (!sslMode) parsed.searchParams.set('sslmode', 'require');
+  if (!parsed.searchParams.has('connect_timeout')) parsed.searchParams.set('connect_timeout', '8');
   return parsed.toString();
+}
+
+export function releaseSessionFromExistingPooler(raw: string | undefined) {
+  const parsed = new URL(urlWithSchema(raw, 'pravia_os'));
+  if (!/^aws-\d+-[a-z0-9-]+\.pooler\.supabase\.com$/.test(parsed.hostname)
+    || !['', '5432', '6543'].includes(parsed.port)) throw new Error('RELEASE_MIGRATION_TARGET_MISMATCH');
+  // Retain the exact already-configured pooler and credentials; only switch to its session port.
+  parsed.port = '5432';
+  parsed.searchParams.delete('pgbouncer');
+  return releaseMigrationUrl(parsed.toString());
 }
 
 export function pendingReleaseMigrations(manifest: ReadonlyMap<string, string>, rows: readonly LedgerRow[]) {
@@ -67,14 +78,25 @@ async function main() {
     || supabaseProjectRefFromStorageUrl(process.env.SUPABASE_URL) !== projectRef) {
     throw new Error('RELEASE_MIGRATION_TARGET_MISMATCH');
   }
-  const url = releaseMigrationUrl(config.database.directUrl);
   const root = join(process.cwd(), 'prisma', 'migrations');
   const manifest = new Map(readdirSync(root, { withFileTypes: true })
     .filter(entry => entry.isDirectory())
     .map(entry => [entry.name, createHash('sha256').update(readFileSync(join(root, entry.name, 'migration.sql'))).digest('hex')]));
-  const db = new PrismaClient({ datasourceUrl: url });
+  const candidates = new Set<string>();
+  for (const resolve of [() => releaseMigrationUrl(config.database.directUrl), () => releaseSessionFromExistingPooler(config.database.url)]) {
+    try { candidates.add(resolve()); } catch { /* no credentials go to an unverified endpoint */ }
+  }
+  if (!candidates.size) throw new Error('RELEASE_MIGRATION_TARGET_MISMATCH');
+  let connection: { db: PrismaClient; url: string; rows: LedgerRow[] } | undefined;
+  for (const url of candidates) {
+    const db = new PrismaClient({ datasourceUrl: url });
+    try { connection = { db, url, rows: await ledger(db) }; break; }
+    catch { await db.$disconnect(); }
+  }
+  if (!connection) throw new Error('RELEASE_MIGRATION_CONNECTION_FAILED');
+  const { db, url, rows } = connection;
   try {
-    const pending = pendingReleaseMigrations(manifest, await ledger(db));
+    const pending = pendingReleaseMigrations(manifest, rows);
     if (pending.length) {
       console.info(`[render-release] Applying ${pending.length} allowlisted migrations`);
       // Reuse Prisma's own advisory lock and ledger; never run ad hoc SQL or print database URLs.

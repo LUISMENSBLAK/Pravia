@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { pendingReleaseMigrations, releaseMigrationApplies, releaseMigrationUrl } from './renderReleaseMigration';
+import { pendingReleaseMigrations, releaseMigrationApplies, releaseMigrationUrl, releaseSessionFromExistingPooler } from './renderReleaseMigration';
 
 const historical = '20261126000000_exp006_manual_selection';
 const release = ['20261130100000_quote_provisional_client', '20261130101000_quote_property_simulation',
@@ -26,6 +26,14 @@ describe('conjunto fijo para la migración de release en Render', () => {
       raw.replace('pooler.supabase.com', 'pooler.example.test'), `${raw}?pgbouncer=true`, `${raw}?sslmode=disable`]) {
       expect(() => releaseMigrationUrl(invalid)).toThrow(/^RELEASE_MIGRATION/);
     }
+  });
+  it('cambia al puerto de sesiones del host exacto ya configurado, sin adivinar región ni clúster', () => {
+    const pooled = 'postgresql://postgres.mkiwijbampubccrpvgga@aws-1-us-east-2.pooler.supabase.com:6543/postgres?pgbouncer=true';
+    const url = new URL(releaseSessionFromExistingPooler(pooled));
+    expect(url.hostname).toBe(new URL(pooled).hostname);
+    expect(url.port).toBe('5432');
+    expect(url.searchParams.has('pgbouncer')).toBe(false);
+    expect(() => releaseSessionFromExistingPooler(pooled.replace('mkiwijbampubccrpvgga', 'otro'))).toThrow('RELEASE_MIGRATION_TARGET_MISMATCH');
   });
   it('permite sólo el conjunto aprobado o el resto de un avance ordenado, e ignora un baseline histórico exitoso adicional', () => {
     const rows = [applied(historical), applied('baseline_historico')];
