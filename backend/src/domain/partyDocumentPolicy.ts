@@ -123,13 +123,39 @@ export function consolidatePartyDocuments(fields: ExtractionField[], sources: So
     const own = input.filter(field => field.documento_id === id);
     const labelled = own.map(field => ({ field, validity: readInePrintedValidity(field.fragmento || '') })).filter(row => row.validity);
     const intervals = new Set(labelled.map(row => `${row.validity!.startYear}-${row.validity!.year}`));
+    const dateKeys = ['fecha_expedicion_identificacion', 'fecha_vencimiento_identificacion'];
+    if (intervals.size > 1) {
+      input = input.filter(field => field.documento_id !== id || !dateKeys.includes(field.campo));
+      reviewWarnings.push(`${source.name}: se leyeron intervalos de vigencia distintos. Revisa las fechas de la INE en el original.`);
+      continue;
+    }
     if (intervals.size !== 1) continue;
     const evidence = labelled[0];
-    for (const [campo, valor] of [
+    const conventionalDates = [
       ['fecha_expedicion_identificacion', `${evidence.validity!.startYear}-01-01`],
       ['fecha_vencimiento_identificacion', `${evidence.validity!.year}-12-31`],
-    ]) if (!own.some(field => field.campo === campo)) input.push({ ...evidence.field, campo, valor,
-      fragmento: `${evidence.validity!.fragmento} · Convención PRAVIA: ${campo.includes('expedicion') ? '1 de enero del año inicial' : '31 de diciembre del año final'}.` });
+    ];
+    const fullDate = (field: ExtractionField) => {
+      const iso = canonicalExtractedValue(field.campo, field.valor);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return undefined;
+      const date = new Date(`${iso}T00:00:00Z`);
+      return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === iso ? iso : undefined;
+    };
+    const mismatchedYear = conventionalDates.some(([campo, valor]) => own.some(field => {
+      const date = field.campo === campo ? fullDate(field) : undefined;
+      return date && date.slice(0, 4) !== valor.slice(0, 4);
+    }));
+    if (mismatchedYear) {
+      input = input.filter(field => field.documento_id !== id || !dateKeys.includes(field.campo));
+      reviewWarnings.push(`${source.name}: una fecha no coincide con los años de vigencia. Verifica las fechas de la INE en el original.`);
+      continue;
+    }
+    for (const [campo, valor] of conventionalDates) {
+      if (own.some(field => field.campo === campo && fullDate(field))) continue;
+      input = input.filter(field => field.documento_id !== id || field.campo !== campo);
+      input.push({ ...evidence.field, campo, valor,
+        fragmento: `${evidence.validity!.fragmento} · Convención PRAVIA: ${campo.includes('expedicion') ? '1 de enero del año inicial' : '31 de diciembre del año final'}.` });
+    }
   }
   const candidates = [...sources.keys()].flatMap(id => {
     const own = input.filter(field => field.documento_id === id && nameKeys.includes(field.campo));
@@ -179,16 +205,30 @@ export function consolidatePartyDocuments(fields: ExtractionField[], sources: So
       return corroborated;
     });
   }
-  const chosenIdentification = preferredIdentityId || (selectedName && identity.includes(sources.get(selectedName.id)!.kind) ? selectedName.id : undefined);
+  const expectedIdentification = (kind?: PartySource) => kind === 'INE' ? 'INE' : kind === 'PASSPORT' ? 'PASAPORTE' : undefined;
+  const clearIdentityType = (field: ExtractionField) => {
+    const expected = expectedIdentification(byId(field));
+    return expected && field.campo === 'tipo_identificacion' && field.confianza === 'LECTURA_CLARA' && canonicalExtractedValue(field.campo, field.valor) === expected;
+  };
+  const identityIds = [...new Set(input.filter(clearIdentityType).map(field => field.documento_id!).filter(id => !excludedDocumentIds.includes(id)))];
+  const chosenIdentification = preferredIdentityId || (selectedName && identity.includes(sources.get(selectedName.id)!.kind) ? selectedName.id : identityIds.length === 1 ? identityIds[0] : undefined);
   if (chosenIdentification && !input.some(field => field.documento_id === chosenIdentification && field.campo === 'autoridad_emisora')) {
     const kind = sources.get(chosenIdentification)?.kind;
-    const expectedType = kind === 'INE' ? 'INE' : kind === 'PASSPORT' ? 'PASAPORTE' : undefined;
-    const type = expectedType && input.find(field => field.documento_id === chosenIdentification && field.campo === 'tipo_identificacion' && field.confianza === 'LECTURA_CLARA' && canonicalExtractedValue(field.campo, field.valor) === expectedType);
-    const country = input.find(field => field.documento_id === chosenIdentification && field.campo === 'pais_emisor' && field.confianza === 'LECTURA_CLARA');
-    const issuingCountry = country ? normalizeDocumentText(country.valor) : '';
+    const own = input.filter(field => field.documento_id === chosenIdentification);
+    const type = new Set(own.filter(field => field.campo === 'tipo_identificacion').map(field => canonicalExtractedValue(field.campo, field.valor))).size === 1
+      ? own.find(clearIdentityType) : undefined;
+    const countryKey = (value: string) => {
+      const clean = normalizeDocumentText(value);
+      return /^(?:MEX|MEXICO|ESTADOS UNIDOS MEXICANOS)$/.test(clean) ? 'MEXICO' : clean;
+    };
+    const countries = own.filter(field => field.campo === 'pais_emisor');
+    const country = new Set(countries.map(field => countryKey(field.valor))).size === 1
+      ? countries.find(field => field.confianza === 'LECTURA_CLARA') : undefined;
+    // A three-letter foreign MRZ code by itself is not a country name for the form.
+    const recognizedCountryName = country && (countryKey(country.valor) === 'MEXICO' || /^(?=.*[A-Z])[A-Z ]{4,}$/.test(countryKey(country.valor)));
     const issuer = kind === 'INE' && type ? 'Instituto Nacional Electoral'
-      : kind === 'PASSPORT' && type && issuingCountry ? (/^(?:MEX|MEXICO|ESTADOS UNIDOS MEXICANOS)$/.test(issuingCountry) ? 'Secretaría de Relaciones Exteriores' : `Gobierno de ${country!.valor.trim()}`) : undefined;
-    if (issuer && type) input.push({ ...type, campo: 'autoridad_emisora', valor: issuer, confianza: 'LECTURA_DUDOSA', fragmento: 'Autoridad sugerida por tipo de identificación y país emisor; no es una transcripción del documento.' });
+      : kind === 'PASSPORT' && type && country && recognizedCountryName ? (countryKey(country.valor) === 'MEXICO' ? 'Secretaría de Relaciones Exteriores' : `Gobierno de ${country.valor.trim()}`) : undefined;
+    if (issuer && type) input.push({ ...(kind === 'PASSPORT' && country ? country : type), campo: 'autoridad_emisora', valor: issuer, confianza: 'LECTURA_DUDOSA', fragmento: 'Regla PRAVIA de autoridad: sugerencia por tipo de identificación y país emisor; no es transcripción.' });
   }
   const primaryTokens = new Set((top[0]?.key || '').split(' ').filter(token => token.length > 2 && !['DEL', 'LOS', 'LAS'].includes(token)));
   const unlinked = primaryTokens.size > 1 ? candidates.filter(candidate => candidate !== top[0] && candidate.own.every(field => field.confianza === 'LECTURA_CLARA') && !candidate.key.split(' ').some(token => primaryTokens.has(token))) : [];

@@ -189,11 +189,41 @@ describe('Comparecientes: reglas documentales', () => {
     expect(consolidatePartyDocuments([f('pass','fecha_vencimiento_identificacion','15/10/2036')],sources).values).toEqual({ fecha_vencimiento_identificacion:'2036-10-15' });
     expect(consolidatePartyDocuments([f('pass','fecha_vencimiento_identificacion','2036','VIGENCIA 2036')],sources).values).toEqual({});
   });
+  it('propone la autoridad conforme a tipo y país acreditados sin confundir nacionalidad ni reemplazar la autoridad literal', () => {
+    const type = f('pass', 'tipo_identificacion', 'PASAPORTE', 'PASAPORTE');
+    const mexico = f('pass', 'pais_emisor', 'MEX', 'País emisor MEX');
+    const foreign = f('pass', 'pais_emisor', 'Estados Unidos de América', 'País emisor Estados Unidos de América');
+    expect(consolidatePartyDocuments([type, mexico], sources)).toMatchObject({
+      values: { autoridad_emisora: 'Secretaría de Relaciones Exteriores' },
+      proposals: { autoridad_emisora: { documento_id: 'pass', pagina: 1, confianza: 'LECTURA_DUDOSA', fragmento: expect.stringContaining('Regla PRAVIA de autoridad:') } },
+    });
+    expect(consolidatePartyDocuments([type, foreign], sources).values.autoridad_emisora).toBe('Gobierno de Estados Unidos de América');
+    expect(consolidatePartyDocuments([type, f('pass', 'nacionalidad', 'mexicana')], sources).values.autoridad_emisora).toBeUndefined();
+    expect(consolidatePartyDocuments([type, f('pass', 'pais_emisor', 'USA')], sources).values.autoridad_emisora).toBeUndefined();
+    expect(consolidatePartyDocuments([type, mexico, foreign], sources).values.autoridad_emisora).toBeUndefined();
+    expect(consolidatePartyDocuments([type, mexico, f('pass', 'autoridad_emisora', 'Autoridad literal')], sources).values.autoridad_emisora).toBe('Autoridad literal');
+    expect(consolidatePartyDocuments([f('ine', 'tipo_identificacion', 'INE')], sources).values.autoridad_emisora).toBe('Instituto Nacional Electoral');
+    expect(consolidatePartyDocuments([f('ine', 'tipo_identificacion', 'INE'), type, mexico], sources).values.autoridad_emisora).toBeUndefined();
+  });
   it('propone las fechas de INE desde un rango rotulado sin campos fecha y no completa rangos contradictorios', () => {
     const validity = f('ine','vigencia_ine','2023-2033','VIGENCIA 2023-2033');
     expect(consolidatePartyDocuments([validity],sources).values).toMatchObject({ fecha_expedicion_identificacion:'2023-01-01', fecha_vencimiento_identificacion:'2033-12-31' });
+    expect(consolidatePartyDocuments([validity, f('ine','fecha_expedicion_identificacion','1999','AÑO DE REGISTRO 1999')],sources).values.fecha_expedicion_identificacion).toBe('2023-01-01');
     expect(consolidatePartyDocuments([validity, f('ine','vigencia_ine','2021-2031','VIGENCIA 2021-2031')],sources).values.fecha_expedicion_identificacion).toBeUndefined();
     expect(consolidatePartyDocuments([{...validity,documento_id:'pass'}],sources).values.fecha_expedicion_identificacion).toBeUndefined();
+  });
+  it('no propone fechas aunque un proveedor entregue fechas separadas junto con rangos incompatibles', () => {
+    const inputs = [f('ine', 'fecha_expedicion_identificacion', '2026', 'EMISIÓN 2026'),
+      f('ine', 'fecha_vencimiento_identificacion', '2036', 'VIGENCIA 2026–2036'),
+      f('ine', 'vigencia_ine', '2027–2037', 'VIGENCIA 2027–2037')];
+    const conflict = consolidatePartyDocuments(inputs, sources);
+    expect(conflict.values.fecha_expedicion_identificacion).toBeUndefined();
+    expect(conflict.values.fecha_vencimiento_identificacion).toBeUndefined();
+    expect(conflict.reviewWarnings).toEqual([expect.stringContaining('intervalos de vigencia distintos')]);
+    const mismatch = consolidatePartyDocuments([f('ine', 'fecha_expedicion_identificacion', '2025', 'EMISIÓN 2025'), inputs[1]], sources);
+    expect(mismatch.values.fecha_expedicion_identificacion).toBeUndefined();
+    expect(mismatch.values.fecha_vencimiento_identificacion).toBeUndefined();
+    expect(mismatch.reviewWarnings).toEqual([expect.stringContaining('no coincide con los años de vigencia')]);
   });
   it('prioriza comprobante del titular, no mezcla domicilios y usa respaldo fiscal sólo sin CSF', () => {
     const base = { fuente: 'qa', calle: 'Agua', codigo_postal: '63000' };

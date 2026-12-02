@@ -16,7 +16,8 @@ function FieldSource({ source }: { source?: { estado?: string; fuente?: string; 
   if (!source) return null;
   if (source.estado === 'EN_CONFLICTO') return <small className={styles.sourceConflict}>Conflicto entre documentos · revisa el valor</small>;
   const convention = source.fragmento?.match(/Convención PRAVIA: (.+)$/)?.[1];
-  return <small className={styles.sourceHint}>Fuente: {source.fuente || 'Documento cargado'}{source.pagina ? ` · p. ${source.pagina}` : ''}{convention ? ` · Fecha estimada por convención: ${convention}` : ''}{source.confianza === 'LECTURA_DUDOSA' ? ' · Verifica este dato antes de guardar' : ''}</small>;
+  const issuerRule = source.fragmento?.startsWith('Regla PRAVIA de autoridad:');
+  return <small className={styles.sourceHint}>Fuente: {source.fuente || 'Documento cargado'}{source.pagina ? ` · p. ${source.pagina}` : ''}{convention ? ` · Fecha estimada por convención: ${convention}` : ''}{issuerRule ? ' · Autoridad sugerida por tipo y país emisor' : ''}{source.confianza === 'LECTURA_DUDOSA' ? ' · Verifica este dato antes de guardar' : ''}</small>;
 }
 
 function Field({ draft, name, label, readOnly, onChange, type = 'text', required, source, placeholder }: {
