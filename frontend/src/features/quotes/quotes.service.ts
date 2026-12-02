@@ -104,6 +104,9 @@ export const quotesService = {
   async attachAct(id: string, actId: string) {
     return apiRequest<{ relation: NonNullable<Quote['actos']>[number]; idempotent: boolean }>(`/cotizaciones/${encodeURIComponent(id)}/actos`, { method: 'POST', body: JSON.stringify({ tipo_acto_id: actId }) });
   },
+  async reviseAct(id: string, relationId: string, change: { action: 'QUITAR' } | { action: 'REEMPLAZAR'; tipo_acto_id: string }) {
+    return apiRequest(`/cotizaciones/${encodeURIComponent(id)}/actos/${encodeURIComponent(relationId)}`, { method: 'PATCH', body: JSON.stringify(change) });
+  },
   async expedienteSeries(): Promise<Array<{ code: string; label: string }>> {
     return apiRequest('/cotizaciones/expediente-series');
   },

@@ -26,6 +26,7 @@ import {
   generateCotizacionAIProposal,
   decideCotizacionAIProposal,
   attachCotizacionAct,
+  reviseCotizacionAct,
   draftCotizacionEmailWithAI,
   getExpedienteFolioSeries,
   createExpedienteFolioSeries,
@@ -64,6 +65,7 @@ router.post('/:id/seguimientos', createCotizacionSeguimiento);
 router.post('/:id/registrar-envio', registerCotizacionDelivery);
 router.post('/:id/acciones', actCotizacionContract);
 router.post('/:id/actos', requirePermission('cotizaciones.write'), attachCotizacionAct);
+router.patch('/:id/actos/:relationId', requirePermission('cotizaciones.write'), reviseCotizacionAct);
 // Documentos de Cotización (Heredados de Prospecto + Subidos en Cotización)
 router.get('/:id/documentos', getCotizacionDocumentos);
 router.get('/:id/documentos/:documentoId/ver', requireDocumentoObjectAccess, requirePermission('documentos.read'), viewCotizacionDocumento);

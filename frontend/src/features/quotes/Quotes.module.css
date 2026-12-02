@@ -135,6 +135,9 @@
 .documentList li { align-items: flex-start; flex-wrap: wrap; }
 .documentList li > svg { flex: 0 0 auto; margin-top: 3px; }
 .documentList li > span { flex: 1 1 150px; }
+.quoteActActions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.quoteActActions > button { min-height: 44px; }
+.quoteActActions > button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 .documentActions { margin-left: auto; display: flex; flex-wrap: wrap; gap: 5px; }
 .documentActions button { min-height: 38px; padding: 0 9px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--color-border); border-radius: var(--radius-md); color: var(--color-text-secondary); background: white; font-size: .62rem; font-weight: 720; cursor: pointer; }
 .documentActions button:disabled { opacity: .5; cursor: wait; }

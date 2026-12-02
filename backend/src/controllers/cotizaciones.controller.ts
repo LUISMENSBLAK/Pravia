@@ -133,7 +133,7 @@ export const getCotizaciones = async (req: Request, res: Response) => {
     if (parsed.states.length === 1) where.estado = parsed.states[0];
     else if (parsed.states.length > 1) where.estado = { in: parsed.states };
     if (parsed.responsible) where.user_id = parsed.responsible;
-    if (parsed.act) where.AND = [{ OR: [{ actos: { some: { tipo_acto: { nombre: { equals: parsed.act, mode: 'insensitive' } } } } }, { prospecto: { is: { tipo_acto: { equals: parsed.act, mode: 'insensitive' } } } }] }];
+    if (parsed.act) where.AND = [{ OR: [{ actos: { some: { tipo_acto: { nombre: { equals: parsed.act, mode: 'insensitive' } } } } }, { etapa_contractual: null, prospecto: { is: { tipo_acto: { equals: parsed.act, mode: 'insensitive' } } } }] }];
     if (parsed.dateFrom || parsed.dateTo) where.created_at = { ...(parsed.dateFrom ? { gte: parsed.dateFrom } : {}), ...(parsed.dateTo ? { lte: parsed.dateTo } : {}) };
     if (parsed.search) {
       where.OR = [
@@ -141,7 +141,7 @@ export const getCotizaciones = async (req: Request, res: Response) => {
         { numero_solicitud: { contains: parsed.search, mode: 'insensitive' } },
         { numero_cotizacion: { contains: parsed.search, mode: 'insensitive' } },
         { prospecto: { is: { nombre: { contains: parsed.search, mode: 'insensitive' } } } },
-        { prospecto: { is: { tipo_acto: { contains: parsed.search, mode: 'insensitive' } } } },
+        { etapa_contractual: null, prospecto: { is: { tipo_acto: { contains: parsed.search, mode: 'insensitive' } } } },
         { solicitante_formal: { is: { nombre_busqueda: { contains: parsed.search, mode: 'insensitive' } } } },
         { cliente_provisional_nombre: { contains: parsed.search, mode: 'insensitive' } },
         { actos: { some: { tipo_acto: { nombre: { contains: parsed.search, mode: 'insensitive' } } } } },
@@ -179,7 +179,7 @@ export const getCotizaciones = async (req: Request, res: Response) => {
       prisma.cotizacion.count({ where: { ...where, fecha_aceptacion_cliente: { not: null } } }),
       prisma.cotizacion.aggregate({ where, _sum: { total_cliente: true } }),
       prisma.cotizacion.groupBy({ by: ['estado'], where, _count: { _all: true } }),
-      prisma.cotizacion.findMany({ where: scope, select: { actos: { select: { tipo_acto: { select: { nombre: true } } } }, prospecto: { select: { tipo_acto: true } }, creada_por: { select: { id: true, nombre: true, apellido: true } } } }),
+      prisma.cotizacion.findMany({ where: scope, select: { etapa_contractual: true, actos: { select: { tipo_acto: { select: { nombre: true } } } }, prospecto: { select: { tipo_acto: true } }, creada_por: { select: { id: true, nombre: true, apellido: true } } } }),
       prisma.cotizacion.findMany({
         where: { ...where, fecha_enviada_cliente: { gte: analyticsRange.start, lt: analyticsRange.end } },
         select: { fecha_enviada_cliente: true, fecha_aceptacion_cliente: true, total_cliente: true },
@@ -187,7 +187,7 @@ export const getCotizaciones = async (req: Request, res: Response) => {
     ]);
     const totalPages = Math.max(1, Math.ceil(total / parsed.pageSize));
     const responsibles = Array.from(new Map(facetRows.map((item) => [item.creada_por.id, { id: item.creada_por.id, name: `${item.creada_por.nombre}${item.creada_por.apellido ? ` ${item.creada_por.apellido}` : ''}` }])).values()).sort((a, b) => a.name.localeCompare(b.name, 'es'));
-    const acts = Array.from(new Set(facetRows.flatMap((item) => item.actos?.length ? item.actos.map((act) => act.tipo_acto.nombre) : item.prospecto?.tipo_acto ? [item.prospecto.tipo_acto] : []))).sort((a, b) => a.localeCompare(b, 'es'));
+    const acts = Array.from(new Set(facetRows.flatMap((item) => item.actos?.length ? item.actos.map((act) => act.tipo_acto.nombre) : !item.etapa_contractual && item.prospecto?.tipo_acto ? [item.prospecto.tipo_acto] : []))).sort((a, b) => a.localeCompare(b, 'es'));
     return res.json({
       data: rows,
       meta: {
@@ -293,34 +293,43 @@ export const getCotizacionById = async (req: Request, res: Response) => {
  * preparando. La restricción única de CotizacionActo convierte reintentos y
  * doble clic en una sola relación persistida.
  */
+const actTypeDetails = { tipo_acto: { select: { id: true, nombre: true, codigo_catalogo: true } } } as const;
+const editableActStages: readonly CotizacionEtapaContractual[] = ['BORRADOR', 'EN_ELABORACION'];
+const actUuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+
+async function lockQuoteActEditing(tx: Prisma.TransactionClient, actor: NonNullable<Request['user']>, quoteId: string) {
+  await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`pravia:cot001:${actor.organizationId}:${quoteId}`}))`);
+  await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`pravia:quote-budget:${actor.organizationId}:${quoteId}`}))`);
+  const quote = await tx.cotizacion.findFirst({ where: { id: quoteId, ...cotizacionObjectWhere(actor) }, select: { etapa_contractual: true, expediente: { select: { id: true } } } });
+  if (!quote) throw new QuoteContractError(404, 'COT001_NOT_FOUND', 'No se encontró la cotización o no tienes acceso.');
+  if (quote.expediente || !quote.etapa_contractual || !editableActStages.includes(quote.etapa_contractual)) {
+    throw new QuoteContractError(409, 'COT_ACTS_FROZEN', 'Los actos sólo pueden ajustarse durante la preparación de la cotización.');
+  }
+}
+
+async function findQuoteActType(tx: Prisma.TransactionClient, organizationId: string, actId: string) {
+  const act = await tx.tipoActo.findFirst({ where: { id: actId, activo: true, archived_at: null, OR: [{ organization_id: organizationId }, { organization_id: null }] }, select: { id: true, nombre: true } });
+  if (!act) throw new QuoteContractError(404, 'COT_ACT_NOT_FOUND', 'El acto no existe en el catálogo disponible para esta Notaría.');
+  return act;
+}
+
 export const attachCotizacionAct = async (req: Request, res: Response) => {
   const actor = req.user!;
   const quoteId = req.params.id;
   const actId = String(req.body?.tipo_acto_id || '');
-  if (!actId) return res.status(400).json({ error: 'Selecciona un acto del catálogo.', code: 'COT_ACT_REQUIRED' });
+  if (!actUuid.test(actId)) return res.status(400).json({ error: 'Selecciona un acto del catálogo.', code: 'COT_ACT_REQUIRED' });
   try {
     const result = await prisma.$transaction(async (tx) => {
-      const quote = await tx.cotizacion.findFirst({
-        where: { id: quoteId, ...cotizacionObjectWhere(actor) },
-        select: { id: true, organization_id: true, etapa_contractual: true },
-      });
-      if (!quote) throw new QuoteContractError(404, 'COT001_NOT_FOUND', 'No se encontró la cotización o no tienes acceso.');
-      const editableStages = new Set<CotizacionEtapaContractual>([CotizacionEtapaContractual.BORRADOR, CotizacionEtapaContractual.EN_ELABORACION]);
-      if (!quote.etapa_contractual || !editableStages.has(quote.etapa_contractual)) {
-        throw new QuoteContractError(409, 'COT_ACTS_FROZEN', 'Los actos sólo pueden ajustarse durante la preparación de la cotización.');
-      }
-      const act = await tx.tipoActo.findFirst({
-        where: { id: actId, activo: true, archived_at: null, OR: [{ organization_id: actor.organizationId }, { organization_id: null }] },
-        select: { id: true, nombre: true },
-      });
-      if (!act) throw new QuoteContractError(404, 'COT_ACT_NOT_FOUND', 'El acto no existe en el catálogo disponible para esta Notaría.');
-      const existing = await tx.cotizacionActo.findFirst({ where: { organization_id: actor.organizationId, cotizacion_id: quoteId, tipo_acto_id: actId }, include: { tipo_acto: { select: { id: true, nombre: true, codigo_catalogo: true } } } });
+      await lockQuoteActEditing(tx, actor, quoteId);
+      const act = await findQuoteActType(tx, actor.organizationId, actId);
+      const existing = await tx.cotizacionActo.findFirst({ where: { organization_id: actor.organizationId, cotizacion_id: quoteId, tipo_acto_id: actId }, include: actTypeDetails });
       if (existing) return { relation: existing, idempotent: true };
       const aggregate = await tx.cotizacionActo.aggregate({ where: { organization_id: actor.organizationId, cotizacion_id: quoteId }, _max: { orden: true } });
       const relation = await tx.cotizacionActo.create({
         data: { organization_id: actor.organizationId, cotizacion_id: quoteId, tipo_acto_id: act.id, orden: (aggregate._max.orden ?? -1) + 1 },
-        include: { tipo_acto: { select: { id: true, nombre: true, codigo_catalogo: true } } },
+        include: actTypeDetails,
       });
+      await tx.cotizacion.update({ where: { id: quoteId }, data: { updated_at: new Date() } });
       await tx.auditLog.create({ data: {
         organization_id: actor.organizationId,
         user_id: actor.id,
@@ -331,8 +340,43 @@ export const attachCotizacionAct = async (req: Request, res: Response) => {
         session_id: actor.sessionId,
       } });
       return { relation, idempotent: false };
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+    });
     return res.status(result.idempotent ? 200 : 201).json(result);
+  } catch (error) { return quoteWorkflowError(res, error); }
+};
+
+export const reviseCotizacionAct = async (req: Request, res: Response) => {
+  const actor = req.user!;
+  const { id: quoteId, relationId } = req.params;
+  const { action, tipo_acto_id: replacement } = req.body ?? {};
+  if (!actUuid.test(relationId) || !['QUITAR', 'REEMPLAZAR'].includes(action) ||
+    (action === 'REEMPLAZAR' && (typeof replacement !== 'string' || !actUuid.test(replacement)))) {
+    return res.status(400).json({ code: 'COT_ACT_CHANGE_INVALID', error: 'Selecciona el acto y confirma el cambio.' });
+  }
+  try {
+    const data = await prisma.$transaction(async (tx) => {
+      await lockQuoteActEditing(tx, actor, quoteId);
+      const scope = { organization_id: actor.organizationId, cotizacion_id: quoteId };
+      const current = await tx.cotizacionActo.findFirst({ where: { ...scope, id: relationId }, include: actTypeDetails });
+      if (!current) throw new QuoteContractError(409, 'COT_ACT_CHANGED', 'El acto ya no está en esta cotización. Recarga y revisa sus actos actuales.');
+      if (current.confirmed_at) throw new QuoteContractError(409, 'COT_ACTS_FROZEN', 'No se puede modificar un acto que ya fue confirmado.');
+      const next = action === 'REEMPLAZAR' ? await findQuoteActType(tx, actor.organizationId, replacement) : null;
+      if (next && await tx.cotizacionActo.findFirst({ where: { ...scope, tipo_acto_id: next.id }, select: { id: true } })) {
+        throw new QuoteContractError(409, 'COT_ACT_DUPLICATE', 'Ese acto ya está en la cotización.');
+      }
+      await tx.cotizacionActo.delete({ where: { id: current.id } });
+      const relation = next && await tx.cotizacionActo.create({ data: { ...scope, tipo_acto_id: next.id, orden: current.orden }, include: actTypeDetails });
+      // Changing the scope invalidates older AI proposals by their quote timestamp.
+      await tx.cotizacion.update({ where: { id: quoteId }, data: { updated_at: new Date() } });
+      await tx.auditLog.create({ data: {
+        organization_id: actor.organizationId, user_id: actor.id, entidad: 'CotizacionActo', entidad_id: current.id,
+        accion: relation ? 'COTIZACION_ACTO_REEMPLAZADO' : 'COTIZACION_ACTO_RETIRADO', session_id: actor.sessionId,
+        valores_anteriores: { cotizacion_id: quoteId, tipo_acto_id: current.tipo_acto_id, acto: current.tipo_acto.nombre, orden: current.orden, prospecto_acto_origen_id: current.prospecto_acto_origen_id },
+        valores_nuevos: relation ? { cotizacion_id: quoteId, relation_id: relation.id, tipo_acto_id: relation.tipo_acto_id, acto: relation.tipo_acto.nombre, orden: relation.orden } : { cotizacion_id: quoteId, retirado: true },
+      } });
+      return { relation };
+    });
+    return res.json(data);
   } catch (error) { return quoteWorkflowError(res, error); }
 };
 
