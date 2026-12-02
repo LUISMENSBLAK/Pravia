@@ -5,7 +5,7 @@
 
 Este corte no cambia la aplicación, no certifica el documento completo y no autoriza una publicación. **Brecha** significa diferencia concreta con el requisito; **parcial** indica una pieza existente o prueba acotada; **por verificar** indica falta de evidencia suficiente. La aceptación exige recorrido operativo, no solo código, pantallas o un proveedor simulado.
 
-Cortes posteriores de Fase 1: [PF-02, visor de PDF escaneados](PRAVIA_FASE_1_PF_02_VISOR_PDF.md), [PR-01 / PR-02, persistencia de borradores de Predios](PRAVIA_FASE_1_PR_01_PR_02_BORRADORES.md) y [CO-03, edición de actos en Cotizaciones](PRAVIA_FASE_1_CO_03_ACTOS.md). La matriz mantiene la evidencia del estado base.
+Cortes posteriores de Fase 1: [PF-02, visor de PDF escaneados](PRAVIA_FASE_1_PF_02_VISOR_PDF.md), [PR-01 / PR-02, persistencia de borradores de Predios](PRAVIA_FASE_1_PR_01_PR_02_BORRADORES.md), [CO-01 / CO-02, cliente y simulación en Cotizaciones](PRAVIA_FASE_1_CO_01_CO_02_COTIZACION.md) y [CO-03, edición de actos en Cotizaciones](PRAVIA_FASE_1_CO_03_ACTOS.md). La matriz mantiene la evidencia del estado base.
 
 ## Arquitectura actual y decisiones transversales
 

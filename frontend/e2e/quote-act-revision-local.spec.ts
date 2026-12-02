@@ -106,3 +106,105 @@ test('CO-03 · cambia y quita actos de la cotización sin alterar el presupuesto
     await db.$disconnect();
   }
 });
+
+test('CO-01/CO-02 · cliente escrito o seleccionado y simulación sin cambiar la ficha maestra', async ({ browser, request }, testInfo) => {
+  test.skip(process.env.PRAVIA_QUOTE_ACT_QA !== '1', 'Requiere PostgreSQL y frontend locales de QA.');
+  const baseURL = new URL(String(testInfo.project.use.baseURL)).origin;
+  expect(baseURL).toBe('http://127.0.0.1:5188');
+  expect(process.env.PRAVIA_E2E_LOCAL_DATABASE_URL).toBe(database);
+  expect(await (await request.get('/api/health')).json()).toMatchObject({ api: 'ok', database_mode: 'local', storage_mode: 'local' });
+  const db = new PrismaClient({ datasourceUrl: database });
+  const page = await browser.newPage({ baseURL, viewport: { width: 1200, height: 900 }, reducedMotion: 'reduce', serviceWorkers: 'block' });
+  await page.route(/^https?:/, route => new URL(route.request().url()).origin === baseURL ? route.continue() : route.abort());
+  try {
+    const org = await db.organization.create({ data: { name: 'QA clientes y valores de cotización' } });
+    const organization_id = org.id;
+    const email = `qa-cot-client-${randomUUID()}@pravia.test`, password = `QA!${randomBytes(24).toString('hex')}`;
+    const user = await db.user.create({ data: { email, password_hash: await bcrypt.hash(password, 10), nombre: 'QA Cliente', apellido: 'Sintético', rol: 'DIRECCION', activo: true, requires_password_change: false } });
+    await db.organizationMembership.create({ data: { organization_id, user_id: user.id, rol: 'DIRECCION' } });
+    const applicant = await db.compareciente.create({ data: { organization_id, creado_por_id: user.id, nombre_busqueda: 'CLIENTE SINTETICO QA' } });
+    const master = await db.predio.create({ data: { organization_id, created_by: user.id, updated_by: user.id, apodo: 'Lote sintético QA', valor_operacion: '2000000', valor_catastral: '2000000' } });
+    const act = await db.tipoActo.create({ data: { organization_id, nombre: 'Compraventa sintética QA' } });
+    const session = await request.post('/api/auth/login', { data: { email, password } });
+    expect(session.status()).toBe(200);
+    const headers = { Authorization: `Bearer ${(await session.json()).access_token}` };
+    await page.goto('/login');
+    await page.getByLabel('Correo electrónico').fill(email);
+    await page.getByLabel('Contraseña', { exact: true }).fill(password);
+    await page.getByRole('button', { name: 'Iniciar sesión', exact: true }).click();
+    await expect(page).toHaveURL(/\/mi-dia$/);
+    const create = async (selectExisting: boolean) => {
+      await page.goto('/cotizaciones?new=1');
+      await page.getByRole('combobox', { name: 'Cliente (opcional)' }).fill(applicant.nombre_busqueda);
+      const option = page.getByRole('option', { name: applicant.nombre_busqueda });
+      await expect(option).toBeVisible();
+      if (selectExisting) await option.click();
+      await page.getByRole('button', { name: 'Crear cotización', exact: true }).click();
+      await expect(page).toHaveURL(/\/cotizaciones\/[\da-f-]{36}$/);
+      return new URL(page.url()).pathname;
+    };
+    const draftPath = await create(false);
+    const id = draftPath.split('/').at(-1)!;
+    const read = () => db.cotizacion.findUniqueOrThrow({ where: { id } });
+    expect(await read()).toMatchObject({ solicitante_formal_id: null, cliente_provisional_nombre: applicant.nombre_busqueda, prospecto_id: null, predio_principal_id: null });
+    const picker = page.getByRole('region', { name: 'Inmueble de la operación' });
+    await expect(picker.getByText('Sin inmueble vinculado')).toBeVisible();
+    const manual = page.getByRole('group', { name: 'Valores del inmueble · opcionales' });
+    await manual.getByLabel('Valor de operación (MXN)').fill('1900000');
+    await page.getByRole('button', { name: 'Guardar datos del inmueble' }).click();
+    await expect(page.getByText('Datos del inmueble guardados. El presupuesto y los cobros no cambiaron.')).toBeVisible();
+    expect((await read()).valor_operacion?.toFixed(2)).toBe('1900000.00');
+    expect((await read()).predio_principal_id).toBeNull();
+
+    await picker.getByRole('searchbox').fill(master.apodo!);
+    await picker.getByRole('button', { name: /Lote sintético QA/ }).click();
+    await picker.getByRole('button', { name: 'Confirmar vínculo' }).click();
+    const simulation = page.getByRole('group', { name: 'Valores de simulación · opcionales' });
+    await simulation.getByLabel('Valor de operación (MXN)').fill('2500000');
+    await simulation.getByLabel('Valor catastral (MXN)').fill('2200000');
+    await page.getByRole('button', { name: 'Guardar simulación', exact: true }).click();
+    await expect(page.getByText('Simulación guardada sólo en esta cotización. La ficha maestra no cambió.')).toBeVisible();
+    await page.reload();
+    await expect(simulation.getByLabel('Valor de operación (MXN)')).toHaveValue('2500000.00');
+    await expect(simulation.getByLabel('Valor catastral (MXN)')).toHaveValue('2200000.00');
+    expect(await db.predio.findUnique({ where: { id: master.id } })).toEqual(master);
+    const values = await request.get(`/api${draftPath}/inmueble`, { headers });
+    expect(await values.json()).toMatchObject({ data: { source: 'PREDIO_MASTER', values: {
+      operationValue: expect.stringMatching(/^2500000(?:\.00)?$/), cadastralValue: expect.stringMatching(/^2200000(?:\.00)?$/),
+    } } });
+
+    const formalPath = await create(true);
+    expect(await db.cotizacion.findUniqueOrThrow({ where: { id: formalPath.split('/').at(-1)! } })).toMatchObject({ solicitante_formal_id: applicant.id, cliente_provisional_nombre: null });
+    expect(await db.compareciente.count({ where: { organization_id } })).toBe(1);
+    expect(await db.prospecto.count({ where: { organization_id } })).toBe(0);
+
+    const attached = await request.post(`/api${draftPath}/actos`, { headers, data: { tipo_acto_id: act.id } });
+    expect(attached.status(), await attached.text()).toBe(201);
+    const relation = (await attached.json()).relation;
+    await db.cotizacionConcepto.create({ data: { organization_id, cotizacion_id: id, concepto: 'Gasto manual QA', categoria: 'OTRO_GASTO', importe: '123.45' } });
+    async function transition(action: string, version: number, extra: object = {}) {
+      const response = await request.post(`/api${draftPath}/acciones`, { headers, data: { action, expectedVersion: version, idempotencyKey: randomUUID(), confirm: true, effectiveAt: new Date().toISOString(), ...extra } });
+      expect(response.status(), await response.text()).toBe(201);
+    }
+    await transition('COMENZAR_ELABORACION', 1);
+    await transition('ENVIAR_CLIENTE', 2, { channel: 'presencial', recipient: 'Cliente QA', evidence: 'Entrega presencial simulada', deliveryMode: 'MANUAL_CONFIRMED' });
+    await transition('ACEPTAR', 3, { confirmedActIds: [relation.id] });
+    expect(await read()).toMatchObject({ etapa_contractual: 'ACEPTADA', solicitante_formal_id: null });
+    const withoutApplicant = await request.post(`/api${draftPath}/convertir`, { headers, data: { expectedVersion: 4, confirm: true, idempotencyKey: randomUUID(), effectiveAt: new Date().toISOString() } });
+    expect(withoutApplicant.status()).toBe(409);
+    expect(await withoutApplicant.json()).toMatchObject({ code: 'COTIZACION_FORMAL_APPLICANT_REQUIRED' });
+    expect(await db.expediente.count({ where: { organization_id } })).toBe(0);
+    const converted = await request.post(`/api${draftPath}/convertir`, { headers, data: {
+      expectedVersion: 4, confirm: true, idempotencyKey: randomUUID(), effectiveAt: new Date().toISOString(),
+      solicitante_formal_id: applicant.id, solicitante_caracter_por_acto: { [relation.id]: null }, tipo_acto_id: act.id,
+    } });
+    expect(converted.status(), await converted.text()).toBe(201);
+    const expediente = await db.expediente.findUniqueOrThrow({ where: { cotizacion_id: id }, include: { predios: true } });
+    expect(expediente.cliente_compareciente_id).toBe(applicant.id);
+    expect(expediente.predios.map(link => link.predio_id)).toEqual([master.id]);
+    expect(await db.predio.findUnique({ where: { id: master.id } })).toEqual(master);
+  } finally {
+    await page.close();
+    await db.$disconnect();
+  }
+});

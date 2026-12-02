@@ -5,6 +5,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../app/App';
 import { getAssistantActions, resolveAssistantContext } from '../features/assistant/assistantContext';
 import { QuoteCardMobile } from '../features/quotes/components/QuoteCardMobile';
+import { QuoteDrawer } from '../features/quotes/components/QuoteDrawer';
+import { QuotePropertyValues } from '../features/quotes/components/QuotePropertyValues';
 import type { Quote, QuoteContractStage, QuoteListResult, QuoteWorkflow } from '../features/quotes/quotes.types';
 import quoteCss from '../features/quotes/Quotes.module.css?inline';
 
@@ -85,6 +87,17 @@ describe('Cotizaciones', () => {
     expect(mobileRules).toMatch(/dialog[\s\S]*header > button \{ width: 44px; height: 44px; \}/);
   });
   beforeEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+  it('mantiene el foco del campo Cliente si se actualiza la lista del fondo', () => {
+    const previousClose = vi.fn(), nextClose = vi.fn();
+    const { rerender } = render(<QuoteDrawer title="Nueva cotización" onClose={previousClose}><input aria-label="Cliente" /></QuoteDrawer>);
+    const customer = screen.getByRole('textbox', { name: 'Cliente' });
+    customer.focus();
+    rerender(<QuoteDrawer title="Nueva cotización" onClose={nextClose}><input aria-label="Cliente" /></QuoteDrawer>);
+    expect(customer).toHaveFocus();
+    fireEvent.keyDown(customer, { key: 'Escape' });
+    expect(nextClose).toHaveBeenCalledOnce();
+    expect(previousClose).not.toHaveBeenCalled();
+  });
 
   it('renderiza cinco KPIs, lista, tabla y analítica con importes reales', async () => {
     mockApi(); render(<MemoryRouter initialEntries={['/cotizaciones']}><App /></MemoryRouter>);
@@ -175,6 +188,29 @@ describe('Cotizaciones', () => {
     const call = vi.mocked(fetch).mock.calls.find(([url, init]) => String(url).endsWith('/quote-1/presupuesto') && init?.method === 'PUT');
     expect(JSON.parse(String(call?.[1]?.body))).toMatchObject({ propertySimulation: { operationValue: '2500000', cadastralValue: '2200000', appraisalValue: null } });
     expect(vi.mocked(fetch).mock.calls.some(([url, init]) => String(url).includes('/predios/') && init?.method === 'PATCH')).toBe(false);
+  });
+
+  it('espera la revisión de la cotización al vincular y conserva los importes si llega una revisión posterior', async () => {
+    const user = userEvent.setup();
+    const current = quote({ updated_at: '2026-08-05T10:00:00.000Z', valor_operacion: '2000000' });
+    const linkedState = { property: { id: 'p-1', version: 1 }, source: 'PREDIO_MASTER' as const,
+      expected_updated_at: current.updated_at, values: { operationValue: '2000000', cadastralValue: null, appraisalValue: null },
+      capabilities: { canWrite: true, canCreateProperty: true, canOpenProperty: true } };
+    const screenFor = (record: Quote, synchronizing = false) => <QuotePropertyValues quote={record} linkedState={linkedState} synchronizing={synchronizing} canWrite onSaved={vi.fn()} notify={vi.fn()} />;
+    const { rerender } = render(screenFor(current, true));
+    const operation = screen.getByLabelText('Valor de operación (MXN)');
+    const save = screen.getByRole('button', { name: 'Guardar simulación' });
+    expect(operation).toBeDisabled();
+    expect(save).toBeDisabled();
+    rerender(screenFor(current));
+    await user.type(operation, '2500000');
+    expect(save).toBeEnabled();
+    rerender(screenFor({ ...current, updated_at: '2026-08-05T10:01:00.000Z', valores_simulacion_predio: { valor_operacion: '2400000.00' } }));
+    expect(operation).toHaveValue(2500000);
+    expect(save).toBeDisabled();
+    expect(screen.getByRole('alert')).toHaveTextContent('La cotización cambió mientras editabas');
+    await user.click(screen.getByRole('button', { name: 'Descartar' }));
+    expect(operation).toHaveValue(2400000);
   });
 
   it('muestra el avance operativo desde la etapa contractual persistida', async () => {
