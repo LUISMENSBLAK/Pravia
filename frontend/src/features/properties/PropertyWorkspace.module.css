@@ -28,3 +28,9 @@
 .pdfIndexMatches button{flex-shrink:0}
 .pdfIndex button:focus-visible,.pdfIndex summary:focus-visible{outline:2px solid #856b15;outline-offset:3px}
 @media(max-width:600px){.pdfIndexMatches>li{display:grid;justify-content:stretch;gap:8px}.pdfIndexSearch label{width:100%}.pdfIndexControls button,.pdfIndexSearch button{width:100%}}
+.saveActions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;flex-shrink:0}
+.saveActions small{width:100%;text-align:right;color:var(--text-secondary,#516158)}
+.editableFields{display:grid;min-width:0;gap:20px;margin:0;padding:0;border:0}
+.page section[id]{scroll-margin-top:100px}
+.saveActions button:focus-visible,.back:focus-visible{outline:2px solid #856b15;outline-offset:3px}
+@media(max-width:600px){.saveActions{display:grid;width:100%}.saveActions small{text-align:left}}

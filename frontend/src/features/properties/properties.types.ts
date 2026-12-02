@@ -13,7 +13,7 @@ export type PropertyActivity = {
   detalles?: Record<string, unknown> | null;
 };
 export type PropertyRecord = {
-  id: string; version: number; apodo?: string | null; clave_catastral?: string | null; cuenta_predial?: string | null; folio_real?: string | null;
+  id: string; version: number; es_borrador?: boolean; apodo?: string | null; clave_catastral?: string | null; cuenta_predial?: string | null; folio_real?: string | null;
   datos_registrales?: Record<string, unknown> | null; ubicacion_texto?: string | null; calle?: string | null; numero_exterior?: string | null; numero_interior?: string | null;
   colonia?: string | null; localidad?: string | null; municipio?: string | null; estado?: string | null; codigo_postal?: string | null; pais?: string | null;
   superficie_terreno_m2?: string | number | null; superficie_construccion_m2?: string | number | null; superficie_construccion_comercial_m2?: string | number | null;
@@ -22,6 +22,6 @@ export type PropertyRecord = {
   actividad?: PropertyActivity[];
   expedientes?: Array<{ id: string; expediente: { id: string; numero_pravia: string; cliente_alias?: string | null }; actos: Array<{ expedienteActo: { tipo_acto: { id: string; nombre: string } } }> }>;
 };
-export type PropertyForm = Omit<PropertyRecord, 'id' | 'version' | 'documentos' | 'expedientes' | 'datos_registrales'> & { datos_registrales?: Record<string, unknown> | string | null; datos_registrales_texto?: string; expected_version?: number };
+export type PropertyForm = Omit<PropertyRecord, 'id' | 'version' | 'es_borrador' | 'documentos' | 'expedientes' | 'datos_registrales'> & { datos_registrales?: Record<string, unknown> | string | null; datos_registrales_texto?: string; expected_version?: number; confirmar_borrador?: true };
 export type PropertyAIProposal = { campo: string; valor_actual?: string | null; valor_propuesto?: string | null; pagina?: number | null; seccion?: string | null; fragmento_fuente?: string | null; confianza?: string; conflicto?: boolean; discrepancia?: boolean; fuentes?: Array<{ documento_id: string; nombre: string; valor?: string | null; tipo?: string; pagina?: number | null; confianza?: string }> };
 export type PropertyAIReview = { extraccion_id: string; documentos?: Array<{ id: string; nombre: string }>; documento?: { id: string; nombre: string }; propuestas: PropertyAIProposal[]; alertas: string[]; faltantes?: string[]; errores?: Array<{ documento_id: string; nombre: string; error: string }>; conflictos?: Array<{ campo: string; fuentes: Array<{ documento_id: string; nombre: string; valor?: string | null }> }>; persisted_master: false };

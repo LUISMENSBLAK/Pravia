@@ -6,7 +6,7 @@ import { PropertyWorkspace } from '../features/properties/PropertyWorkspace';
 import { PropertiesPage } from '../features/properties/PropertiesPage';
 import { PropertiesTab } from '../features/cases/components/tabs/PropertiesTab';
 
-const mocks = vi.hoisted(() => ({ list: vi.fn(), get: vi.fn(), create: vi.fn(), update: vi.fn(), uploadDocument: vi.fn(), updateDocument: vi.fn(), unlinkDocument: vi.fn(), expedienteDocuments: vi.fn(), importExpedienteDocument: vi.fn(), documentUrl: vi.fn(), propose: vi.fn(), applyProposal: vi.fn(), pdfIndex: vi.fn(), advancePdfIndex: vi.fn() }));
+const mocks = vi.hoisted(() => ({ list: vi.fn(), listDrafts: vi.fn(), startDraft: vi.fn(), get: vi.fn(), create: vi.fn(), update: vi.fn(), uploadDocument: vi.fn(), updateDocument: vi.fn(), unlinkDocument: vi.fn(), expedienteDocuments: vi.fn(), importExpedienteDocument: vi.fn(), documentUrl: vi.fn(), propose: vi.fn(), applyProposal: vi.fn(), pdfIndex: vi.fn(), advancePdfIndex: vi.fn() }));
 const expedienteMocks = vi.hoisted(() => ({ listProperties: vi.fn(), propertyCatalogs: vi.fn(), searchProperties: vi.fn(), previewProperty: vi.fn(), applyProperty: vi.fn() }));
 vi.mock('../features/properties/properties.service', () => ({ propertiesService: mocks }));
 vi.mock('../features/cases/expedientes.service', () => ({ expedientesService: expedienteMocks }));
@@ -21,19 +21,30 @@ const record: any = {
   documentos: [{ id: 'link-1', documento_id: 'doc-1', tipo_vinculo: 'TÍTULO', estatus: 'ACTIVO', vigencia: 'VIGENTE', es_antecedente_principal: true, origen: 'CARGA_DIRECTA', documento: { id: 'doc-1', nombre_original: 'titulo.pdf', mime_type: 'application/pdf', size_bytes: 1200, fecha_carga: '2026-08-28T12:00:00Z' } }], expedientes: [],
   actividad: [{ id: 'audit-1', accion: 'LINK_PROPERTY_DOCUMENT', entidad: 'PredioDocumento', created_at: '2026-09-01T12:00:00.000Z', usuario: { id: 'user-1', nombre: 'Elena', apellido: 'QA' } }],
 };
+const draft = { id: 'property-new', version: 1, es_borrador: true, pais: 'México', documentos: [], expedientes: [], colindancias: [], updated_at: '2026-09-01T12:00:00.000Z' };
 
 const renderPath = (path: string) => render(<MemoryRouter initialEntries={[path]}><Routes><Route path="/predios" element={<PropertiesPage />} /><Route path="/predios/nuevo" element={<PropertyWorkspace />} /><Route path="/predios/:id" element={<PropertyWorkspace />} /><Route path="/expedientes/:id" element={<div>Regreso seguro al expediente</div>} /></Routes></MemoryRouter>);
 
 describe('PRD-001 ficha maestra inmobiliaria', () => {
-  it('explica cómo cargar documentos y extraer datos desde el alta de un inmueble', async () => {
+  it('crea el borrador al abrir el alta y permite cargar documentos sin apodo', async () => {
     renderPath('/predios/nuevo');
-    expect(await screen.findByRole('heading', { name: 'Cargar datos desde documentos con IA' })).toBeInTheDocument();
-    expect(screen.getByText(/seleccionar los documentos antes de escribir el apodo/)).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Nuevo predio / inmueble' })).toBeInTheDocument();
+    expect(screen.getByText(/Puedes cargar documentos sin capturar el apodo/)).toBeInTheDocument();
+    expect(screen.getByLabelText('Apodo / nombre corto')).toHaveValue('');
     expect(screen.getByLabelText('Archivo')).toHaveAttribute('multiple');
+    expect(mocks.startDraft).toHaveBeenCalledWith(expect.stringMatching(/^[0-9a-f-]{36}$/));
     expect(mocks.propose).not.toHaveBeenCalled();
   });
-  beforeEach(() => { vi.clearAllMocks(); mocks.list.mockResolvedValue({ data: [record] }); mocks.get.mockResolvedValue(record); mocks.create.mockResolvedValue({ ...record, id: 'property-new' }); mocks.update.mockResolvedValue(record); mocks.updateDocument.mockResolvedValue(record); mocks.unlinkDocument.mockResolvedValue({ success: true, master_document_preserved: true }); mocks.expedienteDocuments.mockResolvedValue([]); mocks.propose.mockResolvedValue({ extraccion_id: 'extract-1', documentos: [{ id: 'doc-1', nombre: 'titulo.pdf' }], propuestas: [{ campo: 'folio_real', valor_actual: 'FR-001', valor_propuesto: 'FR-002', confianza: 'LECTURA_CLARA', fragmento_fuente: 'Folio real FR-002', fuentes: [{ documento_id: 'doc-1', nombre: 'titulo.pdf', valor: 'FR-002' }] }], alertas: [], faltantes: [], errores: [], conflictos: [], persisted_master: false }); mocks.applyProposal.mockResolvedValue({ ...record, version: 3, folio_real: 'FR-002' }); expedienteMocks.listProperties.mockResolvedValue({ data: [] }); expedienteMocks.propertyCatalogs.mockResolvedValue({ acts: [] }); });
+  beforeEach(() => { vi.clearAllMocks(); mocks.list.mockResolvedValue({ data: [record] }); mocks.listDrafts.mockResolvedValue([]); mocks.startDraft.mockResolvedValue(draft); mocks.get.mockImplementation(async id => id === draft.id ? draft : record); mocks.update.mockResolvedValue(record); mocks.updateDocument.mockResolvedValue(record); mocks.unlinkDocument.mockResolvedValue({ success: true, master_document_preserved: true }); mocks.expedienteDocuments.mockResolvedValue([]); mocks.propose.mockResolvedValue({ extraccion_id: 'extract-1', documentos: [{ id: 'doc-1', nombre: 'titulo.pdf' }], propuestas: [{ campo: 'folio_real', valor_actual: 'FR-001', valor_propuesto: 'FR-002', confianza: 'LECTURA_CLARA', fragmento_fuente: 'Folio real FR-002', fuentes: [{ documento_id: 'doc-1', nombre: 'titulo.pdf', valor: 'FR-002' }] }], alertas: [], faltantes: [], errores: [], conflictos: [], persisted_master: false }); mocks.applyProposal.mockResolvedValue({ ...record, version: 3, folio_real: 'FR-002' }); expedienteMocks.listProperties.mockResolvedValue({ data: [] }); expedienteMocks.propertyCatalogs.mockResolvedValue({ acts: [] }); });
   it('expone el catálogo maestro global con búsqueda y alta directa', async () => { renderPath('/predios'); expect(await screen.findByRole('link', { name: /Casa Bucerías/ })).toHaveAttribute('href', '/predios/property-1'); expect(screen.getByRole('heading', { name: 'Predios / Inmuebles' })).toBeInTheDocument(); expect(screen.getByRole('button', { name: 'Nuevo predio' })).toBeInTheDocument(); expect(screen.getByPlaceholderText(/Buscar por apodo/)).toBeInTheDocument(); });
+  it('permite reanudar los borradores personales fuera del catálogo maestro', async () => {
+    mocks.listDrafts.mockResolvedValueOnce([draft]);
+    renderPath('/predios');
+    const personal = await screen.findByRole('region', { name: 'Mis borradores' });
+    expect(within(personal).getByRole('link', { name: /Reanudar borrador/ })).toHaveAttribute('href', '/predios/property-new');
+    const catalog = await screen.findByRole('region', { name: 'Catálogo de predios' });
+    expect(within(catalog).queryByText('Reanudar borrador')).not.toBeInTheDocument();
+  });
   it('muestra las cinco secciones contractuales en una ficha completa', async () => { renderPath('/predios/property-1'); expect(await screen.findByRole('heading', { name: 'Casa Bucerías' })).toBeInTheDocument(); for (const heading of ['Datos generales', 'Registro y catastro', 'Superficies y valores', 'Medidas y colindancias', 'Documentos y antecedentes']) expect(screen.getByRole('heading', { name: heading })).toBeInTheDocument(); });
   it('ofrece la carga documental universal admitida por el backend', async () => { renderPath('/predios/property-1'); await screen.findByRole('heading', { name: 'Casa Bucerías' }); expect(screen.getByLabelText('Archivo')).toHaveAttribute('accept', '.pdf,.png,.jpg,.jpeg,.bmp,.webp,.doc,.docx,.xml,.zip'); });
   it('reanuda el OCR desde el checkpoint, busca la unidad y sólo incluye páginas a petición del usuario', async () => {
@@ -59,21 +70,21 @@ describe('PRD-001 ficha maestra inmobiliaria', () => {
     await user.click(screen.getByRole('button', { name: /Extraer información con IA/ }));
     expect(mocks.propose).toHaveBeenCalledWith('property-1', ['doc-1'], { 'doc-1': '6' });
   });
-  it('prepara un lote antes del apodo y reintenta sólo el archivo fallido sin duplicar el alta', async () => {
+  it('sube un lote al borrador sin apodo y reintenta sólo el archivo fallido', async () => {
     const user = userEvent.setup();
     const a = new File(['A'], 'predial.pdf', { type: 'application/pdf' });
     const b = new File(['B'], 'avaluo.pdf', { type: 'application/pdf' });
-    const created = { ...record, id: 'property-new' };
-    mocks.uploadDocument.mockResolvedValueOnce(created).mockRejectedValueOnce(new Error('Carga interrumpida')).mockResolvedValueOnce(created);
+    mocks.uploadDocument.mockResolvedValueOnce(draft).mockRejectedValueOnce(new Error('Carga interrumpida')).mockResolvedValueOnce(draft);
     renderPath('/predios/nuevo');
-    await user.upload(screen.getByLabelText('Archivo'), [a, b]);
+    await user.upload(await screen.findByLabelText('Archivo'), [a, b]);
     expect(mocks.uploadDocument).not.toHaveBeenCalled();
-    await user.type(screen.getByLabelText('Apodo / nombre corto'), 'Casa nueva');
-    await user.click(screen.getByRole('button', { name: 'Guardar ficha' }));
+    expect(screen.getByRole('button', { name: 'Registrar predio' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Vincular documentos' }));
     expect(await screen.findByText(/1 de 2 documentos vinculados/)).toHaveTextContent('avaluo.pdf');
     await user.click(screen.getByRole('button', { name: 'Vincular documento' }));
     await screen.findByText('1 de 1 documentos vinculados.');
-    expect(mocks.create).toHaveBeenCalledTimes(1);
+    expect(mocks.startDraft).toHaveBeenCalledTimes(1);
+    expect(mocks.update).not.toHaveBeenCalled();
     expect(mocks.uploadDocument.mock.calls.map(([id, file]) => [id, file.name])).toEqual([['property-new', 'predial.pdf'], ['property-new', 'avaluo.pdf'], ['property-new', 'avaluo.pdf']]);
   });
   it('oculta históricos hasta abrirlos, no los ofrece a IA, los restaura y conserva la edición local', async () => {
@@ -167,7 +178,20 @@ describe('PRD-001 ficha maestra inmobiliaria', () => {
     expect(await screen.findByText('Documento eliminado de la ficha')).toBeInTheDocument();
     prompt.mockRestore();
   });
-  it('regresa al mismo expediente al crear desde contexto autorizado', async () => { const user = userEvent.setup(); renderPath('/predios/nuevo?fromExpediente=exp-1&fromSection=predios'); await user.type(screen.getByLabelText('Apodo / nombre corto'), 'Casa nueva'); await user.click(screen.getByRole('button', { name: 'Guardar ficha' })); expect(await screen.findByText('Regreso seguro al expediente')).toBeInTheDocument(); expect(mocks.create).toHaveBeenCalled(); });
+  it('guarda el borrador sin salir del expediente de origen y sólo vuelve al registrar', async () => {
+    const user = userEvent.setup();
+    mocks.update.mockResolvedValueOnce({ ...draft, version: 2 }).mockResolvedValueOnce({ ...draft, version: 3, es_borrador: false });
+    renderPath('/predios/nuevo?fromExpediente=exp-1&fromSection=predios');
+    await user.click(await screen.findByRole('button', { name: 'Guardar borrador' }));
+    await screen.findByText(/Borrador guardado/);
+    expect(mocks.update).toHaveBeenCalledWith(draft.id, expect.objectContaining({ expected_version: 1 }));
+    expect(mocks.update.mock.calls[0][1].confirmar_borrador).toBeUndefined();
+    expect(screen.queryByText('Regreso seguro al expediente')).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText('Ubicación descriptiva'), 'Lote QA');
+    await user.click(screen.getByRole('button', { name: 'Registrar predio' }));
+    expect(await screen.findByText('Regreso seguro al expediente')).toBeInTheDocument();
+    expect(mocks.update).toHaveBeenLastCalledWith(draft.id, expect.objectContaining({ expected_version: 2, confirmar_borrador: true, ubicacion_texto: 'Lote QA' }));
+  });
   it('completa el auto-vínculo antes de limpiar el estado de retorno', async () => {
     mocks.get.mockResolvedValueOnce(record);
     expedienteMocks.propertyCatalogs.mockResolvedValueOnce({ acts: [{ id: 'act-1', tipo_acto: { nombre: 'Compraventa' } }] });

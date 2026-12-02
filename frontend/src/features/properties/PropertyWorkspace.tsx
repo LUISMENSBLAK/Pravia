@@ -32,6 +32,9 @@ const fieldLabels: Record<string, string> = { apodo: 'Apodo', clave_catastral: '
 const activityLabels: Record<string, string> = {
   CREATE_PROPERTY_MASTER: 'Creación del predio',
   UPDATE_PROPERTY_MASTER: 'Datos del predio actualizados',
+  CREATE_PROPERTY_DRAFT: 'Borrador iniciado',
+  UPDATE_PROPERTY_DRAFT: 'Borrador guardado',
+  REGISTER_PROPERTY_DRAFT: 'Predio registrado',
   LINK_PROPERTY_DOCUMENT: 'Documento cargado',
   IMPORT_PROPERTY_DOCUMENT_FROM_EXPEDIENT: 'Documento importado desde expediente',
   CLASSIFY_PROPERTY_DOCUMENT: 'Clasificación documental actualizada',
@@ -102,8 +105,9 @@ export function PropertyWorkspace() {
   const creationContext = resolveExpedienteCreationContext(location.search); const commercialContext = resolveCommercialPropertyReturn(location.search);
   const returnPath = resolveExpedienteReturn(location.search) || commercialContext?.returnPath || '/predios';
   const [record, setRecord] = useState<PropertyRecord | null>(null); const [form, setForm] = useState<PropertyForm>(blank);
-  const unsavedNew = isNew && !record;
-  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>(isNew ? 'ready' : 'loading'); const [saving, setSaving] = useState(false); const [message, setMessage] = useState('');
+  const isDraft = Boolean(record?.es_borrador);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading'); const [saving, setSaving] = useState(false); const [message, setMessage] = useState('');
+  const [reload, setReload] = useState(0);
   const [documentFiles, setDocumentFiles] = useState<File[]>([]);
   const [documentType, setDocumentType] = useState('POR CLASIFICAR');
   const [uploading, setUploading] = useState(false);
@@ -113,11 +117,38 @@ export function PropertyWorkspace() {
   const [viewer, setViewer] = useState<{ documentId: string; name: string; mime: string; url?: string; loading?: boolean; error?: string } | null>(null);
   const [showAllActivity, setShowAllActivity] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const firstField = useRef<HTMLInputElement | null>(null); const canWrite = Boolean(user?.permissions?.includes('expedientes.write')); const canUnlink = Boolean(user?.permissions?.includes('documentos.unlink'));
+  const newDraftKey = useRef<string | null>(null);
+  const canWrite = Boolean(user?.permissions?.includes('expedientes.write')); const canUnlink = Boolean(user?.permissions?.includes('documentos.unlink'));
+  const canUpload = canWrite && Boolean(user?.permissions?.includes('documentos.write'));
   const canExtract = canWrite && Boolean(user?.permissions?.includes('ia.execute'));
   const canReadDocuments = Boolean(user?.permissions?.includes('documentos.read'));
 
-  useEffect(() => { if (isNew) { firstField.current?.focus(); return; } const controller = new AbortController(); propertiesService.get(id!, controller.signal).then((data) => { setRecord(data); setForm(toForm(data)); setStatus('ready'); }).catch(() => setStatus('error')); return () => controller.abort(); }, [id, isNew]);
+  useEffect(() => {
+    const controller = new AbortController();
+    setStatus('loading');
+    if (isNew) {
+      if (!canWrite) { setStatus('error'); return; }
+      const params = new URLSearchParams(location.search);
+      const key = params.get('borrador');
+      if (!key) {
+        newDraftKey.current ??= crypto.randomUUID();
+        params.set('borrador', newDraftKey.current);
+        navigate({ pathname: '/predios/nuevo', search: params.toString() }, { replace: true });
+        return;
+      }
+      propertiesService.startDraft(key).then(draft => {
+        if (controller.signal.aborted) return;
+        params.delete('borrador');
+        navigate({ pathname: `/predios/${draft.id}`, search: params.toString() }, { replace: true });
+      }).catch(() => { if (!controller.signal.aborted) setStatus('error'); });
+    } else {
+      propertiesService.get(id!, controller.signal).then(data => {
+        if (controller.signal.aborted) return;
+        setRecord(data); setForm(toForm(data)); setStatus('ready');
+      }).catch(() => { if (!controller.signal.aborted) setStatus('error'); });
+    }
+    return () => controller.abort();
+  }, [id, isNew, canWrite, location.search, navigate, reload]);
   useEffect(() => { if (!record || !creationContext || typeof propertiesService.expedienteDocuments !== 'function') return; const controller = new AbortController(); propertiesService.expedienteDocuments(record.id, creationContext.expedienteId, controller.signal).then(setImportables).catch(() => setImportables([])); return () => controller.abort(); }, [record?.id, creationContext?.expedienteId]);
   const update = (field: keyof PropertyForm, value: unknown) => setForm((current) => ({ ...current, [field]: value }));
   const addBoundary = () => update('colindancias', [...(form.colindancias || []), { referencia: '', medida: '', unidad: 'm', colindante: '', descripcion: '' }]);
@@ -126,20 +157,19 @@ export function PropertyWorkspace() {
   const moveBoundary = (index: number, direction: -1 | 1) => { const next = [...(form.colindancias || [])]; const target = index + direction; if (target < 0 || target >= next.length) return; [next[index], next[target]] = [next[target], next[index]]; update('colindancias', next); };
   const payload = useMemo(() => ({ ...form, datos_registrales: registryPayload(form.datos_registrales_texto), colindancias: form.colindancias || [], expected_version: record?.version }), [form, record?.version]);
 
-  const finishNew = (saved: PropertyRecord) => {
+  const finishRegistration = (saved: PropertyRecord) => {
     if (creationContext) navigate(creationContext.returnPath, { replace: true, state: { prd001NewPredioId: saved.id } });
     else if (commercialContext) navigate(commercialContext.returnPath, { replace: true, state: { commercialNewPredioId: saved.id } });
-    else navigate(`/predios/${saved.id}`, { replace: true });
+    else setMessage('Predio registrado. Ya puedes vincularlo a expedientes y cotizaciones.');
   };
-  const save = async () => {
+  const save = async (register = false) => {
+    if (!record || saving || uploading || analyzing) return;
     setSaving(true); setMessage('');
     try {
-      const saved = unsavedNew ? await propertiesService.create(payload) : await propertiesService.update(record?.id || id!, payload);
+      const saved = await propertiesService.update(record.id, { ...payload, ...(register ? { confirmar_borrador: true as const } : {}) });
       setRecord(saved); setForm(toForm(saved));
-      if (isNew && documentFiles.length) {
-        if (await upload(saved)) finishNew(saved);
-      } else if (isNew) finishNew(saved);
-      else setMessage('Ficha maestra guardada.');
+      if (register) finishRegistration(saved);
+      else setMessage(saved.es_borrador ? 'Borrador guardado. Puedes retomarlo desde Mis borradores.' : 'Ficha maestra guardada.');
     } catch (error) { setMessage(error instanceof Error ? error.message : 'No fue posible guardar la ficha.'); }
     finally { setSaving(false); }
   };
@@ -240,27 +270,27 @@ export function PropertyWorkspace() {
       </div>
     </article>;
   };
-  const uploadControls = (staged = false) => <div className={styles.upload}>
+  const uploadControls = () => <div className={styles.upload}>
     <label><span>Tipo de documento</span><select disabled={uploading || saving} value={documentType} onChange={(event) => setDocumentType(event.target.value)}>{documentTypes.map((type) => <option key={type}>{type}</option>)}</select></label>
     <label><span>Archivo</span><input type="file" multiple disabled={uploading || saving} accept=".pdf,.png,.jpg,.jpeg,.bmp,.webp,.doc,.docx,.xml,.zip" onChange={(event) => { setDocumentFiles(Array.from(event.target.files || [])); event.target.value = ''; }} /></label>
     {documentFiles.length > 0 && <small role="status">{documentFiles.length} archivo(s) seleccionado(s)</small>}
-    {staged
-      ? documentFiles.length > 0 && <button type="button" className={styles.secondary} disabled={saving} onClick={() => setDocumentFiles([])}>Quitar selección</button>
-      : <button type="button" className={styles.secondary} disabled={!documentFiles.length || uploading || saving} onClick={() => void upload()}><FilePlus2 size={16} />{uploading ? 'Cargando…' : documentFiles.length === 1 ? 'Vincular documento' : 'Vincular documentos'}</button>}
+    <button type="button" className={styles.secondary} disabled={!documentFiles.length || uploading || saving} onClick={() => void upload()}><FilePlus2 size={16} />{uploading ? 'Cargando…' : documentFiles.length === 1 ? 'Vincular documento' : 'Vincular documentos'}</button>
+    {documentFiles.length > 0 && <button type="button" className={styles.secondary} disabled={uploading || saving} onClick={() => setDocumentFiles([])}>Quitar selección</button>}
   </div>;
 
-  if (status === 'loading') return <div className={styles.state}><LoaderCircle className={styles.spin} />Preparando ficha maestra…</div>;
-  if (status === 'error') return <section className={styles.state} role="alert"><h1>No pudimos abrir este inmueble.</h1><Link to={returnPath}>Volver</Link></section>;
+  if (status === 'loading') return <div className={styles.state} role="status"><LoaderCircle className={styles.spin} aria-hidden="true" />{isNew ? 'Preparando borrador…' : 'Preparando ficha…'}</div>;
+  if (status === 'error') return <section className={styles.state} role="alert"><h1>{isNew ? 'No pudimos preparar el borrador.' : 'No pudimos abrir este inmueble.'}</h1>{(!isNew || canWrite) && <button type="button" className={styles.secondary} onClick={() => setReload(value => value + 1)}>Reintentar</button>}<Link to={returnPath}>Volver</Link></section>;
   return <div className={styles.page}>
     <Link className={styles.back} to={returnPath}><ArrowLeft size={17} />{creationContext ? 'Volver al expediente' : commercialContext?.kind === 'cotizacion' ? 'Volver a la cotización' : commercialContext ? 'Volver al prospecto' : 'Volver a Predios'}</Link>
-    <header className={styles.header}><div><span className={styles.eyebrow}><Building2 size={16} />Ficha maestra reutilizable</span><h1>{unsavedNew ? 'Nuevo predio / inmueble' : form.apodo || 'Predio / inmueble'}</h1><p>La identidad vive una sola vez en la organización. Los expedientes, actos e ISR sólo consumen relaciones o copias operativas.</p></div>{canWrite && <button type="button" className={styles.primary} disabled={saving || uploading || analyzing} onClick={() => void save()}><Save size={17} />{saving ? 'Guardando…' : 'Guardar ficha'}</button>}</header>
+    <header className={styles.header}><div><span className={styles.eyebrow}><Building2 size={16} aria-hidden="true" />{isDraft ? 'Borrador personal' : 'Ficha maestra reutilizable'}</span><h1>{form.apodo || (isDraft ? 'Nuevo predio / inmueble' : 'Predio / inmueble')}</h1><p>{isDraft ? 'Puedes cargar documentos sin capturar el apodo. Cuando tengas una ubicación o un identificador, registra el predio para poder vincularlo.' : 'La identidad vive una sola vez en la organización. Los expedientes, actos e ISR sólo consumen relaciones o copias operativas.'}</p>{isDraft && <a className={styles.back} href="#predio-documentos">Ir a documentos</a>}</div>{canWrite && <div className={styles.saveActions}>
+      <button type="button" className={isDraft ? styles.secondary : styles.primary} disabled={saving || uploading || analyzing} onClick={() => void save()}><Save size={17} aria-hidden="true" />{saving ? 'Guardando…' : isDraft ? 'Guardar borrador' : 'Guardar ficha'}</button>
+      {isDraft && <button type="button" className={styles.primary} disabled={saving || uploading || analyzing || documentFiles.length > 0} onClick={() => void save(true)}>Registrar predio</button>}
+      {isDraft && documentFiles.length > 0 && <small>Vincula o quita los archivos seleccionados antes de registrar.</small>}
+    </div>}</header>
     {message && <div className={styles.notice} role="status">{message}</div>}
-    {unsavedNew && <section className={styles.card} aria-label="Extracción documental del inmueble">
-      <div className={styles.sectionTitle}><Bot size={20} aria-hidden="true" /><div><h2>Cargar datos desde documentos con IA</h2><p>Puedes seleccionar los documentos antes de escribir el apodo. Se subirán al guardar la ficha con un apodo o identificador. Después podrás extraer sus datos.</p></div></div>
-      {canWrite && uploadControls(true)}
-    </section>}
+    <fieldset className={styles.editableFields} disabled={saving || !canWrite} aria-label="Datos del inmueble">
     <section className={styles.card}><div className={styles.sectionTitle}><div><h2>Datos generales</h2><p>Identificación práctica y ubicación sin geocodificación obligatoria.</p></div></div><div className={styles.grid}>
-      <label><span>Apodo / nombre corto</span><input ref={firstField} value={String(form.apodo || '')} onChange={(event) => update('apodo', event.target.value)} placeholder="Ej. Casa Bucerías" /></label>
+      <label><span>Apodo / nombre corto</span><input value={String(form.apodo || '')} onChange={(event) => update('apodo', event.target.value)} placeholder="Ej. Casa Bucerías" /></label>
       <label className={styles.wide}><span>Ubicación descriptiva</span><input value={String(form.ubicacion_texto || '')} onChange={(event) => update('ubicacion_texto', event.target.value)} /></label>
       <label className={styles.wide}><span>Calle</span><input value={String(form.calle || '')} onChange={(event) => update('calle', event.target.value)} /></label><label><span>Número exterior</span><input value={String(form.numero_exterior || '')} onChange={(event) => update('numero_exterior', event.target.value)} /></label><label><span>Número interior</span><input value={String(form.numero_interior || '')} onChange={(event) => update('numero_interior', event.target.value)} /></label>
       <label><span>Colonia</span><input value={String(form.colonia || '')} onChange={(event) => update('colonia', event.target.value)} /></label><label><span>Localidad</span><input value={String(form.localidad || '')} onChange={(event) => update('localidad', event.target.value)} /></label><label><span>Municipio</span><input value={String(form.municipio || '')} onChange={(event) => update('municipio', event.target.value)} /></label><label><span>Estado</span><input value={String(form.estado || '')} onChange={(event) => update('estado', event.target.value)} /></label><label><span>Código postal</span><input inputMode="numeric" value={String(form.codigo_postal || '')} onChange={(event) => update('codigo_postal', event.target.value)} /></label><label><span>País</span><input value={String(form.pais || '')} onChange={(event) => update('pais', event.target.value)} /></label>
@@ -271,7 +301,8 @@ export function PropertyWorkspace() {
       <label><span>Valor fiscal / catastral</span><input type="number" min="0" step="0.01" value={String(form.valor_catastral || '')} onChange={(event) => update('valor_catastral', event.target.value)} /></label><label><span>Avalúo</span><input type="number" min="0" step="0.01" value={String(form.valor_avaluo || '')} onChange={(event) => update('valor_avaluo', event.target.value)} /></label><label><span>Valor de operación</span><input type="number" min="0" step="0.01" value={String(form.valor_operacion || '')} onChange={(event) => update('valor_operacion', event.target.value)} /></label>
     </div><div className={styles.snapshotNote}><strong>Separación ISR</strong><span>Un cálculo posterior recibirá una copia operativa. Editar o eliminar ese cálculo nunca modifica ni elimina este maestro.</span></div></section>
     <section className={styles.card}><div className={styles.sectionTitle}><div><h2>Medidas y colindancias</h2><p>Agrega tantos segmentos como requiera el inmueble; la referencia no está limitada a puntos cardinales.</p></div><button type="button" className={styles.secondary} onClick={addBoundary}><Plus size={16} />Agregar colindancia</button></div><div className={styles.boundaries}>{(form.colindancias || []).map((item, index) => <fieldset key={item.id || index} className={styles.boundary}><legend>Segmento {index + 1}</legend><div className={styles.boundaryTools}><GripVertical aria-hidden="true" /><button type="button" aria-label={`Mover segmento ${index + 1} arriba`} onClick={() => moveBoundary(index, -1)}>↑</button><button type="button" aria-label={`Mover segmento ${index + 1} abajo`} onClick={() => moveBoundary(index, 1)}>↓</button><button type="button" aria-label={`Eliminar segmento ${index + 1}`} onClick={() => removeBoundary(index)}><Trash2 size={16} /></button></div><label><span>Orientación / referencia</span><input value={String(item.referencia || '')} onChange={(event) => updateBoundary(index, 'referencia', event.target.value)} placeholder="Ej. Del vértice 1 al 2" /></label><label><span>Medida</span><input type="number" min="0" step="0.0001" value={String(item.medida || '')} onChange={(event) => updateBoundary(index, 'medida', event.target.value)} /></label><label><span>Unidad</span><input value={String(item.unidad || '')} onChange={(event) => updateBoundary(index, 'unidad', event.target.value)} /></label><label><span>Colindante</span><input value={String(item.colindante || '')} onChange={(event) => updateBoundary(index, 'colindante', event.target.value)} placeholder="Ej. Lote 4" /></label><label className={styles.full}><span>Descripción</span><textarea rows={2} value={String(item.descripcion || '')} onChange={(event) => updateBoundary(index, 'descripcion', event.target.value)} /></label></fieldset>)}{!(form.colindancias || []).length && <p className={styles.empty}>Sin colindancias registradas. No se inventan cuatro lados por defecto.</p>}</div></section>
-    {record && <section className={styles.card}>
+    </fieldset>
+    {record && <section className={styles.card} id="predio-documentos">
       <div className={styles.sectionTitle}><div><h2>Documentos y antecedentes</h2><p>Clasifica cada archivo después de cargarlo. El antecedente principal es el título elegido como referencia del inmueble.</p></div></div>
       <div className={styles.documents}>{record.documentos.filter((link) => link.vigencia !== 'HISTORICO').map(renderDocument)}
         {!record.documentos.some((link) => link.vigencia !== 'HISTORICO') && <p className={styles.empty}>No hay documentos vigentes vinculados.</p>}
@@ -280,7 +311,7 @@ export function PropertyWorkspace() {
         <summary>Documentos históricos ({record.documentos.filter((link) => link.vigencia === 'HISTORICO').length})</summary>
         {historyOpen && <div className={styles.documents}>{record.documentos.filter((link) => link.vigencia === 'HISTORICO').map(renderDocument)}</div>}
       </details>}
-      {canWrite && uploadControls()}
+      {canUpload && uploadControls()}
       {canWrite && creationContext && typeof propertiesService.importExpedienteDocument === 'function' && <div className={styles.importBox}><strong>Importar documento específico del expediente</strong><span>La importación reutiliza el archivo canónico; no copia el blob.</span><select aria-label="Documento del expediente para importar" value={importDocumentId} onChange={(event) => setImportDocumentId(event.target.value)}><option value="">Seleccionar documento…</option>{importables.map((item) => <option key={item.id} value={item.id}>{item.document.nombre_original} · {item.source_name}</option>)}</select><button type="button" className={styles.secondary} disabled={!importDocumentId || uploading} onClick={() => void importFromExpediente()}>Importar seleccionado</button></div>}<div className={styles.aiBox}><div><Bot size={20} /><div><strong>Extracción asistida</strong><span>Controlada: selecciona explícitamente una o varias fuentes vigentes. Los históricos nunca se usan por defecto; toda salida requiere revisión.</span></div></div>{!canExtract && <p role="note">Necesitas permisos de edición de predios y ejecución de IA para extraer datos.</p>}<div className={styles.aiSources}>{record.documentos.filter((link) => link.vigencia !== 'HISTORICO').map((link) => <label key={link.id}><input type="checkbox" checked={sourceDocumentIds.includes(link.documento_id)} onChange={() => setSourceDocumentIds((ids) => ids.includes(link.documento_id) ? ids.filter((id) => id !== link.documento_id) : [...ids, link.documento_id])} />{link.documento.nombre_original}</label>)}</div>
       {record.documentos.filter((link) => link.vigencia !== 'HISTORICO' && sourceDocumentIds.includes(link.documento_id) && (link.documento.mime_type === 'application/pdf' || /\.pdf$/i.test(link.documento.nombre_original))).map((link) => <div className={styles.pdfSource} key={`${record.id}:${link.documento_id}`}>
         <label className={styles.aiPageSelection}>

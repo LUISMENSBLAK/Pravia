@@ -37,10 +37,12 @@ export const comparecienteObjectWhere = (user: AuthUser) => {
   return {};
 };
 
-export const predioObjectWhere = (user: AuthUser) => {
-  void user;
-  return {};
-};
+// Operational callers see registered properties only. Only the workspace can
+// opt into the authenticated user's own drafts.
+export const predioObjectWhere = (user: AuthUser, includeOwnedDrafts = false): Prisma.PredioWhereInput =>
+  includeOwnedDrafts && user.permissions.includes('expedientes.write')
+    ? { AND: [{ OR: [{ es_borrador: false }, { es_borrador: true, created_by: user.id }] }] }
+    : { es_borrador: false };
 
 export async function canReadProspecto(user: AuthUser, id: string) {
   if (!user.permissions.includes('prospectos.read')) return false;
@@ -71,9 +73,9 @@ export async function canAccessCompareciente(user: AuthUser, id: string) {
   }));
 }
 
-export async function canAccessPredio(user: AuthUser, id: string) {
+export async function canAccessPredio(user: AuthUser, id: string, includeOwnedDrafts = false) {
   return Boolean(await prisma.predio.findFirst({
-    where: { id, organization_id: user.organizationId, archived_at: null, ...predioObjectWhere(user) },
+    where: { id, organization_id: user.organizationId, archived_at: null, ...predioObjectWhere(user, includeOwnedDrafts) },
     select: { id: true },
   }));
 }
@@ -94,10 +96,16 @@ export async function canAccessDocumento(user: AuthUser, id: string) {
       expedienteVinculos: { where: { estatus: 'ACTIVO' }, select: { expediente_id: true } },
       comparecienteVinculos: { where: { estatus: 'ACTIVO' }, select: { compareciente_id: true } },
       movimientoVinculos: { where: { estatus: 'ACTIVO' }, select: { movimiento_id: true } },
-      predioVinculos: { where: { estatus: 'ACTIVO' }, select: { predio_id: true } },
+      predioVinculos: { select: { predio_id: true, estatus: true, predio: { select: { es_borrador: true, created_by: true } } } },
     },
   });
   if (!document) return false;
+  const draftOnly = document.predioVinculos.length && document.predioVinculos.every((link) => link.predio.es_borrador)
+    && !document.prospecto_id && !document.cotizacion_id && !document.expediente_id && !document.compareciente_id
+    && !document.prospectoVinculos.length && !document.fuentesNotarialesProspecto?.length && !document.cotizacionVinculos.length
+    && !document.expedienteVinculos.length && !document.comparecienteVinculos.length && !document.movimientoVinculos.length;
+  if (draftOnly) return user.permissions.includes('expedientes.write') && user.permissions.includes('documentos.read')
+    && document.predioVinculos.some((link) => link.predio.created_by === user.id);
   if (hasGlobalRead(user)) return true;
   if (document.subido_por_id === user.id) return true;
 
@@ -106,7 +114,7 @@ export async function canAccessDocumento(user: AuthUser, id: string) {
   const expedienteIds = [document.expediente_id, ...document.expedienteVinculos.map((link) => link.expediente_id)].filter(Boolean) as string[];
   const comparecienteIds = [document.compareciente_id, ...document.comparecienteVinculos.map((link) => link.compareciente_id)].filter(Boolean) as string[];
   const movementIds = document.movimientoVinculos.map((link) => link.movimiento_id);
-  const predioIds = document.predioVinculos.map((link) => link.predio_id);
+  const predioIds = document.predioVinculos.filter((link) => link.estatus === 'ACTIVO').map((link) => link.predio_id);
 
   if ((await Promise.all(prospectIds.map((recordId) => canReadProspecto(user, recordId)))).some(Boolean)) return true;
   if ((await Promise.all(quoteIds.map((recordId) => canReadCotizacion(user, recordId)))).some(Boolean)) return true;

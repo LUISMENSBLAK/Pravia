@@ -18,7 +18,16 @@ describe('colaboración por notaría: lectura separada de escritura', () => {
 
   it('no filtra catálogos maestros por creador ni por expediente asignado', () => {
     expect(comparecienteObjectWhere(actor('ABOGADO'))).toEqual({});
-    expect(predioObjectWhere(actor('ABOGADO'))).toEqual({});
+    expect(predioObjectWhere(actor('ABOGADO'))).toEqual({ es_borrador: false });
+  });
+
+  it('sólo los permisos de edición y el alcance explícito de la ficha habilitan borradores propios', () => {
+    const writer = { ...actor('ABOGADO'), permissions: ['expedientes.read', 'expedientes.write'] };
+    expect(predioObjectWhere(writer)).toEqual({ es_borrador: false });
+    expect(predioObjectWhere(writer, true)).toEqual({ AND: [{ OR: [
+      { es_borrador: false }, { es_borrador: true, created_by: 'member-a' },
+    ] }] });
+    expect(predioObjectWhere({ ...writer, permissions: ['expedientes.read'] }, true)).toEqual({ es_borrador: false });
   });
 
   it('Recepción y Consulta no obtienen edición global por poder leer el catálogo', () => {

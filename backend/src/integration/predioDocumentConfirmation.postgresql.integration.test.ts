@@ -13,7 +13,9 @@ vi.mock('../services/openaiDocument.service', async (importOriginal) => ({
   ...await importOriginal<typeof import('../services/openaiDocument.service')>(), extraerPredioDesdeDocumento: provider.extract,
 }));
 
-const url = 'postgresql://pravia_release_qa@127.0.0.1:55536/pravia_release_qa?schema=pravia_os';
+const releaseQaUrl = 'postgresql://pravia_release_qa@127.0.0.1:55536/pravia_release_qa?schema=pravia_os';
+const draftQaUrl = 'postgresql://qa@127.0.0.1:55643/pravia_predio_draft_qa?schema=pravia_os';
+const url = process.env.DATABASE_URL === draftQaUrl ? draftQaUrl : releaseQaUrl;
 const enabled = process.env.PRAVIA_PREDIO_CONFIRM_QA === '1';
 if (enabled && (process.env.DATABASE_URL !== url || process.env.LOCAL_DATABASE_URL !== url || process.env.PRAVIA_DATABASE_MODE !== 'local'
     || process.env.STORAGE_MODE !== 'local' || process.env.AI_EXTERNAL_ENABLED !== 'false')) throw new Error('Predio QA requires the isolated local database, Storage and no external IA.');

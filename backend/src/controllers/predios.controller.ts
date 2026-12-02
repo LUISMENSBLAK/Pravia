@@ -26,6 +26,24 @@ export const listPredios = async (req: Request, res: Response) => {
   try { return res.json(await service.list(actor(req), String(req.query.search || ''), Number(req.query.limit || 30))); }
   catch (error) { return respondError(res, error); }
 };
+export const listPredioDrafts = async (req: Request, res: Response) => {
+  try { return res.json({ data: await service.listDrafts(actor(req)) }); }
+  catch (error) { return respondError(res, error); }
+};
+export const startPredioDraft = async (req: Request, res: Response) => {
+  try {
+    const user = actor(req);
+    const draft = await service.startDraft(user, req.header('Idempotency-Key'));
+    return res.status(draft.created ? 201 : 200).json({ data: await service.get(user, draft.id) });
+  } catch (error) {
+    // Tenant isolation can hide an existing row from Prisma while the primary key
+    // still rejects its reuse. Never return another tenant's collision details.
+    if ((error as { code?: string })?.code === 'P2002') {
+      return respondError(res, new PredioError(403, 'PREDIO_ACCESS_DENIED', 'No tienes acceso a este borrador.'));
+    }
+    return respondError(res, error);
+  }
+};
 export const getPredio = async (req: Request, res: Response) => {
   try { return res.json({ data: await service.get(actor(req), req.params.id) }); }
   catch (error) { return respondError(res, error); }
@@ -35,7 +53,7 @@ export const createPredio = async (req: Request, res: Response) => {
   catch (error) { return respondError(res, error); }
 };
 export const updatePredio = async (req: Request, res: Response) => {
-  try { const user = actor(req); await service.update(user, req.params.id, req.body || {}, req.body?.expected_version); return res.json({ data: await service.get(user, req.params.id) }); }
+  try { const user = actor(req); await service.update(user, req.params.id, req.body || {}, req.body?.expected_version, req.body?.confirmar_borrador === true); return res.json({ data: await service.get(user, req.params.id) }); }
   catch (error) { return respondError(res, error); }
 };
 

@@ -2389,6 +2389,7 @@ model Predio {
   regimen                              String?                      @db.VarChar(180)
   descripcion                          String?
   version                              Int                          @default(1)
+  es_borrador                          Boolean                      @default(false)
   created_by                           String                       @db.Uuid
   updated_by                           String                       @db.Uuid
   created_at                           DateTime                     @default(now())
@@ -2407,6 +2408,7 @@ model Predio {
 
   @@unique([id, organization_id], map: "uq_predios_id_org")
   @@index([organization_id, archived_at], map: "idx_predios_org_archived")
+  @@index([organization_id, es_borrador, created_by, archived_at, updated_at], map: "idx_predios_owner_drafts")
   @@index([organization_id, clave_catastral], map: "idx_predios_org_clave_catastral")
   @@index([organization_id, cuenta_predial], map: "idx_predios_org_cuenta_predial")
   @@index([organization_id, folio_real], map: "idx_predios_org_folio_real")

@@ -10,6 +10,8 @@ const pdfIndexPath = (id: string, documentId: string) => `/predios/${encodeURICo
 
 export const propertiesService = {
   list(search = '', signal?: AbortSignal) { const params = new URLSearchParams({ search, limit: '50' }); return apiRequest<{ data: PropertyListItem[] }>(`/predios?${params}`, { signal }); },
+  listDrafts(signal?: AbortSignal) { return apiRequest<{ data: PropertyListItem[] }>('/predios/borradores', { signal }).then((payload) => payload.data); },
+  startDraft(key: string) { return apiRequest<{ data: PropertyRecord }>('/predios/borradores', { method: 'POST', headers: { 'Idempotency-Key': key } }).then((payload) => payload.data); },
   get(id: string, signal?: AbortSignal) { return apiRequest<{ data: PropertyRecord }>(`/predios/${encodeURIComponent(id)}`, { signal }).then((payload) => payload.data); },
   create(input: PropertyForm) { return apiRequest<{ data: PropertyRecord }>('/predios', { method: 'POST', body: JSON.stringify(input) }).then((payload) => payload.data); },
   update(id: string, input: PropertyForm) { return apiRequest<{ data: PropertyRecord }>(`/predios/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(input) }).then((payload) => payload.data); },

@@ -89,7 +89,7 @@ const indexRangeLimit = 400;
 const scalarLimits: Record<string, number> = { apodo: 160, ubicacion_texto: 500, numero_exterior: 80, numero_interior: 80, codigo_postal: 20, pais: 120, descripcion: 30_000, colindancias: 120_000, datos_registrales: 2_000 };
 const currentDocumentStatuses = ['PENDIENTE', 'VIGENTE', 'POR_VENCER'] as const;
 
-function normalizeInput(input: PredioInput) {
+function normalizeInput(input: PredioInput, requireIdentity = true) {
   const data: Record<string, unknown> = {};
   for (const field of scalarFields) data[field] = field === 'descripcion' ? text(input[field], scalarLimits[field]) : upperText(input[field], scalarLimits[field] || 180);
   for (const field of decimalFields) data[field] = decimal(input[field], field.replace(/_/g, ' '), field.startsWith('valor_') ? 2 : 4);
@@ -97,7 +97,7 @@ function normalizeInput(input: PredioInput) {
   else if (typeof input.datos_registrales === 'object') data.datos_registrales = json(input.datos_registrales);
   else data.datos_registrales = json({ referencia: upperText(input.datos_registrales, 2_000) });
   const identifiable = ['apodo', 'clave_catastral', 'cuenta_predial', 'folio_real', 'ubicacion_texto', 'calle'].some((field) => Boolean(data[field]));
-  if (!identifiable) throw new PredioError(400, 'PREDIO_IDENTITY_REQUIRED', 'Captura al menos un identificador, apodo o ubicación del inmueble.');
+  if (requireIdentity && !identifiable) throw new PredioError(400, 'PREDIO_IDENTITY_REQUIRED', 'Para registrar el inmueble, captura una ubicación, un identificador o un apodo. La documentación se conserva en tu borrador.');
   const boundaries = Array.isArray(input.colindancias) ? input.colindancias.map((item, index) => ({
     orden: index,
     referencia: upperText(item.referencia, 180),
@@ -121,6 +121,11 @@ const propertyInclude = {
   },
 } as const;
 
+const propertyListSelect = {
+  id: true, apodo: true, clave_catastral: true, cuenta_predial: true, folio_real: true, ubicacion_texto: true,
+  calle: true, numero_exterior: true, colonia: true, municipio: true, estado: true, updated_at: true,
+} as const;
+
 export class PrediosService {
   constructor(private readonly prisma: PrismaClient) {}
 
@@ -136,14 +141,23 @@ export class PrediosService {
         ] } : {}),
       },
       orderBy: [{ updated_at: 'desc' }], take: Math.min(Math.max(limit, 1), 50),
-      select: { id: true, apodo: true, clave_catastral: true, cuenta_predial: true, folio_real: true, ubicacion_texto: true, calle: true, numero_exterior: true, colonia: true, municipio: true, estado: true, updated_at: true },
+      select: propertyListSelect,
     });
     return { data };
   }
 
+  async listDrafts(actor: Actor) {
+    if (!actor.permissions.includes('expedientes.write')) return [];
+    return this.prisma.predio.findMany({
+      where: { organization_id: actor.organizationId, created_by: actor.id, archived_at: null, es_borrador: true },
+      orderBy: [{ updated_at: 'desc' }, { id: 'asc' }],
+      select: propertyListSelect,
+    });
+  }
+
   async get(actor: Actor, id: string) {
     const record = await this.prisma.predio.findFirst({
-      where: { id, organization_id: actor.organizationId, archived_at: null, ...predioObjectWhere(actor) },
+      where: { id, organization_id: actor.organizationId, archived_at: null, ...predioObjectWhere(actor, true) },
       include: propertyInclude,
     });
     if (!record) throw new PredioError(403, 'PREDIO_ACCESS_DENIED', 'No tienes acceso a este inmueble.');
@@ -167,6 +181,30 @@ export class PrediosService {
     return { ...record, actividad: activity };
   }
 
+  async startDraft(actor: Actor, key: unknown) {
+    if (!actor.permissions.includes('expedientes.write')) throw new PredioError(403, 'PREDIO_ACCESS_DENIED', 'No tienes permiso para crear un borrador.');
+    if (typeof key !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(key)) {
+      throw new PredioError(400, 'PREDIO_DRAFT_KEY_INVALID', 'No pudimos identificar el borrador. Vuelve a abrir la pantalla de alta.');
+    }
+    const id = key.toLowerCase();
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`pravia:predio-draft:${id}`}))`);
+      const current = await tx.predio.findUnique({ where: { id }, select: { id: true, organization_id: true, created_by: true, archived_at: true } });
+      if (current) {
+        if (current.organization_id !== actor.organizationId || current.created_by !== actor.id || current.archived_at) {
+          throw new PredioError(403, 'PREDIO_ACCESS_DENIED', 'No tienes acceso a este borrador.');
+        }
+        return { id, created: false };
+      }
+      await tx.predio.create({ data: { id, organization_id: actor.organizationId, created_by: actor.id, updated_by: actor.id, es_borrador: true } });
+      await tx.auditLog.create({ data: {
+        organization_id: actor.organizationId, user_id: actor.id, accion: 'CREATE_PROPERTY_DRAFT', entidad: 'Predio', entidad_id: id,
+        correlation_id: crypto.randomUUID(), session_id: actor.sessionId,
+      } });
+      return { id, created: true };
+    });
+  }
+
   async create(actor: Actor, input: PredioInput) {
     const normalized = normalizeInput(input);
     return this.prisma.$transaction(async (tx) => {
@@ -186,19 +224,25 @@ export class PrediosService {
     });
   }
 
-  async update(actor: Actor, id: string, input: PredioInput, expectedVersion?: number) {
-    const normalized = normalizeInput(input);
+  async update(actor: Actor, id: string, input: PredioInput, expectedVersion?: number, registerDraft = false) {
     return this.prisma.$transaction(async (tx) => {
       await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`pravia:predio-master:${actor.organizationId}:${id}`}))`);
       const current = await this.assertAccess(tx, actor, id);
+      if (current.es_borrador && (!Number.isInteger(expectedVersion) || Number(expectedVersion) < 1)) {
+        throw new PredioError(409, 'PREDIO_VERSION_REQUIRED', 'Recarga el borrador antes de guardar.');
+      }
       if (expectedVersion != null && expectedVersion !== current.version) throw new PredioError(409, 'PREDIO_VERSION_STALE', 'La ficha cambió. Recarga antes de guardar.');
+      if (registerDraft && !current.es_borrador) throw new PredioError(409, 'PREDIO_ALREADY_REGISTERED', 'Este inmueble ya se registró. Recarga su ficha.');
+      const normalized = normalizeInput(input, !current.es_borrador || registerDraft);
       await tx.predioColindancia.deleteMany({ where: { organization_id: actor.organizationId, predio_id: id } });
       const updated = await tx.predio.update({ where: { id }, data: {
         ...normalized.data, updated_by: actor.id, version: { increment: 1 },
+        ...(registerDraft ? { es_borrador: false } : {}),
         colindancias: { create: normalized.boundaries.map((item) => ({ ...item, organization_id: actor.organizationId })) },
       } as Prisma.PredioUncheckedUpdateInput, include: propertyInclude });
       await tx.auditLog.create({ data: {
-        organization_id: actor.organizationId, user_id: actor.id, accion: 'UPDATE_PROPERTY_MASTER', entidad: 'Predio', entidad_id: id,
+        organization_id: actor.organizationId, user_id: actor.id,
+        accion: registerDraft ? 'REGISTER_PROPERTY_DRAFT' : current.es_borrador ? 'UPDATE_PROPERTY_DRAFT' : 'UPDATE_PROPERTY_MASTER', entidad: 'Predio', entidad_id: id,
         valores_anteriores: json({ version: current.version }), valores_nuevos: json({ version: updated.version, fields: Object.keys(normalized.data), colindancias: normalized.boundaries.length }),
         correlation_id: crypto.randomUUID(), session_id: actor.sessionId,
       } });
@@ -551,7 +595,7 @@ export class PrediosService {
   }
 
   private async assertAccess(db: Db, actor: Actor, id: string) {
-    const record = await db.predio.findFirst({ where: { id, organization_id: actor.organizationId, archived_at: null, ...predioObjectWhere(actor) }, select: { id: true, version: true } });
+    const record = await db.predio.findFirst({ where: { id, organization_id: actor.organizationId, archived_at: null, ...predioObjectWhere(actor, true) }, select: { id: true, version: true, es_borrador: true } });
     if (!record) throw new PredioError(403, 'PREDIO_ACCESS_DENIED', 'No tienes acceso a este inmueble.');
     return record;
   }

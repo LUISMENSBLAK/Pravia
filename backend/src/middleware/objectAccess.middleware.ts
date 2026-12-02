@@ -71,7 +71,7 @@ export const requireDocumentoObjectAccess = catchAsync(async (req, res, next) =>
 export const requirePredioObjectAccess = catchAsync(async (req, res, next) => {
   if (!req.user) return deny(res, 'AUTH_REQUIRED', 'este inmueble');
   const id = req.params.predioId || req.params.id || req.body?.predio_id;
-  if (!id || await canAccessPredio(req.user, String(id))) return next();
+  if (!id || await canAccessPredio(req.user, String(id), true)) return next();
   return deny(res, 'PREDIO_ACCESS_DENIED', 'este inmueble');
 });
 
