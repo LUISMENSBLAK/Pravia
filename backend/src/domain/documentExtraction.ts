@@ -55,6 +55,7 @@ export function canonicalExtractedValue(campo: string, literal: string) {
   const key = normalize(literal).replace(/[\s-]+/g, '_');
   const aliases: Record<string, Record<string, string>> = {
     nacionalidad: { MEX: 'MEXICANA', MEXICO: 'MEXICANA', MEXICANO: 'MEXICANA', MEXICANA: 'MEXICANA', MEXICAN: 'MEXICANA' },
+    pais_emisor: { MEX: 'México', MEXICO: 'México', ESTADOS_UNIDOS_MEXICANOS: 'México' },
     estado_civil: { SOLTERA: 'SOLTERO', SOLTERO: 'SOLTERO', CASADA: 'CASADO', CASADO: 'CASADO', DIVORCIADA: 'DIVORCIADO', DIVORCIADO: 'DIVORCIADO', VIUDA: 'VIUDO', VIUDO: 'VIUDO', UNION_LIBRE: 'UNION_LIBRE' },
     regimen_matrimonial: { SEPARACION_DE_BIENES: 'SEPARACION_DE_BIENES', SOCIEDAD_CONYUGAL: 'SOCIEDAD_CONYUGAL', SOCIEDAD_LEGAL: 'SOCIEDAD_LEGAL' },
     sexo: { MASCULINO: 'MASCULINO', HOMBRE: 'MASCULINO', H: 'MASCULINO', FEMENINO: 'FEMENINO', MUJER: 'FEMENINO', F: 'FEMENINO' },

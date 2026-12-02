@@ -5,7 +5,7 @@ import { createCanvas, loadImage } from '@napi-rs/canvas';
 import { createWorker, PSM } from 'tesseract.js';
 import { validateCurp } from '../domain/mexicanIdentity';
 import { ineCurpDigest, type IneCurpBinding } from '../domain/ineCurpCotejo';
-import { readIneMrz, readInePrintedIssue, readInePrintedValidity, readPassportMrz, readPassportMrzCandidate } from '../domain/machineReadableIdentity';
+import { readIneMrz, readInePrintedIssue, readInePrintedValidity, readPassportMrz, readPassportMrzCandidate, readPassportMrzName } from '../domain/machineReadableIdentity';
 
 const normalize = (value: string) => value.normalize('NFC').replace(/\r/g, '').replace(/[ \t]+/g, ' ').trim();
 
@@ -30,13 +30,15 @@ function rotatedOcrImage(bitmap: Awaited<ReturnType<typeof loadImage>>, quarterT
   return canvas.toBuffer('image/png');
 }
 
-async function recognizeImages(images: Buffer[], kind?: IdentityKind) {
+async function recognizeImages(images: Buffer[], kind?: IdentityKind, preserveColumns = false) {
   const languageDataDir = path.join(path.dirname(require.resolve('@tesseract.js-data/spa')), '4.0.0_best_int');
   const worker = await createWorker('spa', 1, { langPath: languageDataDir, cacheMethod: 'none' });
   try {
+    if (preserveColumns) await worker.setParameters({ preserve_interword_spaces: '1' });
     const results: Array<{ page: number; text: string }> = [];
     for (const [index, image] of images.entries()) {
-      const original = normalize((await worker.recognize(image)).data.text);
+      const readText = (await worker.recognize(image)).data.text;
+      const original = preserveColumns ? readText.normalize('NFC').replace(/\r/g, '').trim() : normalize(readText);
       const alternatives = [original];
       const isMrzDocument = kind === 'INE' || kind === 'PASSPORT';
       if (isMrzDocument && !(kind === 'INE' ? readIneMrz(original) : readPassportMrz(original))) {
@@ -126,7 +128,7 @@ export function assertBoundedImage(buffer: Buffer, mimeType: string) {
   }
 }
 
-export async function readSmallScannedPdf(buffer: Buffer, maxPages: 3 | 6 = 3, kind?: IdentityKind) {
+export async function readSmallScannedPdf(buffer: Buffer, maxPages: 3 | 6 = 3, kind?: IdentityKind, preserveColumns = false) {
   const parser = new PDFParse({ data: buffer, maxImageSize: 16_000_000 });
   try {
     const info = await parser.getInfo();
@@ -137,7 +139,7 @@ export async function readSmallScannedPdf(buffer: Buffer, maxPages: 3 | 6 = 3, k
     const scale = Math.min(2.5, 2200 / longestSide);
     const pages = (await parser.getScreenshot({ first: maxPages, scale, imageBuffer: true, imageDataUrl: false })).pages;
     if (!pages.length || pages.some((page) => !page.data.length)) throw new Error('IDENTITY_OCR_RENDER_FAILED');
-    return await recognizeImages(pages.map((page) => Buffer.from(page.data)), kind);
+    return await recognizeImages(pages.map((page) => Buffer.from(page.data)), kind, preserveColumns);
   } finally { await parser.destroy(); }
 }
 
@@ -165,6 +167,7 @@ export type OcrIdentityDocumentResult = {
   recognized: boolean;
   fields: Array<{ campo: 'curp' | 'folio_identificacion' | 'fecha_expedicion_identificacion' | 'fecha_vencimiento_identificacion'; valor: string; page: number; fragmento: string; verificacion_local?: 'MRZ_TD3' | 'MRZ_TD3_AMBIGUO'; mrz_control?: string }>;
   identificadores_ine: { cic?: string; ocr?: string };
+  passport_name?: { given: string; family: string; issuer: string; page: number };
   uncertain_curp_observations?: Array<{ page: number; position: 17; observed_characters: string[] }>;
   curp_binding?: IneCurpBinding;
   warnings: string[];
@@ -193,6 +196,11 @@ function extractIdentityFields(buffer: Buffer, documentId: string, kind: Identit
   const heading = upper.normalize('NFD').replace(/\p{Diacritic}/gu, '');
   const ineMrz = kind === 'INE' ? readIneMrz(upper) : undefined;
   const passportMrz = kind === 'PASSPORT' ? readPassportMrzCandidate(upper) : undefined;
+  const passportName = passportMrz && readPassportMrzName(upper);
+  const passportNamePage = passportName && pages.find(({ text }) => {
+    const candidate = readPassportMrzName(text);
+    return candidate?.given === passportName.given && candidate.family === passportName.family && candidate.issuer === passportName.issuer;
+  });
   const recognized = kind === 'CURP'
     ? /CLAVE\s+UNICA\s+DE\s+REGISTRO\s+DE\s+POBLACION|CURP\s+CERTIFICADA/.test(heading)
     : kind === 'PASSPORT' ? Boolean(passportMrz)
@@ -241,6 +249,7 @@ function extractIdentityFields(buffer: Buffer, documentId: string, kind: Identit
     recognized,
     fields,
     identificadores_ine: { cic: cic || undefined, ocr: ocr || undefined },
+    ...(passportName && passportNamePage ? { passport_name: { ...passportName, page: passportNamePage.page } } : {}),
     ...(observations.length ? { uncertain_curp_observations: observations } : {}),
     ...(curpBinding ? { curp_binding: curpBinding } : {}),
     warnings: [

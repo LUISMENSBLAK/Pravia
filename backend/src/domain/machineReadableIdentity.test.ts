@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mrzCheckDigit, readIneMrz, readInePrintedIssue, readInePrintedValidity, readPassportMrz } from './machineReadableIdentity';
+import { mrzCheckDigit, readIneMrz, readInePrintedIssue, readInePrintedValidity, readPassportMrz, readPassportMrzName } from './machineReadableIdentity';
 
 const first = 'P<MEXFICTICIA<<PERSONA<<<<<<<<<<<<<<<<<<<<<<'.padEnd(44,'<');
 const folio = 'Z12345678';
@@ -15,6 +15,13 @@ describe('Lectura mecánica de documentos sin corrección de caracteres', () => 
     expect(readPassportMrz(`${first}\n${fullSecond.slice(0,28)}`)?.folio).toBe(folio);
     expect(readPassportMrz(`${first}\n${fullSecond.replace(folio, 'Z12345679')}`)).toBeUndefined();
     expect(readPassportMrz(fullSecond)).toBeUndefined();
+  });
+  it('conserva los grupos de nombre de la zona mecánica sin separar apellidos compuestos', () => {
+    const nameLine = 'P<MEXDE<LA<TORRE<PRUEBA<<ELISA<MARIA'.padEnd(44, '<');
+    expect(readPassportMrzName(`${nameLine}\n${fullSecond}`)).toEqual({ given: 'ELISA MARIA', family: 'DE LA TORRE PRUEBA', issuer: 'MEX' });
+    expect(readPassportMrzName(nameLine)).toBeUndefined();
+    expect(readPassportMrzName(`${nameLine}\n${fullSecond.replace(folio, 'Z12345679')}`)).toBeUndefined();
+    expect(readPassportMrzName(`${nameLine}\n${fullSecond}\n${first}\n${fullSecond}`)).toBeUndefined();
   });
   it('separa CIC y OCR aun con espacios y conserva ceros iniciales', () => {
     expect(readIneMrz(reverse.split('').join(' '))).toEqual({ cic:`IDMEX${cic}`,ocr });

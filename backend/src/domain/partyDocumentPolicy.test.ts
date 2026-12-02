@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { consolidatePartyDocuments, partyDocumentSources, partySupplementalReaderKind, proposePartyAddresses, readBirthCertificateDate } from './partyDocumentPolicy';
+import { consolidatePartyDocuments, partyDocumentSources, partySupplementalReaderKind, proposePartyAddresses, readBirthCertificateDate, readBirthCertificateName } from './partyDocumentPolicy';
 import type { ExtractionField } from './documentExtraction';
 import { mrzCheckDigit } from './machineReadableIdentity';
 
@@ -13,6 +13,14 @@ const f = (documento_id: string, campo: string, valor: string, fragmento?: strin
 const name = (id: string, given: string, last: string, maternal?: string) => [f(id, 'nombre', given), f(id, 'apellido_paterno', last), ...(maternal ? [f(id, 'apellido_materno', maternal)] : [])];
 
 describe('Comparecientes: reglas documentales', () => {
+  it('sólo separa los apellidos del acta cuando están en columnas de la persona registrada', () => {
+    const header = 'Acta de nacimiento\nDatos de la persona registrada\n';
+    const labels = '\nNombre(s)     Primer Apellido     Segundo Apellido';
+    expect(readBirthCertificateName(`${header}Elisa María      De la Torre       Prueba${labels}`)).toEqual({ nombre: 'Elisa María', apellido_paterno: 'De la Torre', apellido_materno: 'Prueba' });
+    expect(readBirthCertificateName(`${header}Elisa María De la Torre Prueba${labels}`)).toBeUndefined();
+    expect(readBirthCertificateName(`${header}Elisa María      De la Torre${labels}`)).toBeUndefined();
+    expect(readBirthCertificateName(`${header}Datos de filiación\nElisa María      De la Torre       Prueba${labels}`)).toBeUndefined();
+  });
   it('separa domicilio social y fiscal y no mueve la dirección ni el RFC del representante a la sociedad', () => {
     const sources = partyDocumentSources([
       { documentoId: 'company', nombreOriginal: 'CSF sociedad.pdf' },

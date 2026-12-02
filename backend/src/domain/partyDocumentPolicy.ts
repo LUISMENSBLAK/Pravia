@@ -48,6 +48,22 @@ export function readBirthCertificateDate(text: string) {
   return /^\d{4}-\d{2}-\d{2}$/.test(value) ? { value, fragmento: `Datos de la persona registrada · Fecha de nacimiento: ${literals[0]}` } : undefined;
 }
 
+/** Recover the three labelled columns in the registrant section only. A
+ * collapsed single name line is never split by counting words. */
+export function readBirthCertificateName(text: string) {
+  const rows = text.split(/\r?\n/).map(row => row.trim()).filter(Boolean);
+  const header = rows.findIndex(row => /\bDATOS DE LA PERSONA REGISTRADA\b/.test(normalizeDocumentText(row)));
+  if (header < 0 || !rows.slice(0, header).some(row => /\bACTA DE NACIMIENTO\b/.test(normalizeDocumentText(row)))) return;
+  const after = rows.slice(header + 1, header + 8);
+  const labelIndex = after.findIndex(row => /\bNOMBRES?\s+S?\s*PRIMER APELLIDO\s+SEGUNDO APELLIDO\b/.test(normalizeDocumentText(row)));
+  if (labelIndex < 1 || after.slice(0, labelIndex).some(row => /\bFILIACION\b/.test(normalizeDocumentText(row)))) return;
+  const values = after[labelIndex - 1].split(/\t+| {3,}/).map(part => part.trim())
+    .filter(part => /^[\p{L}\p{M}]{2,}(?:[ '\u2019-][\p{L}\p{M}]+)*$/u.test(part));
+  if (values.length !== 3) return;
+  const [nombre, apellido_paterno, apellido_materno] = values;
+  return { nombre, apellido_paterno, apellido_materno };
+}
+
 type Sources = Map<string, { kind: PartySource; name: string; explicitAddress?: boolean }>;
 export function partyDocumentSources(documents: SourceDocument[], readings: Array<{ documento_id?: string; tipo_documental?: string }> = []): Sources {
   const sources: Sources = new Map();

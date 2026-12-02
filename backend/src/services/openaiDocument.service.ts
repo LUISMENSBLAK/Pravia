@@ -15,7 +15,7 @@ import { extractIdentityImageWithLocalOcr, extractIdentityPdfWithLocalOcr, readS
 import { PDFParse } from 'pdf-parse';
 import { parsePropertyPdfPages, PROPERTY_PDF_ANALYSIS_MAX_PAGES } from '../domain/propertyPdfPages';
 import { locateLiteralPropertyDescription, propertyDocumentKind, propertyIdentityMismatch, propertyScopePages, propertyTargetFrom, propertyDocumentRules, propertyDecimalComparison, propertyNumericLiteralMatches, isUnitSurfaceEvidence, isDocumentedCommercialZero, type PropertySurfaceScope, type PropertyTarget } from '../domain/propertyDocumentPolicy';
-import { partySource, partySupplementalReaderKind, readBirthCertificateDate } from '../domain/partyDocumentPolicy';
+import { partySource, partySupplementalReaderKind, readBirthCertificateDate, readBirthCertificateName, normalizeDocumentText } from '../domain/partyDocumentPolicy';
 import { mrzCheckDigit } from '../domain/machineReadableIdentity';
 import { readLatestPredialFiscalValue } from '../domain/predialFiscalPeriod';
 import { documentFocusImages } from './documentFocusImages';
@@ -1176,14 +1176,15 @@ function escalationCandidates(result: DocumentExtractionResult) {
 
 async function extractDocumentBatch(
   documentos: DocumentoParaExtraccion[],
-  economicContext: { actor: ActorContext; idempotencyKey: string; traceId: string; gateway?: AiGatewayExecutor; purpose?: DocumentExtractionPurpose; fullProfile?: boolean },
+  economicContext: { actor: ActorContext; idempotencyKey: string; traceId: string; gateway?: AiGatewayExecutor; purpose?: DocumentExtractionPurpose; fullProfile?: boolean; identityReviewIds?: ReadonlySet<string> },
 ): Promise<DocumentExtractionResult> {
   const primary = await executeDocumentExtraction(documentos, getOpenAIModelName(), false, {
     ...economicContext, idempotencyKey: `${economicContext.idempotencyKey}:primary`, traceId: `${economicContext.traceId}:primary`,
   });
   const escalation = escalationCandidates(primary);
+  const identityClassifications = new Set((primary.tipos_documentales || []).filter(reading => ['INE', 'PASSPORT'].includes(partySource(reading.tipo_documental) || '')).map(reading => reading.documento_id));
   const independentPhotoIds = new Set(documentos.filter(document => document.mimeType.startsWith('image/') && (economicContext.purpose === 'CHAT'
-    || (economicContext.fullProfile && ['INE','PASSPORT'].includes(partySource(document.tipoDocumento) || '')))).map(document => document.documentoId));
+    || (economicContext.fullProfile && (['INE','PASSPORT'].includes(partySource(document.tipoDocumento) || '') || identityClassifications.has(document.documentoId) || economicContext.identityReviewIds?.has(document.documentoId))))).map(document => document.documentoId));
   if (independentPhotoIds.size) { escalation.required = true; escalation.documentIds.push(...independentPhotoIds); escalation.reasons.push('contraste independiente de fotografía de identificación'); }
   // Confidence labels are not an independent accuracy check. In photographed
   // chat documents, short references/amounts can be misread even as CLARA.
@@ -1307,6 +1308,8 @@ export async function extraerMultiplesDocumentos(
     }
   }
   const localResults: DocumentExtractionResult[] = [];
+  const passportNames: Array<{ documentId: string; given: string; family: string; issuer: string; page: number }> = [];
+  const identityReviewIds = new Set<string>();
   const remoteDocuments: DocumentoParaExtraccion[] = [];
   const localFailures: Array<CurpDocumentExtractionError | FiscalExtractionError> = [];
   const localDocumentErrors: NonNullable<DocumentExtractionResult['errores']> = [];
@@ -1430,6 +1433,9 @@ export async function extraerMultiplesDocumentos(
         if (localOnly) recordLocalFailure(document, new CurpDocumentExtractionError('IDENTITY_OCR_FAILED', 'No se pudo leer una identificación mediante OCR local. Revisa el original.'));
         continue;
       }
+      if (localKind === 'PASSPORT' && detected.passport_name) passportNames.push({ documentId: document.documentoId, ...detected.passport_name });
+      const needsValidityReview = localKind === 'INE' && image && detected.recognized && !detected.fields.some(field => field.campo === 'fecha_vencimiento_identificacion');
+      if (needsValidityReview) identityReviewIds.add(document.documentoId);
       const useful = detected.fields.length > 0 || Boolean(detected.identificadores_ine.cic || detected.identificadores_ine.ocr);
       localResults.push({ proveedor: 'LOCAL_OCR', modelo: 'TESSERACT_SPA_IDENTITY_V1', tipo_persona_detectado: localOnly ? 'FISICA' : undefined,
         tipos_documentales: detected.recognized ? [{ documento_id: document.documentoId, tipo_documental: localKind === 'PASSPORT' ? 'PASAPORTE' : 'INE' }] : [],
@@ -1440,6 +1446,7 @@ export async function extraerMultiplesDocumentos(
         alertas: [useful
           ? 'La identificación se procesó mediante OCR local. Confirma los valores antes de guardar.'
           : 'El OCR local no pudo obtener identificadores fiables de la identificación. Revisa el original manualmente.',
+          ...(needsValidityReview ? ['El OCR local no obtuvo una vigencia legible de esta INE. Si el resto de la lectura tampoco la acredita, coteja el anverso antes de completar las fechas.'] : []),
           ...(detected.uncertain_curp_observations || []).map((item) => `CURP pendiente de confirmar: en la página ${item.page} de ${document.nombreOriginal}, el OCR leyó ${item.observed_characters.join(' / ')} en la posición ${item.position}. Coteja el carácter con el original o una constancia de la misma persona; no se eligió un valor.`),
         ],
         resumen_ejecutivo: useful
@@ -1462,7 +1469,7 @@ export async function extraerMultiplesDocumentos(
   for (const [index, batch] of batches.entries()) {
     try {
       results.push(await extractDocumentBatch(batch, {
-        ...economicContext, idempotencyKey: `${economicContext.idempotencyKey}:batch:${index}`, traceId: `${economicContext.traceId}:batch:${index}`,
+        ...economicContext, identityReviewIds, idempotencyKey: `${economicContext.idempotencyKey}:batch:${index}`, traceId: `${economicContext.traceId}:batch:${index}`,
       }));
     } catch (error) { batchFailures.push({ error, documents: batch }); }
   }
@@ -1481,9 +1488,23 @@ export async function extraerMultiplesDocumentos(
     const birthDates = readings.filter(field => field.campo === 'fecha_nacimiento' && field.confianza !== 'LECTURA_DEFICIENTE');
     const birthDocuments = remoteDocuments.filter(doc => doc.mimeType === 'application/pdf' && (
       partySource(doc.nombreOriginal) === 'BIRTH' || results.some(result => result.tipos_documentales?.some(type => type.documento_id === doc.documentoId && partySource(type.tipo_documental) === 'BIRTH'))
-    )).filter(doc => !birthDates.some(field => field.documento_id === doc.documentoId) && birthDates.some(field => field.confianza === 'LECTURA_CLARA' && field.documento_id !== doc.documentoId)).slice(0, 2);
+    )).filter(doc => passportNames.length || (!birthDates.some(field => field.documento_id === doc.documentoId) && birthDates.some(field => field.confianza === 'LECTURA_CLARA' && field.documento_id !== doc.documentoId))).slice(0, 2);
+    const matchedNames = new Map<string, Map<string, { values: NonNullable<ReturnType<typeof readBirthCertificateName>>; source: string; page: number }>>();
     for (const doc of birthDocuments) {
-      const pages = await readSmallScannedPdf(doc.buffer).catch(() => []);
+      const pages = await readSmallScannedPdf(doc.buffer, 3, undefined, passportNames.length > 0).catch(() => []);
+      for (const { page, text } of pages) {
+        const values = readBirthCertificateName(text);
+        if (!values) continue;
+        for (const passport of passportNames) {
+          if (normalizeDocumentText(values.nombre) !== normalizeDocumentText(passport.given) ||
+            normalizeDocumentText(`${values.apellido_paterno} ${values.apellido_materno}`) !== normalizeDocumentText(passport.family)) continue;
+          const matches = matchedNames.get(passport.documentId) ?? new Map();
+          const key = JSON.stringify(Object.values(values).map(normalizeDocumentText));
+          matches.set(key, { values, source: doc.nombreOriginal, page });
+          matchedNames.set(passport.documentId, matches);
+        }
+      }
+      if (birthDates.some(field => field.documento_id === doc.documentoId) || !birthDates.some(field => field.confianza === 'LECTURA_CLARA' && field.documento_id !== doc.documentoId)) continue;
       const candidates = pages.flatMap(({ page, text }) => {
         const found = readBirthCertificateDate(text);
         return found ? [{ ...found, page }] : [];
@@ -1492,6 +1513,21 @@ export async function extraerMultiplesDocumentos(
       const [found] = candidates;
       results[0].campos.push({ campo: 'fecha_nacimiento', valor: found.value, confianza: 'LECTURA_DUDOSA', documento_id: doc.documentoId,
         fuente: 'Acta de nacimiento · OCR local', pagina: found.page, fragmento: found.fragmento, verificacion_local: 'BIRTH_DATE_LABEL' });
+    }
+    for (const passport of passportNames) {
+      const matches = matchedNames.get(passport.documentId);
+      if (matches && matches.size > 1) {
+        results[0].alertas.push('El pasaporte coincide con más de una separación de apellidos en las actas aportadas. Revisa los originales; no se completó el segundo apellido por cotejo local.');
+      }
+      if (matches?.size !== 1) continue;
+      const [match] = matches.values();
+      for (const [campo, valor] of Object.entries(match.values)) results[0].campos.push({ campo, valor,
+        confianza: 'LECTURA_DUDOSA', documento_id: passport.documentId, pagina: passport.page,
+        fuente: 'Pasaporte · lectura mecánica cotejada con acta de nacimiento',
+        fragmento: `Zona mecánica del pasaporte, cotejada con las columnas del nombre en ${match.source} · p. ${match.page}.` });
+      const mrzEvidence = { documento_id: passport.documentId, pagina: passport.page, fuente: 'Pasaporte · zona de lectura mecánica', confianza: 'LECTURA_CLARA' as const };
+      results[0].campos.push({ ...mrzEvidence, campo: 'tipo_identificacion', valor: 'PASAPORTE', fragmento: 'Código de documento P en zona de lectura mecánica.' });
+      if (passport.issuer === 'MEX') results[0].campos.push({ ...mrzEvidence, campo: 'pais_emisor', valor: 'México', fragmento: 'Código del país emisor MEX en zona de lectura mecánica.' });
     }
   }
   // A provider outage must not erase a real local CSF/CURP result. Conversely,

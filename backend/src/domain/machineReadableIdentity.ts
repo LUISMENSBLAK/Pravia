@@ -52,6 +52,22 @@ export function readPassportMrz(text: string) {
   return candidate && !candidate.uncertainPrefix ? candidate : undefined;
 }
 
+/** Names in TD3 are not themselves checksummed. Return the two printed
+ * groups as evidence only, without guessing where separate surnames start. */
+export function readPassportMrzName(text: string) {
+  const rows = lines(text);
+  const candidates = new Map<string, { given: string; family: string; issuer: string }>();
+  for (let index = 1; index < rows.length; index += 1) {
+    const row = rows[index - 1];
+    const match = row.match(/^P[A-Z<][A-Z]{3}([A-Z]+(?:<[A-Z]+)*)<<([A-Z]+(?:<[A-Z]+)*)<*$/);
+    if (!match || row.length > 44 || !readPassportMrzCandidate(`${row}\n${rows[index]}`)) continue;
+    const [, family, given] = match;
+    const issuer = row.slice(2, 5);
+    candidates.set(`${issuer}:${family}<<${given}`, { family: family.replace(/</g, ' '), given: given.replace(/</g, ' '), issuer });
+  }
+  return candidates.size === 1 ? [...candidates.values()][0] : undefined;
+}
+
 /** On documented Mexican INE models, CIC consists of nine digits before
  * its verifier. Keep OCR separate and require its full printed block. */
 export function readIneMrz(text: string) {

@@ -24,6 +24,14 @@ const field = (id: string, campo: string, valor: string, confianza: string) => (
 afterEach(() => vi.unstubAllEnvs());
 
 describe('Contrato de visión documental · Gateway simulado, no proveedor real', () => {
+  it('revisa una foto identificada por contenido como INE aunque se adjunte como Otro', async () => {
+    vi.stubEnv('AI_ESCALATION_ENABLED','true'); vi.stubEnv('AI_IDENTITY_LOCAL_ONLY', 'false');
+    const execute = vi.fn().mockResolvedValue(reply({ tipo_persona_detectado: 'FISICA', tipos_documentales: [{ documento_id: 'photo-generic', tipo_documental: 'INE' }], campos: [field('photo-generic', 'nombre', 'ELISA', 'LECTURA_CLARA')], alertas: [] }));
+    const result = await extraerMultiplesDocumentos([photo('photo-generic')], { actor, idempotencyKey: 'generic-id-photo', traceId: 'generic-id-photo', gateway: { execute }, fullProfile: true });
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(execute.mock.calls[1][0]).toMatchObject({ routingProfile: 'ESCALATED' });
+    expect(result.campos).toEqual([expect.objectContaining({ campo: 'nombre', valor: 'ELISA' })]);
+  });
   it('revisa una unidad indeterminada sólo si hay identificador de ficha y nunca aplica el de otra unidad',async()=>{
     vi.stubEnv('AI_ESCALATION_ENABLED','true');
     const first=reply({tipo_documental:'AVALUO',objeto:{alcance:'INDETERMINADO'},campos:[],colindancias:[],alertas:[]});
