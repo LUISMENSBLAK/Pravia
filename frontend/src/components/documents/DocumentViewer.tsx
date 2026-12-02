@@ -88,7 +88,10 @@ function PdfPreview({ url, name, onDownload, initialFit = 'page' }: { url: strin
           import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
         ]);
         pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
-        const task = pdfjs.getDocument({ url });
+        const decoderUrl = new URL(`${import.meta.env.BASE_URL}assets/pdfjs-${pdfjs.version}/`, window.location.href).href;
+        // Use the packaged JS image decoders with the existing production CSP;
+        // JBIG2/CCITT (scans) and JPEG 2000 must not need script-policy changes.
+        const task = pdfjs.getDocument({ url, wasmUrl: decoderUrl, useWasm: false });
         loadingTask = task;
         const pdf = await task.promise;
         if (!active) return;

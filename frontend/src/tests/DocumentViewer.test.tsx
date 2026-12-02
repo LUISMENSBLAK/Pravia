@@ -5,6 +5,7 @@ import { DocumentViewer } from '../components/documents/DocumentViewer';
 const getDocument = vi.fn();
 
 vi.mock('pdfjs-dist', () => ({
+  version: '6.2.test',
   GlobalWorkerOptions: { workerSrc: '' },
   getDocument: (...args: unknown[]) => getDocument(...args),
 }));
@@ -40,7 +41,11 @@ describe('Shared DocumentViewer', () => {
     await waitFor(() => expect(canvas).toHaveAttribute('data-preview-loaded', 'true'));
     expect(canvas).not.toHaveAttribute('hidden');
     expect(screen.getByText('Página 1 de 2')).toBeInTheDocument();
-    expect(getDocument).toHaveBeenCalledWith({ url: 'blob:pdf-real' });
+    expect(getDocument).toHaveBeenCalledWith({
+      url: 'blob:pdf-real',
+      wasmUrl: new URL('/assets/pdfjs-6.2.test/', window.location.href).href,
+      useWasm: false,
+    });
   });
 
   it('muestra las primeras páginas sin esperar a que termine un PDF grande', async () => {

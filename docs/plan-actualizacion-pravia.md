@@ -5,6 +5,8 @@
 
 Este corte no cambia la aplicación, no certifica el documento completo y no autoriza una publicación. **Brecha** significa diferencia concreta con el requisito; **parcial** indica una pieza existente o prueba acotada; **por verificar** indica falta de evidencia suficiente. La aceptación exige recorrido operativo, no solo código, pantallas o un proveedor simulado.
 
+Corte posterior: [corrección y verificación local de PF-02 en Fase 1](PRAVIA_FASE_1_PF_02_VISOR_PDF.md). La matriz mantiene la evidencia del estado base.
+
 ## Arquitectura actual y decisiones transversales
 
 - **Aplicación:** React/Vite/TypeScript en `frontend`; Express/TypeScript, Prisma y PostgreSQL en `backend`. Netlify sirve la web y enruta la API; Render ejecuta el backend. Las pruebas de esta fase no los modifican. El esquema y migraciones están bajo [Prisma](../backend/prisma/schema.prisma).
