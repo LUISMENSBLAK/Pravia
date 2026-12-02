@@ -153,12 +153,15 @@ test('Correcciones 008 v2 + 009 + 010: recorrido integrado en Chrome real', asyn
   await test.step('Predios global 1..8 y Expediente 1..12: alta, auto-vínculo, IA, reuso e importación idempotente', async () => {
     await open(page, `/expedientes/${detailId}#predios`);
     await page.getByRole('button', { name: 'Crear nuevo', exact: true }).click();
-    await page.waitForURL('**/predios/nuevo?**');
-    const createdResponse = page.waitForResponse((response) => response.url().endsWith('/api/predios') && response.request().method() === 'POST');
+    await page.waitForURL(/\/predios\/[\da-f-]{36}\?fromExpediente=/);
+    const createdResponse = page.waitForResponse((response) => /\/api\/predios\/[\da-f-]{36}$/.test(response.url()) && response.request().method() === 'PATCH');
     await page.getByLabel('Apodo / nombre corto').fill(predioName);
     await page.getByLabel('Ubicación descriptiva').fill('Avenida Pruebas 109, Tepic, Nayarit');
-    await page.getByRole('button', { name: 'Guardar ficha', exact: true }).click();
-    const createdPayload = await (await createdResponse).json();
+    await page.getByRole('button', { name: 'Registrar predio', exact: true }).click();
+    const registered = await createdResponse;
+    expect(registered.status()).toBe(200);
+    const createdPayload = await registered.json();
+    expect(createdPayload.data.es_borrador).toBe(false);
     predioId = createdPayload.data.id;
     await page.waitForURL(new RegExp(`/expedientes/${detailId}#predios`));
     await expect(page.getByRole('status').filter({ hasText: 'Inmueble creado y vinculado automáticamente' })).toBeVisible();

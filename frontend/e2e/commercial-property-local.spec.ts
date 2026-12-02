@@ -62,11 +62,11 @@ test('Inmueble comercial: alta, selección, fuente canónica, regreso, recarga y
     expect(quote.valor_avaluo?.toFixed(2)).toBe('12.34'); expect(quote.cuenta_predial).toBe('000-HIST-QA'); expect(quote.importe_predial?.toFixed(2)).toBe('45.67');
 
     await picker.getByRole('link', { name: 'Dar de alta inmueble' }).click();
-    await expect(page).toHaveURL(new RegExp(`/predios/nuevo\\?fromQuote=${quoteId}`));
+    await expect(page).toHaveURL(new RegExp(`/predios/[0-9a-f-]{36}\\?fromQuote=${quoteId}$`));
     await page.getByLabel('Apodo / nombre corto', { exact: true }).fill(`SINTÉTICO QA inmueble ${suffix}`);
     await page.getByLabel('Valor de operación', { exact: true }).fill('2500000.50');
     await page.getByLabel('Valor fiscal / catastral', { exact: true }).fill('0');
-    await page.getByRole('button', { name: 'Guardar ficha', exact: true }).click();
+    await page.getByRole('button', { name: 'Registrar predio', exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`/cotizaciones/${quoteId}#inmueble$`));
     await expect(picker.getByRole('button', { name: 'Confirmar vínculo' })).toBeVisible();
     expect((await db.cotizacion.findUniqueOrThrow({ where: { id: quoteId } })).predio_principal_id).toBeNull();
@@ -179,10 +179,10 @@ test('Inmueble comercial: alta, selección, fuente canónica, regreso, recarga y
     await page.getByRole('button', { name: 'Cerrar vista previa', exact: true }).click();
     await page.goto(`/prospectos/${prospectId}#inmueble`);
     await picker.getByRole('link', { name: 'Dar de alta inmueble' }).click();
-    await expect(page).toHaveURL(new RegExp(`/predios/nuevo\\?fromProspect=${prospectId}$`));
+    await expect(page).toHaveURL(new RegExp(`/predios/[0-9a-f-]{36}\\?fromProspect=${prospectId}$`));
     await page.getByLabel('Apodo / nombre corto', { exact: true }).fill(`SINTÉTICO QA otro inmueble ${suffix}`);
     await page.getByLabel('Valor de operación', { exact: true }).fill('0');
-    await page.getByRole('button', { name: 'Guardar ficha', exact: true }).click();
+    await page.getByRole('button', { name: 'Registrar predio', exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`/prospectos/${prospectId}#inmueble$`));
     await expect(picker.getByRole('button', { name: 'Confirmar vínculo' })).toBeVisible();
     expect((await db.prospecto.findUniqueOrThrow({ where: { id: prospectId } })).predio_principal_id).toBe(propertyId);
