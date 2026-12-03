@@ -1,0 +1,7 @@
+# Fase 1 · PF-03 / PF-04 — Datos rotulados del Anexo 3
+
+PRAVIA lee el bloque del titular en un Anexo 3 individual en DOCX antes de la revisión ampliada. Usa las etiquetas del contenido, no el nombre del archivo. Para estado civil y contacto, la segunda lectura no sustituye el valor rotulado ni convierte un texto como «indicado en otro documento» en teléfono. No se toma el correo del representante. Una casilla vacía, dos valores incompatibles o una fecha inválida quedan sin propuesta por esta regla. No se copia una ocupación ni un giro a partir de una pregunta que reúne varias categorías en un solo renglón.
+
+El Anexo 3 original propuso **Soltero** y el correo que aparece en el documento, con su fragmento de origen. Dejó el teléfono vacío porque el campo no contenía un número. Se verificó en el servicio de extracción y luego en el alta en Chrome, con proveedor externo desactivado; la ficha original no se registró. En una segunda prueba de Chrome, con un archivo sintético, se registró la ficha, se recargó y se verificó que persistieron el estado civil, el enlace al correo, el fragmento y la huella del archivo. En DOCX el visor abre el documento y no fabrica un número de página si la lectura nativa no lo acredita.
+
+La regresión cubre un formulario bilingüe, datos ausentes, teléfono por referencia, otro titular, dos lecturas contradictorias y una segunda lectura simulada que contradice al documento. Sigue pendiente verificar otros diseños de generales y cerrar la homologación transversal. No se cambió producción ni se agregaron originales al repositorio.

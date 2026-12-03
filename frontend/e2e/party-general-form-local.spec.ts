@@ -1,0 +1,79 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { expect, test } from '@playwright/test';
+import JSZip from '../../backend/node_modules/jszip/lib/index.js';
+import { PrismaClient } from '../../backend/node_modules/@prisma/client/default.js';
+import bcrypt from '../../backend/node_modules/bcryptjs/index.js';
+
+const database = 'postgresql://qa@127.0.0.1:55643/pravia_predio_draft_qa?schema=pravia_os';
+const mimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+test.use({ video: 'off', trace: 'off', screenshot: 'off' });
+
+async function synthetic() {
+  const zip = new JSZip();
+  const lines = ['ANEXO 3: PRUEBA SIN VALIDEZ', 'Apellido paterno: PRUEBA', 'Nombre(s): ELENA', 'Datos generales',
+    'Estado civil (Marital Status): Soltera', 'Correo electrónico: general.form@example.test', 'Celular: Revisar comprobante'];
+  zip.file('word/document.xml', `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${lines.map(text => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`).join('')}</w:body></w:document>`);
+  zip.file('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
+  zip.file('_rels/.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
+  return zip.generateAsync({ type: 'nodebuffer' });
+}
+
+for (const original of [false, true]) {
+  test(`PF-03/PF-04 · alta asistida con Anexo 3 ${original ? 'original' : 'sintético'}`, async ({ browser, request }, info) => {
+    const privatePath = process.env.PRAVIA_PF03_PRIVATE_DOCX;
+    test.skip(process.env.PRAVIA_PF03_QA !== '1' || (original && !privatePath), 'Requiere QA local explícito y ruta privada para el original.');
+    const baseURL = new URL(String(info.project.use.baseURL)).origin;
+    expect(baseURL).toBe('http://127.0.0.1:5187');
+    expect(process.env.PRAVIA_E2E_LOCAL_DATABASE_URL).toBe(database);
+    expect(await (await request.get('/api/health')).json()).toMatchObject({ api: 'ok', database_mode: 'local', storage_mode: 'local' });
+    const db = new PrismaClient({ datasourceUrl: database });
+    const page = await browser.newPage({ baseURL, serviceWorkers: 'block' });
+    await page.route(/^https?:/, route => new URL(route.request().url()).origin === baseURL ? route.continue() : route.abort());
+    try {
+      const { id: organization_id } = await db.organization.create({ data: { name: 'Validación local de Anexo 3' } });
+      const email = `qa-pf03-${randomUUID()}@pravia.test`, password = `QA!${randomBytes(24).toString('hex')}`;
+      const user = await db.user.create({ data: { email, password_hash: await bcrypt.hash(password, 10),
+        nombre: 'QA', apellido: 'Anexo', rol: 'DIRECCION', activo: true, requires_password_change: false } });
+      await db.organizationMembership.create({ data: { organization_id, user_id: user.id, rol: 'DIRECCION' } });
+      await db.tenantEntitlement.create({ data: { organization_id, included_storage_bytes: 1048576n, total_storage_capacity_bytes: 1048576n } });
+      await db.tenantStorageUsage.create({ data: { organization_id } });
+      await page.goto('/login');
+      await page.getByLabel('Correo electrónico').fill(email);
+      await page.getByLabel('Contraseña', { exact: true }).fill(password);
+      await page.getByRole('button', { name: 'Iniciar sesión', exact: true }).click();
+      await expect(page).toHaveURL(/\/mi-dia$/);
+      await page.goto('/comparecientes/nuevo');
+      const file = { name: 'QA-Anexo-privado.docx', mimeType, buffer: original ? await readFile(privatePath!) : await synthetic() };
+      await page.locator('input[type=file]').setInputFiles(file);
+      await expect(page.getByRole('button', { name: `Previsualizar ${file.name}` })).toBeVisible();
+      const response = page.waitForResponse(item => /\/altas\/[^/]+\/(?:extraer|extraer-ia)$/.test(new URL(item.url()).pathname) && item.request().method() === 'POST');
+      await page.getByRole('button', { name: 'Extraer información con IA' }).click();
+      expect((await response).status()).toBe(200);
+      await expect(page.getByLabel('Estado civil', { exact: true })).toHaveValue('SOLTERO');
+      const emailInput = page.getByLabel('Correo electrónico', { exact: true });
+      expect(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(await emailInput.inputValue())).toBe(true);
+      await expect(page.getByLabel('Teléfono', { exact: true })).toHaveValue('');
+      const source = page.getByRole('button', { name: `Abrir fuente de Correo electrónico: ${file.name}`, exact: true });
+      await source.click();
+      await expect(page.getByRole('dialog', { name: file.name }).locator('[data-preview-loaded=true]')).toBeVisible();
+      await page.keyboard.press('Escape');
+      if (original) {
+        await page.getByRole('button', { name: 'Cancelar', exact: true }).click();
+        await expect(page).toHaveURL(/\/comparecientes$/);
+        return;
+      }
+      await page.getByRole('button', { name: 'Registrar compareciente' }).click();
+      await expect(page).toHaveURL(/\/comparecientes\/[a-f0-9-]{36}$/);
+      await page.reload();
+      await expect(page.getByLabel('Estado civil', { exact: true })).toHaveValue('SOLTERO');
+      await expect(source).toBeVisible();
+      const id = new URL(page.url()).pathname.split('/').at(-1)!;
+      const audit = await db.comparecienteDatoFuente.findFirstOrThrow({ where: { compareciente_id: id, campo: 'correo', estado: 'CONFIRMADO' },
+        select: { fragmento_fuente: true, valor_confirmado: true, documento: { select: { checksum_sha256: true } } } });
+      expect(audit.documento?.checksum_sha256 === hash(file.buffer)).toBe(true);
+      expect(Boolean(audit.valor_confirmado && audit.fragmento_fuente?.includes(audit.valor_confirmado))).toBe(true);
+    } finally { await page.close(); await db.$disconnect(); }
+  });
+}

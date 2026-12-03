@@ -16,6 +16,7 @@ import { PDFParse } from 'pdf-parse';
 import { parsePropertyPdfPages, PROPERTY_PDF_ANALYSIS_MAX_PAGES } from '../domain/propertyPdfPages';
 import { locateLiteralPropertyDescription, propertyDocumentKind, propertyIdentityMismatch, propertyScopePages, propertyTargetFrom, propertyDocumentRules, propertyDecimalComparison, propertyNumericLiteralMatches, isUnitSurfaceEvidence, isDocumentedCommercialZero, type PropertySurfaceScope, type PropertyTarget } from '../domain/propertyDocumentPolicy';
 import { partySource, partySupplementalReaderKind, readBirthCertificateDate, readBirthCertificateName, normalizeDocumentText } from '../domain/partyDocumentPolicy';
+import { readPartyGeneralForm } from '../domain/partyGeneralForm';
 import { corroborateIneValidity, mrzCheckDigit, type IneValidityFront, type IneValidityReverse } from '../domain/machineReadableIdentity';
 import { readLatestPredialFiscalValue } from '../domain/predialFiscalPeriod';
 import { documentFocusImages } from './documentFocusImages';
@@ -1308,6 +1309,7 @@ export async function extraerMultiplesDocumentos(
     }
   }
   const localResults: DocumentExtractionResult[] = [];
+  const generalFormDocs = new Set<string>();
   const passportNames: Array<{ documentId: string; given: string; family: string; issuer: string; page: number }> = [];
   const ineFronts: IneValidityFront[] = [];
   const ineReverses: IneValidityReverse[] = [];
@@ -1334,6 +1336,20 @@ export async function extraerMultiplesDocumentos(
     const pdf = mimeType === 'application/pdf';
     const declaredKind = document.tipoDocumento.toUpperCase();
     const kind = economicContext.fullProfile ? partySupplementalReaderKind(declaredKind, document.nombreOriginal) : declaredKind;
+    if (economicContext.fullProfile && !economicContext.purpose && mimeType.includes('wordprocessingml')) {
+      const text = await extractDocxText(document.buffer).catch(() => '');
+      const fields = readPartyGeneralForm(text);
+      if (fields.length) {
+        generalFormDocs.add(document.documentoId);
+        localResults.push({ proveedor: 'LOCAL_DETERMINISTIC', modelo: 'PARTY_GENERAL_FORM_V1', tipo_persona_detectado: 'FISICA',
+          campos: fields.map(field => ({ ...field, confianza: 'LECTURA_CLARA', documento_id: document.documentoId, fuente: document.nombreOriginal })),
+          tipos_documentales: [{ documento_id: document.documentoId, tipo_documental: 'GENERALES' }],
+          alertas: ['Se leyeron los campos rotulados de un Anexo 3. Las referencias a otro archivo y el contenido no corroborado no completan campos por esta vía.'],
+          resumen_ejecutivo: 'Campos rotulados del Anexo 3 listos para revisión.', usos: [] });
+        if (!localOnly) remoteDocuments.push(document);
+        continue;
+      }
+    }
     // The closed-field OCR is deliberately not a substitute for the full vision
     // profile: having CIC/OCR does not mean the name or address was extracted.
     if (!localOnly && !economicContext.fullProfile && (kind === 'IDENTIFICACION' || kind === 'PASAPORTE' || (kind === 'CURP' && image))) {
@@ -1497,9 +1513,17 @@ export async function extraerMultiplesDocumentos(
   const batchFailures: Array<{ error: unknown; documents: DocumentoParaExtraccion[] }> = [];
   for (const [index, batch] of batches.entries()) {
     try {
-      results.push(await extractDocumentBatch(batch, {
+      const read = await extractDocumentBatch(batch, {
         ...economicContext, identityReviewIds, idempotencyKey: `${economicContext.idempotencyKey}:batch:${index}`, traceId: `${economicContext.traceId}:batch:${index}`,
-      }));
+      });
+      if (generalFormDocs.size) {
+        // For this recognized structure the native, holder-bound read is
+        // authoritative for these labels. A second reader supplements the
+        // remaining fields, but cannot turn a phone reference into a number.
+        const boundLabels = new Set(['nombre', 'apellido_paterno', 'apellido_materno', 'estado_civil', 'correo', 'correo_electronico', 'email', 'telefono', 'celular']);
+        read.campos = read.campos.filter(field => !field.documento_id || !generalFormDocs.has(field.documento_id) || !boundLabels.has(field.campo));
+      }
+      results.push(read);
     } catch (error) { batchFailures.push({ error, documents: batch }); }
   }
   const ambiguousIneDocuments = new Set(localResults.flatMap((result) => (result.documentos_ine || [])
