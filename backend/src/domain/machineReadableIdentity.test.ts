@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mrzCheckDigit, readIneMrz, readInePrintedIssue, readInePrintedValidity, readPassportMrz, readPassportMrzName } from './machineReadableIdentity';
+import { corroborateIneValidity, mrzCheckDigit, readIneMrz, readIneMrzExpiry, readInePrintedIssue, readInePrintedValidity, readIneVisibleHolder, readPassportMrz, readPassportMrzName } from './machineReadableIdentity';
 
 const first = 'P<MEXFICTICIA<<PERSONA<<<<<<<<<<<<<<<<<<<<<<'.padEnd(44,'<');
 const folio = 'Z12345678';
@@ -8,6 +8,12 @@ const fullSecond = second + mrzCheckDigit(second.slice(0,10) + second.slice(13,2
 const cic = '065123456';
 const ocr = '0567000012345';
 const reverse = `IDMEX${cic}${mrzCheckDigit(cic)}<<${ocr}`;
+const birth = '900101';
+const expires = '361231';
+const middle = `${birth}${mrzCheckDigit(birth)}H${expires}${mrzCheckDigit(expires)}MEX<<<<<<<<<<<`;
+const checkedMiddle = middle + mrzCheckDigit(reverse.slice(5) + middle.slice(0, 7) + middle.slice(8, 15) + middle.slice(18, 29));
+const holder = 'PRUEBA LOCAL ELISA';
+const last = 'PRUEBA<LOCAL<<ELISA<<<<<<<<<<<';
 
 describe('Lectura mecánica de documentos sin corrección de caracteres', () => {
   it('devuelve los nueve caracteres del folio de pasaporte, nunca el verificador', () => {
@@ -28,6 +34,26 @@ describe('Lectura mecánica de documentos sin corrección de caracteres', () => 
     expect(readIneMrz(reverse.replace(cic,'065123457'))).toBeUndefined();
     expect(readIneMrz(reverse.slice(0,-1))).toBeUndefined();
     expect(readIneMrz(`${reverse}\n${reverse.slice(0,-1)}6`)).toBeUndefined();
+  });
+  it('la fecha del reverso requiere los tres controles y un nombre mecánico completo', () => {
+    expect(readIneMrzExpiry(`${reverse}\n${checkedMiddle}\n|» ${last}`)).toEqual({ cic: `IDMEX${cic}`, expiry: expires, birth, holder });
+    expect(readIneMrzExpiry(`${reverse}\n${checkedMiddle.slice(0, -1)}${(Number(checkedMiddle[29]) + 1) % 10}\n${last}`)).toBeUndefined();
+    expect(readIneMrzExpiry(`${reverse}\n${checkedMiddle.replace(expires, '360230')}\n${last}`)).toBeUndefined();
+    expect(readIneMrzExpiry(`${reverse}\n${checkedMiddle}`)).toBeUndefined();
+    expect(readIneVisibleHolder('NOMBRE\nPRUEBA\nLOCAL\nELISA\nDOMICILIO\nFECHA DE NACIMIENTO\n01/01/1990')).toEqual({ holder, birth });
+    expect(readIneVisibleHolder('NOMBRE\nPRUEBA\nLOCAL\nELISA\nDOMICILIO\nFECHA DE REGISTRO\n01/01/1990')).toBeUndefined();
+  });
+  it('coteja vigencia de anverso y reverso sin combinar titulares, nacimientos o credenciales distintas', () => {
+    const front = { documentId: 'front', filename: 'Frente QA.jpg', page: 1, startYear: '2026', holder, birth };
+    const proof = readIneMrzExpiry(`${reverse}\n${checkedMiddle}\n${last}`)!;
+    const back = { ...proof, documentId: 'back', filename: 'Reverso QA.jpg', page: 1 };
+    expect(corroborateIneValidity([front], [back])).toMatchObject({ issue: '2026-01-01', expiry: '2036-12-31', front: { documentId:'front' }, reverse: { documentId:'back' } });
+    expect(corroborateIneValidity([front], [{ ...back, birth: '910101' }])).toBeUndefined();
+    expect(corroborateIneValidity([front], [{ ...back, holder: 'PRUEBA LOCAL ELENA' }])).toBeUndefined();
+    expect(corroborateIneValidity([front], [back, { ...back, cic: 'IDMEX987654321' }])).toBeUndefined();
+    expect(corroborateIneValidity([{ ...front, startYear: '2025' }], [back])).toBeUndefined();
+    expect(corroborateIneValidity([front], [{ ...back, expiry: '361230' }])).toBeUndefined();
+    expect(corroborateIneValidity([front], [])).toBeUndefined();
   });
   it('no convierte un dígito en letra aunque el control coincida, salvo cotejo visual independiente', () => {
     const ambiguous = `5${fullSecond.slice(1)}`;

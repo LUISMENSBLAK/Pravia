@@ -16,7 +16,7 @@ import { PDFParse } from 'pdf-parse';
 import { parsePropertyPdfPages, PROPERTY_PDF_ANALYSIS_MAX_PAGES } from '../domain/propertyPdfPages';
 import { locateLiteralPropertyDescription, propertyDocumentKind, propertyIdentityMismatch, propertyScopePages, propertyTargetFrom, propertyDocumentRules, propertyDecimalComparison, propertyNumericLiteralMatches, isUnitSurfaceEvidence, isDocumentedCommercialZero, type PropertySurfaceScope, type PropertyTarget } from '../domain/propertyDocumentPolicy';
 import { partySource, partySupplementalReaderKind, readBirthCertificateDate, readBirthCertificateName, normalizeDocumentText } from '../domain/partyDocumentPolicy';
-import { mrzCheckDigit } from '../domain/machineReadableIdentity';
+import { corroborateIneValidity, mrzCheckDigit, type IneValidityFront, type IneValidityReverse } from '../domain/machineReadableIdentity';
 import { readLatestPredialFiscalValue } from '../domain/predialFiscalPeriod';
 import { documentFocusImages } from './documentFocusImages';
 import { readDocumentAnalysisZip } from './documentAnalysisZip';
@@ -1309,6 +1309,9 @@ export async function extraerMultiplesDocumentos(
   }
   const localResults: DocumentExtractionResult[] = [];
   const passportNames: Array<{ documentId: string; given: string; family: string; issuer: string; page: number }> = [];
+  const ineFronts: IneValidityFront[] = [];
+  const ineReverses: IneValidityReverse[] = [];
+  const unconfirmedValidity: Array<{ id: string; filename: string }> = [];
   const identityReviewIds = new Set<string>();
   const remoteDocuments: DocumentoParaExtraccion[] = [];
   const localFailures: Array<CurpDocumentExtractionError | FiscalExtractionError> = [];
@@ -1434,8 +1437,17 @@ export async function extraerMultiplesDocumentos(
         continue;
       }
       if (localKind === 'PASSPORT' && detected.passport_name) passportNames.push({ documentId: document.documentoId, ...detected.passport_name });
+      const { ine_validity_evidence: validityEvidence, ...publicDetected } = detected;
+      if (validityEvidence) {
+        const origin = { documentId: document.documentoId, filename: document.nombreOriginal };
+        ineFronts.push(...validityEvidence.fronts.map(item => ({ ...origin, ...item })));
+        ineReverses.push(...validityEvidence.reverses.map(item => ({ ...origin, ...item })));
+      }
       const needsValidityReview = localKind === 'INE' && image && detected.recognized && !detected.fields.some(field => field.campo === 'fecha_vencimiento_identificacion');
-      if (needsValidityReview) identityReviewIds.add(document.documentoId);
+      if (needsValidityReview) {
+        identityReviewIds.add(document.documentoId);
+        unconfirmedValidity.push({ id: document.documentoId, filename: document.nombreOriginal });
+      }
       const useful = detected.fields.length > 0 || Boolean(detected.identificadores_ine.cic || detected.identificadores_ine.ocr);
       localResults.push({ proveedor: 'LOCAL_OCR', modelo: 'TESSERACT_SPA_IDENTITY_V1', tipo_persona_detectado: localOnly ? 'FISICA' : undefined,
         tipos_documentales: detected.recognized ? [{ documento_id: document.documentoId, tipo_documental: localKind === 'PASSPORT' ? 'PASAPORTE' : 'INE' }] : [],
@@ -1446,14 +1458,31 @@ export async function extraerMultiplesDocumentos(
         alertas: [useful
           ? 'La identificación se procesó mediante OCR local. Confirma los valores antes de guardar.'
           : 'El OCR local no pudo obtener identificadores fiables de la identificación. Revisa el original manualmente.',
-          ...(needsValidityReview ? ['El OCR local no obtuvo una vigencia legible de esta INE. Si el resto de la lectura tampoco la acredita, coteja el anverso antes de completar las fechas.'] : []),
           ...(detected.uncertain_curp_observations || []).map((item) => `CURP pendiente de confirmar: en la página ${item.page} de ${document.nombreOriginal}, el OCR leyó ${item.observed_characters.join(' / ')} en la posición ${item.position}. Coteja el carácter con el original o una constancia de la misma persona; no se eligió un valor.`),
         ],
         resumen_ejecutivo: useful
           ? 'OCR local de identificación con valores cerrados pendientes de confirmación.'
           : 'OCR local ejecutado sin valores de formato cerrado suficientemente legibles; revisión manual requerida.',
-        documentos_ine: localKind === 'INE' ? [detected] : [], usos: [] });
+        documentos_ine: localKind === 'INE' ? [publicDetected] : [], usos: [] });
     } else remoteDocuments.push(document);
+  }
+  if (localResults.length) {
+    const validity = corroborateIneValidity(ineFronts, ineReverses);
+    if (validity) {
+      const { front, reverse } = validity;
+      const evidence = { documento_id: front.documentId, pagina: front.page, fuente: front.filename, confianza: 'LECTURA_DUDOSA' as const };
+      localResults[0].campos.push(
+        { ...evidence, campo: 'fecha_expedicion_identificacion', valor: validity.issue,
+          fragmento: `Año inicial bajo VIGENCIA en el anverso. Cotejo con ${reverse.filename} · p. ${reverse.page}. Convención PRAVIA: 1 de enero del año inicial.` },
+        { ...evidence, campo: 'fecha_vencimiento_identificacion', valor: validity.expiry,
+          fragmento: `Vencimiento cotejado con dígitos de control de la zona mecánica en ${reverse.filename} · p. ${reverse.page}. Convención PRAVIA: 31 de diciembre del año final.` },
+      );
+      localResults[0].alertas.push('El anverso y el reverso de la INE coincidieron en nombre y nacimiento. Confirma la vigencia propuesta contra los originales.');
+    }
+    for (const document of unconfirmedValidity) {
+      if (document.id === validity?.front.documentId || document.id === validity?.reverse.documentId) continue;
+      localResults[0].alertas.push(`${document.filename}: el OCR local no acreditó toda la vigencia. Si la segunda lectura tampoco la acredita, coteja ambos lados antes de completar las fechas.`);
+    }
   }
   const batches = partitionProjectReviewDocuments(
     localOnly ? [] : remoteDocuments,
