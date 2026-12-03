@@ -365,16 +365,17 @@ export function proposePartyAddresses(addresses: Address[], sources: Sources, pr
   }
   const ownerMatches = (item: (typeof eligible)[number]) => item.titular_confirmado === true
     && documentedHolder.includes(' ') && nameParts(item.titular_literal || '') === documentedHolder;
-  // The user's explicit classification selects address evidence, not the
-  // identity of the utility account holder. Do not silently use an old generales address.
+  // An explicit classification is not corroboration of the holder. A
+  // corroborated receipt outranks an explicitly classified third-party receipt.
   const proofs = eligible.filter(item => item.kind === 'ADDRESS' && (personType === 'FISICA' || item.tipo_sugerido === 'COMPROBADO' || item.tipo_sugerido === 'SOCIAL'));
-  const explicitAddresses = proofs.filter(item => item.explicitAddress).map(item =>
-    ownerMatches(item) ? item : { ...item, confianza: 'LECTURA_DUDOSA' as const,
-      fragmento: [item.fragmento, 'Comprobante clasificado expresamente como domicilio; titular no corroborado. Confirma su relación con el compareciente.'].filter(Boolean).join(' · ') });
+  const explicitAddresses = proofs.filter(item => item.explicitAddress && !ownerMatches(item)).map(item =>
+    ({ ...item, confianza: 'LECTURA_DUDOSA' as const,
+      fragmento: [item.fragmento, 'Comprobante clasificado expresamente como domicilio; titular no corroborado. Confirma su relación con el compareciente.'].filter(Boolean).join(' · ') }));
   const confirmedProofs = proofs.filter(ownerMatches);
+  const classifiedAndConfirmed = confirmedProofs.filter(item => item.explicitAddress);
   const groups = personType === 'MORAL'
-    ? [explicitAddresses, confirmedProofs, !fiscalFileUnavailable && fiscal && ![...sources.values()].some(item => item.kind === 'ADDRESS') ? [fiscal] : []]
-    : [explicitAddresses, confirmedProofs, eligible.filter(item => item.kind === 'INE' && item.numero_exterior && item.colonia && item.codigo_postal && item.municipio && item.estado), eligible.filter(item => item.kind === 'GENERAL'), fiscal ? [fiscal] : []];
+    ? [classifiedAndConfirmed, confirmedProofs, explicitAddresses, !fiscalFileUnavailable && fiscal && ![...sources.values()].some(item => item.kind === 'ADDRESS') ? [fiscal] : []]
+    : [classifiedAndConfirmed, confirmedProofs, explicitAddresses, eligible.filter(item => item.kind === 'INE' && item.numero_exterior && item.colonia && item.codigo_postal && item.municipio && item.estado), eligible.filter(item => item.kind === 'GENERAL'), fiscal ? [fiscal] : []];
   const residential = firstUnambiguous(groups.find(group => group.length) || []);
   const fiscalFallback = !fiscalFileUnavailable && ![...sources.values()].some(item => item.kind === 'CSF') && !fiscal;
   return ([[personType === 'MORAL' ? 'social' : 'particular', residential], ['fiscal', fiscal || (personType === 'FISICA' && fiscalFallback ? residential : undefined)]] as const).flatMap(([type, address]) => address ? Object.entries(addressFields).flatMap(([key, suffix]) => {

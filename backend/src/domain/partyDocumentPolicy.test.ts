@@ -87,6 +87,31 @@ describe('Comparecientes: reglas documentales', () => {
     expect(proposePartyAddresses(addresses, sources, false).filter(field => field.campo.startsWith('dom_particular'))).toEqual([]);
     expect(proposePartyAddresses(addresses.reverse(), sources, false).filter(field => field.campo.startsWith('dom_particular'))).toEqual([]);
   });
+  it('prefiere el comprobante del titular a uno de otra persona y no mezcla sus direcciones', () => {
+    const docs = [
+      { documentoId: 'other', nombreOriginal: 'CFE ajeno.pdf', tipoDocumento: 'COMPROBANTE_DOMICILIO' },
+      { documentoId: 'own', nombreOriginal: 'CFE del titular.pdf', tipoDocumento: 'COMPROBANTE_DOMICILIO' },
+      { documentoId: 'old', nombreOriginal: 'Anexo 3.docx' },
+      { documentoId: 'tax', nombreOriginal: 'CSF.pdf' },
+    ];
+    const addresses = [
+      { documento_id: 'other', fuente: 'CFE ajeno.pdf', tipo_sugerido: 'COMPROBADO', titular_confirmado: false, titular_literal: 'OTRA PERSONA',
+        calle: 'Calle del tercero', numero_exterior: '57', codigo_postal: '63001' },
+      { documento_id: 'own', fuente: 'CFE del titular.pdf', tipo_sugerido: 'COMPROBADO', titular_confirmado: true, titular_literal: 'MUESTRA PRUEBA ELENA',
+        calle: 'Calle del titular', codigo_postal: '63002', pagina: 2 },
+      { documento_id: 'old', fuente: 'Anexo 3.docx', tipo_sugerido: 'PARTICULAR', calle: 'Calle anterior', numero_exterior: '12' },
+      { documento_id: 'tax', fuente: 'CSF.pdf', tipo_sugerido: 'FISCAL', calle: 'Calle fiscal', numero_exterior: '36' },
+    ];
+    for (const order of [addresses, [...addresses].reverse()]) {
+      const source = partyDocumentSources(docs);
+      const fields = proposePartyAddresses(order, source, false, false, 'ELENA MUESTRA PRUEBA');
+      expect(fields.filter(field => field.campo.startsWith('dom_particular_'))).toEqual([
+        expect.objectContaining({ campo: 'dom_particular_calle', valor: 'Calle del titular', documento_id: 'own', pagina: 2 }),
+        expect.objectContaining({ campo: 'dom_particular_codigo_postal', valor: '63002', documento_id: 'own', pagina: 2 }),
+      ]);
+      expect(fields.find(field => field.campo === 'dom_fiscal_calle')).toMatchObject({ documento_id: 'tax', valor: 'Calle fiscal' });
+    }
+  });
   it('corrobora un apellido faltante con dos tipos de fuente y deja de marcar el nombre completo como alias', () => {
     const fields = [...name('pass','Mónica','Prueba'), ...name('birth','Mónica','Prueba','Muestra'), ...name('curp','Mónica','Prueba','Muestra'), ...name('general','Mónica','Prueba','Muestra'), f('general','estado_civil','SOLTERA')];
     const result = consolidatePartyDocuments(fields,sources);

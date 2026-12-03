@@ -50,7 +50,8 @@ for (const original of [false, true]) {
       await expect(page.getByRole('button', { name: `Previsualizar ${file.name}` })).toBeVisible();
       const response = page.waitForResponse(item => /\/altas\/[^/]+\/(?:extraer|extraer-ia)$/.test(new URL(item.url()).pathname) && item.request().method() === 'POST');
       await page.getByRole('button', { name: 'Extraer información con IA' }).click();
-      expect((await response).status()).toBe(200);
+      const extraction = await response;
+      expect(extraction.status()).toBe(200);
       await expect(page.getByLabel('Estado civil', { exact: true })).toHaveValue('SOLTERO');
       const emailInput = page.getByLabel('Correo electrónico', { exact: true });
       expect(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(await emailInput.inputValue())).toBe(true);
@@ -60,8 +61,15 @@ for (const original of [false, true]) {
       await expect(page.getByRole('dialog', { name: file.name }).locator('[data-preview-loaded=true]')).toBeVisible();
       await page.keyboard.press('Escape');
       if (original) {
+        const sessionId = new URL(extraction.url()).pathname.split('/').at(-2)!;
+        const cancelled = page.waitForResponse(item => new URL(item.url()).pathname.endsWith(`/altas/${sessionId}`) && item.request().method() === 'DELETE');
         await page.getByRole('button', { name: 'Cancelar', exact: true }).click();
+        expect((await cancelled).ok()).toBe(true);
         await expect(page).toHaveURL(/\/comparecientes$/);
+        const cleared = await db.comparecienteAltaSession.updateMany({ where: {
+          id: sessionId, organization_id, usuario_id: user.id, estatus: 'CANCELADO',
+        }, data: { borrador_json: {} } });
+        expect(cleared.count).toBe(1);
         return;
       }
       await page.getByRole('button', { name: 'Registrar compareciente' }).click();

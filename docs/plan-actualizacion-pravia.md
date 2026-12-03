@@ -44,7 +44,7 @@ La [política de fuentes](../backend/src/domain/propertyDocumentPolicy.ts) admit
 | PF-02 | **Brecha reproducida.** Los originales abren, cargan páginas y amplían el lienzo, pero el visor omite imágenes JBIG2 por no poder cargar su decodificador. La descarga conserva los bytes originales. Probar contenido pintado y ausencia de errores del decodificador, no solo el lienzo o el zoom. |
 | PF-03 | [Anexo 3 original en Chrome](PRAVIA_FASE_1_PF_03_ANEXO_3.md): estado civil y correo rotulados, sin teléfono inventado. Quedan variantes y lotes degradados por validar. |
 | PF-04 | [Fuente y página en Comparecientes](PRAVIA_FASE_1_PF_04_PROCEDENCIA.md), con prueba del correo original y persistencia sintética del alta de Anexo 3. Sigue pendiente la homologación transversal de 2.2. |
-| PF-05 | Parcial. Jerarquía de domicilio existente; probar comprobante ajeno y comprobante correcto contra INE/CSF/generales sin mezclar domicilios. |
+| PF-05 | [Comprobante del titular sobre recibo no corroborado](PRAVIA_FASE_1_PF_05_TITULAR_DOMICILIO.md), con regresión de procedencia y mezcla. Pendientes: OCR del recibo original y confirmación de la prioridad CSF/Generales si falta comprobante. |
 | PF-06 | Parcial. Se sugieren autoridad de INE y de pasaporte según país acreditado. Verificar etiqueta editable, sugerencia sin país bloqueada y tarjeta de residente antes de fijar regla. |
 | PF-07 | Parcial. Convención desde intervalo rotulado en INE ya implementada; conservar prueba visual/MRZ, conflicto y año de registro no confundido. |
 | PF-08 | Parcial. Categorías independientes e historial en maestro. Validar cupo en alta y maestro, confirmación y dos documentos del mismo tipo con nombres distintos. |
