@@ -13,7 +13,7 @@ import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { PageContainer } from "../../components/layout/PageContainer";
 import { useAuth } from "../auth/AuthProvider";
 import { comparecientesService } from "./comparecientes.service";
-import { classificationKey } from './documentClassification';
+import { categoryLabel, classificationKey } from './documentClassification';
 import type {
   ComparecienteDetail,
   NewComparecienteDraft,
@@ -22,7 +22,7 @@ import {
   ComparecienteDocuments,
   type WorkspaceDocument,
 } from "./components/ComparecienteDocuments";
-import { ComparecienteForm, historicalCompanyFields } from "./components/ComparecienteForm";
+import { ComparecienteForm, historicalCompanyFields, type FieldEvidence } from "./components/ComparecienteForm";
 import { SpousePanel } from "./components/SpousePanel";
 import { ScreeningPanel } from "./components/ScreeningPanel";
 import { OwnershipStructureEditor, type MoralStructureSuggestion } from "./components/OwnershipStructureEditor";
@@ -230,7 +230,8 @@ export function ComparecienteWorkspace() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
-  const [sources, setSources] = useState<Record<string, any>>({});
+  const [sources, setSources] = useState<Record<string, FieldEvidence>>({});
+  const [previewSource, setPreviewSource] = useState<{ documentId: string; page?: number }>();
   const [ineIdentifiers, setIneIdentifiers] = useState<{
     cic?: string;
     ocr?: string;
@@ -300,6 +301,39 @@ export function ComparecienteWorkspace() {
           })),
     [createMode, temporaryDocuments, item],
   );
+  const canReadSources = createMode
+    ? Boolean(user?.permissions?.includes("documentos.read"))
+    : Boolean(item?.capabilities.canReadDocuments);
+  const displaySources = useMemo(() => {
+    const result: Record<string, FieldEvidence> = {};
+    const byId = new Map(documents.map(document => [document.id, document]));
+    const comparable = (value: string) => value.trim().normalize('NFC').replace(/\s+/g, ' ').toLocaleUpperCase('es-MX');
+    if (canReadSources) {
+      for (const entry of item?.datosFuente || []) {
+        const { campo, estado, documento_id, pagina, confianza, fragmento_fuente, valor_confirmado } = entry;
+        const document = byId.get(documento_id);
+        if (result[campo] || estado !== 'CONFIRMADO' || !document || !draft[campo] ||
+          typeof valor_confirmado !== 'string' || comparable(draft[campo]) !== comparable(valor_confirmado)) continue;
+        result[campo] = { fuente: document.name, documento_id, estado, pagina, confianza, fragmento: fragmento_fuente };
+      }
+    }
+    for (const [field, source] of Object.entries(sources)) {
+      if (source.estado === 'CONSERVAR_ACTUAL') continue;
+      if (source.estado !== 'EN_CONFLICTO' && source.valor != null && comparable(draft[field] || '') !== comparable(String(source.valor))) continue;
+      result[field] = source;
+    }
+    if (!canReadSources) return result;
+    for (const [field, source] of Object.entries(result)) {
+      if (source.estado === 'EN_CONFLICTO' || typeof source.documento_id !== 'string') continue;
+      // An archive member's page cannot be opened in the parent ZIP.
+      const document = byId.get(source.documento_id);
+      if (!document || /\.zip$/i.test(document.name)) continue;
+      const pdf = document.mimeType === 'application/pdf' || /\.pdf$/i.test(document.name);
+      const page = pdf && typeof source.pagina === 'number' && Number.isSafeInteger(source.pagina) && source.pagina > 0 ? source.pagina : undefined;
+      result[field] = { ...source, categoria: categoryLabel(document.category), preview: { documentId: document.id, name: document.name, page } };
+    }
+    return result;
+  }, [canReadSources, documents, draft, item?.datosFuente, sources]);
   const load = async (signal?: AbortSignal, protectDraft = false) => {
     if (createMode) return;
     try {
@@ -311,6 +345,7 @@ export function ComparecienteWorkspace() {
       }
       setItem(result);
       setDraft(detailToDraft(result));
+      setSources({});
       setIneIdentifiers({
         cic:
           String(
@@ -487,6 +522,10 @@ export function ComparecienteWorkspace() {
       if (values[source] && !values[target]) values[target] = values[source];
     }
     const mappedSources = { ...proposal };
+    for (const [source, target] of Object.entries({ correo_electronico: 'correo', email: 'correo', celular: 'telefono' })) {
+      if (values[source] && !values[target]) values[target] = values[source];
+      if (proposal[source] && !mappedSources[target]) mappedSources[target] = proposal[source];
+    }
     for (const [source, target] of Object.entries(addressAliases)) {
       if (proposal[source] && !mappedSources[target])
         mappedSources[target] = proposal[source];
@@ -865,7 +904,8 @@ export function ComparecienteWorkspace() {
               draft={draft}
               readOnly={!canWrite}
               lockType={!createMode || busy}
-              sources={sources}
+              sources={displaySources}
+              onOpenSource={({ documentId, page }) => setPreviewSource({ documentId, page })}
               ineIdentifiers={ineIdentifiers}
               onChange={change}
             />
@@ -873,6 +913,7 @@ export function ComparecienteWorkspace() {
           </main>
           <aside>
             <ComparecienteDocuments
+              key={createMode ? "alta" : id}
               comparecienteId={createMode ? undefined : id}
               sessionId={sessionId}
               documents={documents}
@@ -881,6 +922,7 @@ export function ComparecienteWorkspace() {
               canExtract={canExtract}
               busy={busy}
               extractionState={extractionState}
+              previewSource={canReadSources ? previewSource : undefined}
               onUpload={upload}
               onDelete={remove}
               onClassify={classify}

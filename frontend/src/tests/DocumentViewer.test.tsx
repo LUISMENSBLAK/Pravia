@@ -66,6 +66,24 @@ describe('Shared DocumentViewer', () => {
     await waitFor(() => expect(screen.queryByText('Cargando páginas 1 de 2…')).not.toBeInTheDocument());
   });
 
+  it('abre en la página citada al montarse y permite seguir navegando', async () => {
+    const scroll = vi.fn(function(this: HTMLElement) { expect(this.dataset.pdfPage).toBe('2'); });
+    Element.prototype.scrollIntoView = scroll;
+    render(<DocumentViewer open name="fuente.pdf" mimeType="application/pdf" url="blob:source" initialPdfPage={2} onClose={vi.fn()} />);
+    expect(await screen.findByText('2 / 2')).toBeInTheDocument();
+    await waitFor(() => expect(scroll).toHaveBeenCalledOnce());
+    scroll.mockImplementation(() => undefined);
+    fireEvent.click(screen.getByRole('button', { name: 'Página anterior' }));
+    expect(screen.getByText('1 / 2')).toBeInTheDocument();
+  });
+
+  it('avisa cuando una fuente cita una página que no existe', async () => {
+    render(<DocumentViewer open name="fuente.pdf" mimeType="application/pdf" url="blob:source" initialPdfPage={90} onClose={vi.fn()} />);
+    expect(await screen.findByText('La página de la fuente no existe en este archivo. Se muestra la primera página.')).toBeInTheDocument();
+    expect(screen.getByText('1 / 2')).toBeInTheDocument();
+    expect(Element.prototype.scrollIntoView).not.toHaveBeenCalled();
+  });
+
   it('confirma que una imagen cargó y conserva su blob autenticado', async () => {
     render(<DocumentViewer open name="identificacion.png" mimeType="image/png" url="blob:image-real" onClose={vi.fn()} onDownload={vi.fn()} />);
     const image = screen.getByAltText('Vista previa de identificacion.png');

@@ -1,38 +1,50 @@
-import { Building2, Contact, FileBadge, Home, Landmark, UserRound } from 'lucide-react';
+import { Building2, Contact, FileBadge, FileText, Home, Landmark, UserRound } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import type { NewComparecienteDraft, PersonType } from '../comparecientes.types';
 import styles from '../Comparecientes.module.css';
 
+export type FieldEvidence = {
+  estado?: string; fuente?: string; pagina?: number; fragmento?: string; confianza?: string;
+  documento_id?: string; valor?: string; categoria?: string; preview?: { documentId: string; name: string; page?: number };
+};
 type Props = {
   draft: NewComparecienteDraft;
   readOnly: boolean;
   lockType?: boolean;
-  sources?: Record<string, any>;
+  sources?: Record<string, FieldEvidence>;
   ineIdentifiers?: { cic?: string; ocr?: string };
   onChange(name: string, value: string): void;
+  onOpenSource?(reference: NonNullable<FieldEvidence['preview']>): void;
 };
 
-function FieldSource({ source }: { source?: { estado?: string; fuente?: string; pagina?: number; fragmento?: string; confianza?: string } }) {
-  if (!source) return null;
+function FieldSource({ source, label, onOpenSource }: { source?: FieldEvidence; label: string; onOpenSource?: Props['onOpenSource'] }) {
+  if (!source || source.estado === 'CONSERVAR_ACTUAL') return null;
   if (source.estado === 'EN_CONFLICTO') return <small className={styles.sourceConflict}>Conflicto entre documentos · revisa el valor</small>;
   const convention = source.fragmento?.match(/Convención PRAVIA: (.+)$/)?.[1];
   const issuerRule = source.fragmento?.startsWith('Regla PRAVIA de autoridad:');
-  return <small className={styles.sourceHint}>Fuente: {source.fuente || 'Documento cargado'}{source.pagina ? ` · p. ${source.pagina}` : ''}{convention ? ` · Fecha estimada por convención: ${convention}` : ''}{issuerRule ? ' · Autoridad sugerida por tipo y país emisor' : ''}{source.confianza === 'LECTURA_DUDOSA' ? ' · Verifica este dato antes de guardar' : ''}</small>;
+  const literal = source.valor?.trim().toLocaleUpperCase('es-MX');
+  const origin = source.estado === 'CONFIRMADO' ? 'Validado'
+    : !convention && !issuerRule && source.confianza === 'LECTURA_CLARA' && literal && source.fragmento?.toLocaleUpperCase('es-MX').includes(literal)
+      ? 'Extraído' : 'Sugerido';
+  const preview = source.preview;
+  return <div className={styles.fieldEvidence}>
+    <small className={styles.sourceHint}>Fuente: {source.fuente || 'Documento cargado'}{source.categoria ? ` · ${source.categoria}` : ''}{source.pagina ? ` · p. ${source.pagina}` : ''} · {origin}{convention ? ` · Fecha estimada por convención: ${convention}` : ''}{issuerRule ? ' · Autoridad sugerida por tipo y país emisor' : ''}{source.estado !== 'CONFIRMADO' && source.confianza === 'LECTURA_DUDOSA' ? ' · Verifica este dato antes de guardar' : ''}</small>
+    {preview && onOpenSource && <button type="button" className={styles.openEvidence} aria-haspopup="dialog" aria-label={`Abrir fuente de ${label}: ${preview.name}${preview.page ? `, página ${preview.page}` : ''}`} onClick={() => onOpenSource(preview)}><FileText size={14} aria-hidden="true" />Abrir fuente</button>}
+  </div>;
 }
 
-function Field({ draft, name, label, readOnly, onChange, type = 'text', required, source, placeholder }: {
-  draft: NewComparecienteDraft; name: string; label: string; readOnly: boolean; onChange(name: string, value: string): void;
-  type?: string; required?: boolean; source?: any; placeholder?: string;
+function Field({ draft, name, label, readOnly, onChange, onOpenSource, type = 'text', required, source, placeholder }: Pick<Props, 'draft' | 'readOnly' | 'onChange' | 'onOpenSource'> & {
+  name: string; label: string; type?: string; required?: boolean; source?: FieldEvidence; placeholder?: string;
 }) {
   const id = `compareciente-${name}`;
-  return <label className={styles.workspaceField} htmlFor={id}><span>{label}{required ? ' *' : ''}</span><input id={id} name={name} type={type} value={draft[name] || ''} readOnly={readOnly} required={required} placeholder={placeholder} onChange={(event) => onChange(name, event.target.value)} /><FieldSource source={source} /></label>;
+  return <div className={styles.workspaceField}><label htmlFor={id}>{label}{required ? ' *' : ''}</label><input id={id} name={name} type={type} value={draft[name] || ''} readOnly={readOnly} required={required} placeholder={placeholder} onChange={(event) => onChange(name, event.target.value)} /><FieldSource source={source} label={label} onOpenSource={onOpenSource} /></div>;
 }
 
-function SelectField({ draft, name, label, readOnly, onChange, options, source }: { draft: NewComparecienteDraft; name: string; label: string; readOnly: boolean; onChange(name:string,value:string):void; options: Array<[string,string]>; source?: any }) {
+function SelectField({ draft, name, label, readOnly, onChange, onOpenSource, options, source }: Pick<Props, 'draft' | 'readOnly' | 'onChange' | 'onOpenSource'> & { name: string; label: string; options: Array<[string,string]>; source?: FieldEvidence }) {
   const id = `compareciente-${name}`;
   const literal = draft[name] || '';
   const needsReview = Boolean(literal && !options.some(([value]) => value === literal));
-  return <label className={styles.workspaceField} htmlFor={id}><span>{label}</span><select id={id} name={name} value={literal} aria-invalid={needsReview || undefined} aria-describedby={needsReview ? `${id}-review` : undefined} disabled={readOnly} onChange={(event) => onChange(name,event.target.value)}>{needsReview && <option value={literal}>{literal} · por revisar</option>}{options.map(([value,label])=><option key={value} value={value}>{label}</option>)}</select>{needsReview && <small id={`${id}-review`} className={styles.sourceConflict}>Lectura literal sin equivalencia confirmada. Revisa y selecciona el valor correcto.</small>}<FieldSource source={source} /></label>;
+  return <div className={styles.workspaceField}><label htmlFor={id}>{label}</label><select id={id} name={name} value={literal} aria-invalid={needsReview || undefined} aria-describedby={needsReview ? `${id}-review` : undefined} disabled={readOnly} onChange={(event) => onChange(name,event.target.value)}>{needsReview && <option value={literal}>{literal} · por revisar</option>}{options.map(([value,label])=><option key={value} value={value}>{label}</option>)}</select>{needsReview && <small id={`${id}-review`} className={styles.sourceConflict}>Lectura literal sin equivalencia confirmada. Revisa y selecciona el valor correcto.</small>}<FieldSource source={source} label={label} onOpenSource={onOpenSource} /></div>;
 }
 
 function Section({ icon: Icon, title, children }: { icon: LucideIcon; title: string; children: React.ReactNode }) {
@@ -60,14 +72,14 @@ export const historicalCompanyFields = [
   ['objeto_social_resumido', 'Objeto social resumido'],
 ] as const;
 
-function HistoricalCompanyInformation({ draft, sources }: Pick<Props, 'draft' | 'sources'>) {
+function HistoricalCompanyInformation({ draft, sources, onOpenSource }: Pick<Props, 'draft' | 'sources' | 'onOpenSource'>) {
   const entries = historicalCompanyFields.filter(([name]) => draft[name]?.trim());
   if (!entries.length) return null;
   return <details className={`${styles.formSection} ${styles.historicalCompany}`}>
     <summary>Datos societarios históricos</summary>
     <dl className={styles.workspaceFormGrid}>
       {entries.map(([name, label]) => <div key={name} className={name === 'objeto_social_resumido' ? styles.fullWidth : undefined}>
-        <dt>{label}</dt><dd>{draft[name]}<FieldSource source={sources?.[name]} /></dd>
+        <dt>{label}</dt><dd>{draft[name]}<FieldSource source={sources?.[name]} label={label} onOpenSource={onOpenSource} /></dd>
       </div>)}
     </dl>
   </details>;
@@ -85,7 +97,7 @@ export function ComparecienteForm(props: Props) {
         <Field {...props} name="apellido_paterno" label="Primer apellido" source={sources.apellido_paterno} />
         <Field {...props} name="apellido_materno" label="Segundo apellido" source={sources.apellido_materno} />
         <label className={`${styles.workspaceField} ${styles.fullWidth}`}><span>Nombre completo calculado</span><input value={fullName} readOnly aria-readonly="true" /></label>
-        <Field {...props} name="aliases" label="Alias o nombres conocidos" placeholder="Separados por coma" />
+        <Field {...props} name="aliases" label="Alias o nombres conocidos" placeholder="Separados por coma" source={sources.aliases} />
         <SelectField {...props} name="pep_estado" label="Persona políticamente expuesta (PEP)" options={[["PENDIENTE","Pendiente / desconocido"],["NO","No"],["SI","Sí"]]} source={sources.pep_estado} />
         {draft.pep_estado === 'SI' && <Field {...props} name="relacion_pep" label="Relación o cargo PEP" />}
       </Section>
@@ -111,10 +123,10 @@ export function ComparecienteForm(props: Props) {
       <Field {...props} name="nacionalidad" label="Nacionalidad" source={sources.nacionalidad} />
       <Field {...props} name="fecha_constitucion" label="Fecha de constitución" type="date" source={sources.fecha_constitucion} />
     </Section>}
-    <Section icon={Contact} title="Contacto"><Field {...props} name="telefono" label="Teléfono" type="tel" /><Field {...props} name="correo" label="Correo electrónico" type="email" /></Section>
+    <Section icon={Contact} title="Contacto"><Field {...props} name="telefono" label="Teléfono" type="tel" source={sources.telefono} /><Field {...props} name="correo" label="Correo electrónico" type="email" source={sources.correo} /></Section>
     {draft.tipo_persona === 'FISICA' ? addressFields('dom_particular','Domicilio particular',props) : addressFields('dom_social','Domicilio social',props)}
     {addressFields('dom_fiscal','Domicilio fiscal',props)}
-    {draft.tipo_persona === 'MORAL' && <HistoricalCompanyInformation draft={draft} sources={sources} />}
+    {draft.tipo_persona === 'MORAL' && <HistoricalCompanyInformation draft={draft} sources={sources} onOpenSource={props.onOpenSource} />}
     {draft.tipo_persona === 'FISICA' && <Section icon={FileBadge} title="Identificación oficial">
       <SelectField {...props} name="tipo_identificacion" label="Tipo de identificación" options={[["INE","INE"],["PASAPORTE","Pasaporte"],["CEDULA_PROFESIONAL","Cédula profesional"],["DOCUMENTO_MIGRATORIO","Documento migratorio"],["OTRA","Otra"]]} source={sources.tipo_identificacion} />
       <Field {...props} name="folio_identificacion" label="Folio" source={sources.folio_identificacion} />

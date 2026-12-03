@@ -1,5 +1,5 @@
 import { Bot, Download, Eye, FileText, LoaderCircle, Sparkles, Tags, Trash2, UploadCloud } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { DocumentViewer } from '../../../components/documents/DocumentViewer';
 import { AIProcessingStatus } from '../../../components/feedback/AIProcessingStatus';
 import { comparecientesService } from '../comparecientes.service';
@@ -18,6 +18,7 @@ type Props = {
   canExtract: boolean;
   busy?: boolean;
   extractionState?: string;
+  previewSource?: { documentId: string; page?: number };
   onUpload(files: File[], options: { categoria:string; vigencia:'VIGENTE'|'HISTORICO'; priorDocumentId?:string; replacement:'KEEP_BOTH'|'ARCHIVE_PRIOR' }): Promise<Array<{ file: File; reason: string }>>;
   onDelete(document: WorkspaceDocument): Promise<void>;
   onClassify?(document: WorkspaceDocument, vigencia:'VIGENTE'|'HISTORICO',options?:{categoria?:string;replaceDocumentId?:string}): Promise<void>;
@@ -27,7 +28,44 @@ type Props = {
 export function ComparecienteDocuments(props: Props) {
   const [dragging,setDragging]=useState(false); const [selected,setSelected]=useState<WorkspaceDocument|null>(null); const [viewerUrl,setViewerUrl]=useState(''); const [viewerState,setViewerState]=useState<'idle'|'loading'|'error'>('idle'); const [deleteTarget,setDeleteTarget]=useState<WorkspaceDocument|null>(null); const [error,setError]=useState(''); const [categoria,setCategoria]=useState('OTROS'); const [vigencia,setVigencia]=useState<'VIGENTE'|'HISTORICO'>('VIGENTE'); const [priorDocumentId,setPriorDocumentId]=useState(''); const [replacement,setReplacement]=useState<'KEEP_BOTH'|'ARCHIVE_PRIOR'>('KEEP_BOTH'); const inputRef=useRef<HTMLInputElement>(null);
   useEffect(()=>()=>{ if(viewerUrl) URL.revokeObjectURL(viewerUrl); },[viewerUrl]);
-  const openPreview=async(document:WorkspaceDocument)=>{ setSelected(document); setViewerState('loading'); setError(''); if(viewerUrl) URL.revokeObjectURL(viewerUrl); setViewerUrl(''); try { const url=document.temporary ? await comparecientesService.previewAssistedDocument(props.sessionId!,document.id) : await comparecientesService.previewDocument(props.comparecienteId!,document.id); setViewerUrl(url); setViewerState('idle'); } catch { setViewerState('error'); setError('No pudimos preparar la vista previa. Puedes descargar el archivo.'); } };
+  const [viewerPage, setViewerPage] = useState<number>();
+  const previewRevision = useRef(0);
+  const handledPreview = useRef<Props['previewSource']>(undefined);
+  useEffect(() => () => { previewRevision.current++; }, []);
+  const closePreview = useCallback(() => {
+    previewRevision.current++;
+    setSelected(null);
+    setViewerUrl('');
+  }, []);
+  const openPreview = useCallback(async (document: WorkspaceDocument, page?: number) => {
+    const revision = ++previewRevision.current;
+    setSelected(document);
+    setViewerPage(page);
+    setViewerState('loading');
+    setError('');
+    setViewerUrl('');
+    try {
+      const ownerId = document.temporary ? props.sessionId : props.comparecienteId;
+      if (!ownerId) throw new Error('Vista previa no disponible');
+      const url = document.temporary
+        ? await comparecientesService.previewAssistedDocument(ownerId, document.id)
+        : await comparecientesService.previewDocument(ownerId, document.id);
+      if (revision !== previewRevision.current) { URL.revokeObjectURL(url); return; }
+      setViewerUrl(url);
+      setViewerState('idle');
+    } catch {
+      if (revision !== previewRevision.current) return;
+      setViewerState('error');
+      setError('No pudimos preparar la vista previa. Puedes descargar el archivo.');
+    }
+  }, [props.comparecienteId, props.sessionId]);
+  useEffect(() => {
+    const request = props.previewSource;
+    if (!request || request === handledPreview.current) return;
+    handledPreview.current = request;
+    const document = props.documents.find(item => item.id === request.documentId);
+    if (document) void openPreview(document, request.page);
+  }, [openPreview, props.documents, props.previewSource]);
   const download=async(document:WorkspaceDocument)=>{ setError(''); try { if(document.temporary) await comparecientesService.downloadAssistedDocument(props.sessionId!,document.id,document.name); else await comparecientesService.downloadDocument(props.comparecienteId!,document.id,document.name); } catch { setError('No pudimos descargar el documento.'); } };
   const [failedFiles, setFailedFiles] = useState<File[]>([]);
   const [classifying, setClassifying] = useState<{ document: WorkspaceDocument; restore?: boolean } | null>(null);
@@ -63,7 +101,7 @@ export function ComparecienteDocuments(props: Props) {
     {!!historicalDocuments.length && <details><summary>Historial documental ({historicalDocuments.length})</summary><div className={styles.workspaceDocumentList}>{historicalDocuments.map(renderDocument)}</div></details>}
     {props.canExtract&&<section className={styles.extractionCard}><span><Sparkles/></span><div><h2>Extracción con IA</h2><p>Analiza todos los documentos y completa un borrador. Nada se guarda sin tu revisión.</p></div><button type="button" disabled={props.busy||!props.documents.length} onClick={()=>void props.onExtract()}>{props.busy&&props.extractionState?<LoaderCircle className={styles.spin}/>:<Bot/>}{props.extractionState||'Extraer información con IA'}</button>{props.busy&&props.extractionState&&<AIProcessingStatus compact label={props.extractionState} detail="PRAVIA está leyendo las fuentes seleccionadas. Puedes permanecer en esta pantalla."/>}</section>}
     {classifying&&props.onClassify&&<DocumentClassificationDialog document={classifying.document} documents={props.documents} restore={classifying.restore} onClose={()=>setClassifying(null)} onSave={(categoria,vigencia,replaceDocumentId)=>props.onClassify!(classifying.document,vigencia,{categoria,replaceDocumentId})}/>}
-    <DocumentViewer open={Boolean(selected)} name={selected?.name||''} mimeType={selected?.mimeType} initialPdfFit="width" url={viewerUrl} loading={viewerState==='loading'} error={viewerState==='error'?error:undefined} onClose={()=>{setSelected(null);if(viewerUrl)URL.revokeObjectURL(viewerUrl);setViewerUrl('')}} onDownload={selected?()=>void download(selected):undefined}/>
+    <DocumentViewer open={Boolean(selected)} name={selected?.name||''} mimeType={selected?.mimeType} initialPdfFit="width" initialPdfPage={viewerPage} url={viewerUrl} loading={viewerState==='loading'} error={viewerState==='error'?error:undefined} onClose={closePreview} onDownload={selected?()=>void download(selected):undefined}/>
     {deleteTarget&&<div className={styles.dialogBackdrop} role="presentation"><section className={styles.deleteDialog} role="alertdialog" aria-modal="true" aria-labelledby="delete-document-title"><span><Trash2/></span><h2 id="delete-document-title">Eliminar documento</h2><p>Se retirará “{deleteTarget.name}” de esta ficha y se conservará la trazabilidad correspondiente.</p><footer><button type="button" className={styles.secondaryButton} onClick={()=>setDeleteTarget(null)}>Cancelar</button><button type="button" className={styles.dangerButton} onClick={()=>void confirmDelete()}>Eliminar documento</button></footer></section></div>}
   </section>;
 }

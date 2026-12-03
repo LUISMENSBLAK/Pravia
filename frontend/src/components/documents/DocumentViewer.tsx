@@ -11,6 +11,7 @@ type Props = {
   loading?: boolean;
   error?: string;
   initialPdfFit?: 'page' | 'width';
+  initialPdfPage?: number;
   onClose(): void;
   onDownload?(): void;
   onAsk?(): void;
@@ -35,7 +36,7 @@ function PreviewFallback({ onDownload }: { onDownload?: () => void }) {
   </div>;
 }
 
-function PdfPreview({ url, name, onDownload, initialFit = 'page' }: { url: string; name: string; onDownload?: () => void; initialFit?: 'page' | 'width' }) {
+function PdfPreview({ url, name, onDownload, initialFit = 'page', initialPage = 1 }: { url: string; name: string; onDownload?: () => void; initialFit?: 'page' | 'width'; initialPage?: number }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -46,6 +47,9 @@ function PdfPreview({ url, name, onDownload, initialFit = 'page' }: { url: strin
   const [currentPage, setCurrentPage] = useState(1);
   const [query, setQuery] = useState('');
   const [searchMessage, setSearchMessage] = useState('');
+  const [unavailableSourcePage, setUnavailableSourcePage] = useState(false);
+  const sourcePage = Number.isSafeInteger(initialPage) && initialPage > 1 ? initialPage : 1;
+  const targetPending = useRef(false);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -80,6 +84,8 @@ function PdfPreview({ url, name, onDownload, initialFit = 'page' }: { url: strin
       setPages([]);
       setTotalPages(0);
       setCurrentPage(1);
+      setUnavailableSourcePage(false);
+      targetPending.current = false;
       setZoom({ mode: initialFit, scale: 1 });
       setSearchMessage('');
       try {
@@ -96,6 +102,10 @@ function PdfPreview({ url, name, onDownload, initialFit = 'page' }: { url: strin
         const pdf = await task.promise;
         if (!active) return;
         setTotalPages(pdf.numPages);
+        const validTarget = sourcePage > 1 && sourcePage <= pdf.numPages;
+        targetPending.current = validTarget;
+        setCurrentPage(validTarget ? sourcePage : 1);
+        setUnavailableSourcePage(sourcePage > pdf.numPages);
         setState('ready');
 
         // Publish each page as soon as PDF.js resolves it. Text extraction remains
@@ -122,7 +132,18 @@ function PdfPreview({ url, name, onDownload, initialFit = 'page' }: { url: strin
       active = false;
       void loadingTask?.destroy();
     };
-  }, [url, initialFit]);
+  }, [url, initialFit, sourcePage]);
+
+  const targetMounted = pages.some((item) => item.number === sourcePage);
+  useEffect(() => {
+    if (!targetMounted || !targetPending.current) return;
+    const frame = requestAnimationFrame(() => {
+      if (!targetPending.current) return;
+      containerRef.current?.querySelector<HTMLElement>(`[data-pdf-page="${sourcePage}"]`)?.scrollIntoView({ behavior: 'instant', block: 'start' });
+      targetPending.current = false;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [sourcePage, targetMounted]);
 
   const goToPage = (page: number) => {
     const next = Math.min(Math.max(page, 1), totalPages || 1);
@@ -130,6 +151,7 @@ function PdfPreview({ url, name, onDownload, initialFit = 'page' }: { url: strin
       setSearchMessage(`La página ${next} todavía se está cargando.`);
       return;
     }
+    targetPending.current = false;
     setCurrentPage(next);
     containerRef.current?.querySelector<HTMLElement>(`[data-pdf-page="${next}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
@@ -164,6 +186,7 @@ function PdfPreview({ url, name, onDownload, initialFit = 'page' }: { url: strin
         </div>
       </div>
       <p className={styles.visuallyHidden} aria-live="polite">{searchMessage}</p>
+      {unavailableSourcePage && <p className={styles.pageLoadProgress} role="status">La página de la fuente no existe en este archivo. Se muestra la primera página.</p>}
       {pages.length < totalPages && <p className={styles.pageLoadProgress} role="status"><LoaderCircle aria-hidden="true" />Cargando páginas {pages.length} de {totalPages}…</p>}
       <div className={styles.pdfPages}>{pages.map(item => <PdfCanvas key={item.number} page={item.page} number={item.number} total={totalPages} name={name} scale={scaleFor(item.page)} />)}</div>
     </>}
@@ -325,7 +348,7 @@ function ImagePreview({ url, name, onDownload }: { url: string; name: string; on
   </div>;
 }
 
-export function DocumentViewer({ open, name, mimeType, url, loading, error, initialPdfFit, onClose, onDownload, onAsk }: Props) {
+export function DocumentViewer({ open, name, mimeType, url, loading, error, initialPdfFit, initialPdfPage, onClose, onDownload, onAsk }: Props) {
   const dialogRef = useRef<HTMLElement>(null);
   useEffect(() => {
     if (!open) return;
@@ -342,18 +365,18 @@ export function DocumentViewer({ open, name, mimeType, url, loading, error, init
       else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
     };
     window.addEventListener('keydown', keyboard);
-    requestAnimationFrame(() => focusables()[0]?.focus());
-    return () => { window.removeEventListener('keydown', keyboard); document.body.style.overflow = previousOverflow; previous?.focus(); };
+    const frame = requestAnimationFrame(() => (dialogRef.current?.querySelector<HTMLElement>('[data-viewer-close]') ?? focusables()[0])?.focus());
+    return () => { cancelAnimationFrame(frame); window.removeEventListener('keydown', keyboard); document.body.style.overflow = previousOverflow; previous?.focus(); };
   }, [open, onClose]);
   if (!open) return null;
   const kind = previewKind(mimeType || '', name);
   return createPortal(<div className={styles.backdrop} role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
     <section ref={dialogRef} className={styles.viewer} role="dialog" aria-modal="true" aria-labelledby="document-viewer-title">
-      <header><div><span>Vista previa protegida</span><h2 id="document-viewer-title">{name}</h2></div><div>{onAsk && <button type="button" className={styles.askButton} onClick={onAsk}>Preguntar a IA</button>}{onDownload && <button type="button" onClick={onDownload} aria-label={`Descargar ${name}`}><Download /></button>}<button type="button" onClick={onClose} aria-label="Cerrar vista previa"><X /></button></div></header>
+      <header><div><span>Vista previa protegida</span><h2 id="document-viewer-title">{name}</h2></div><div>{onAsk && <button type="button" className={styles.askButton} onClick={onAsk}>Preguntar a IA</button>}{onDownload && <button type="button" onClick={onDownload} aria-label={`Descargar ${name}`}><Download /></button>}<button type="button" onClick={onClose} data-viewer-close aria-label="Cerrar vista previa"><X /></button></div></header>
       <div className={styles.canvas}>
         {loading && <p className={styles.previewLoading} role="status"><LoaderCircle aria-hidden="true" />Preparando vista previa…</p>}
         {error && <PreviewFallback onDownload={onDownload} />}
-        {!loading && !error && url && kind === 'pdf' && <PdfPreview url={url} name={name} onDownload={onDownload} initialFit={initialPdfFit} />}
+        {!loading && !error && url && kind === 'pdf' && <PdfPreview url={url} name={name} onDownload={onDownload} initialFit={initialPdfFit} initialPage={initialPdfPage} />}
         {!loading && !error && url && kind === 'docx' && <DocxPreview url={url} name={name} onDownload={onDownload} />}
         {!loading && !error && url && kind === 'image' && <ImagePreview url={url} name={name} onDownload={onDownload} />}
         {!loading && !error && kind === 'legacy-doc' && <div className={styles.unsupported} role="alert"><strong>El archivo usa el formato antiguo .DOC</strong><p>PRAVIA conserva el original y su trazabilidad, pero no puede extraerlo ni mostrarlo de forma fiable. Descárgalo para revisión manual o guarda una copia como .DOCX o PDF.</p>{onDownload && <button type="button" onClick={onDownload}><Download />Descargar documento</button>}</div>}

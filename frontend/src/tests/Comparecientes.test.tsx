@@ -9,7 +9,7 @@ vi.mock('pdfjs-dist', () => ({
   GlobalWorkerOptions: { workerSrc: '' },
   getDocument: vi.fn(() => ({
     promise: Promise.resolve({
-      numPages: 1,
+      numPages: 2,
       getPage: vi.fn().mockResolvedValue({
         getViewport: ({ scale }: { scale: number }) => ({ width: 612 * scale, height: 792 * scale }),
         render: vi.fn(() => ({ promise: Promise.resolve(), cancel: vi.fn() })),
@@ -27,7 +27,7 @@ const row={id:'party-1',tipo_persona:'FISICA',nombre:'MARÍA FERNANDA LÓPEZ RAM
 const list={success:true,data:[row],metrics:{total:5,physical:3,legal:2},meta:{total:1,page:1,limit:20,pageSize:20,totalPages:1,hasPreviousPage:false,hasNextPage:false},definitions:{documents:'Documentos activos'}};
 const detail:any={...row,nombre_busqueda:row.nombre,estatus:'ACTIVO',created_at:'2026-07-01T10:00:00.000Z',updated_at_material:row.updated_at,observaciones:'Revisión notarial pendiente',creado_por:{id:'user-1',nombre:'Andrea',apellido:'Ruiz'},personaFisica:{nombre:'MARÍA FERNANDA',apellido_paterno:'LÓPEZ',apellido_materno:'RAMÍREZ',nombre_completo_calculado:row.nombre,nacionalidad:'Mexicana',pep_estado:'NO',rfc:row.rfc,curp:row.curp},personaMoral:null,aliases:[],domicilios:[{id:'address-1',tipo:'PARTICULAR',calle:'Av. México',exterior:'120',colonia:'Centro',municipio:'Tepic',localidad:'Tepic',estado:'Nayarit',codigo_postal:'63000',pais:'México'}],contactos:[{id:'email-1',tipo:'CORREO',valor:'maria@example.mx'},{id:'phone-1',tipo:'TELEFONO',valor:'3111234567'}],identificaciones:[{id:'identity-1',principal:true,tipo_identificacion:'INE',numero:'4401',pais_emisor:'México'}],documentos:[{id:'link-1',categoria:'IDENTIFICACION',vigencia:'VIGENTE',documento:{id:'doc-1',nombre_original:'INE.pdf',mime_type:'application/pdf',size_bytes:22000,fecha_carga:'2026-08-01T10:00:00.000Z'}},{id:'link-2',categoria:'DOMICILIO',vigencia:'HISTORICO',documento:{id:'doc-2',nombre_original:'domicilio.png',mime_type:'image/png',size_bytes:12000,fecha_carga:'2026-08-02T10:00:00.000Z'}}],datosFuente:[],expedientes:[{id:'link-exp-1',expediente:{id:'exp-1',numero_pravia:'EXP-2026-0041',complianceReviews:[]}}],representacionesComoRepresentante:[],representacionesComoRepresentado:[],complianceSnapshots:[],actividad:[],health:[],capabilities:{canEdit:true,canUploadDocuments:true,canReadDocuments:true,canDeleteDocuments:true,canExtractWithAI:true,canArchive:true,allowsSoftDuplicateOverride:true,blocksExactIdentityDuplicate:true}};
 
-function mockApi(options:{empty?:boolean;fail?:boolean;permissions?:string[];failUploadOnce?:string}={}){
+function mockApi(options:{empty?:boolean;fail?:boolean;permissions?:string[];failUploadOnce?:string;withSources?:boolean}={}){
   let uploadFailed = false;
   return vi.stubGlobal('fetch',vi.fn(async(input:RequestInfo|URL,init?:RequestInit)=>{const url=String(input);
     if(url.endsWith('/auth/me'))return json({user:{...session.user,permissions:options.permissions||grants}});
@@ -37,11 +37,15 @@ function mockApi(options:{empty?:boolean;fail?:boolean;permissions?:string[];fai
     if(url.includes('/comparecientes/altas/')&&url.endsWith('/documentos')&&init?.method==='POST')return json({documento:{id:'temp-1',nombre_original:'constancia.pdf'}},201);
     if(url.includes('/comparecientes/altas/')&&url.endsWith('/extraer')&&init?.method==='POST')return json({borrador_actualizado:{tipo_identificacion:'PASAPORTE',rfc:'LORM900101AA1',_ia_propuesta:{rfc:{valor:'LORM900101AA1',fuente:'Constancia Fiscal.pdf',estado:'PENDIENTE_CONFIRMACION'}}}});
     if(url.includes('/comparecientes/altas/')&&url.endsWith('/confirmar')&&init?.method==='POST')return json({compareciente:{id:'created-party'}});
-    if(url.endsWith('/comparecientes/party-1/extraer-ia')&&init?.method==='POST')return json({success:true,data:{values:{ocupacion:'ARQUITECTA'},proposals:{ocupacion:{valor:'ARQUITECTA',fuente:'INE.pdf',estado:'PENDIENTE_CONFIRMACION'}},conflicts:[],domicilios_detectados:[],identificadores_ine:{cic:'IDMEX183657717',ocr:'0747116375842'}}});
+    if(url.endsWith('/comparecientes/party-1/extraer-ia')&&init?.method==='POST')return json({success:true,data:{values:{ocupacion:'ARQUITECTA',...(options.withSources ? { telefono: '5550100100' } : {})},proposals:{ocupacion:{valor:'ARQUITECTA',fuente:'INE.pdf',estado:'PENDIENTE_CONFIRMACION'},...(options.withSources ? { telefono: { valor:'5550100100', fuente:'INE.pdf', documento_id:'doc-1', pagina:2, estado:'PENDIENTE_CONFIRMACION' } } : {})},conflicts:[],domicilios_detectados:[],identificadores_ine:{cic:'IDMEX183657717',ocr:'0747116375842'}}});
     if(url.includes('/comparecientes/party-1/documentos/')&&url.endsWith('/visualizar'))return new Response(new Blob(['preview'],{type:url.includes('doc-2')?'image/png':'application/pdf'}),{status:200});
     if(url.includes('/comparecientes/party-1/documentos/')&&url.endsWith('/descargar'))return new Response(new Blob(['download'],{type:'application/pdf'}),{status:200,headers:{'Content-Disposition':'attachment; filename="documento.pdf"'}});
     if(url.endsWith('/comparecientes/party-1')&&init?.method==='PATCH')return json({success:true,data:{}});
-    if(url.endsWith('/comparecientes/party-1')){const permissions=options.permissions||grants;return json({success:true,data:{...detail,capabilities:{...detail.capabilities,canEdit:permissions.includes('comparecientes.write'),canUploadDocuments:permissions.includes('documentos.write'),canDeleteDocuments:permissions.includes('documentos.unlink'),canExtractWithAI:permissions.includes('ia.execute')}}})}
+    if(url.endsWith('/comparecientes/party-1')){const permissions=options.permissions||grants;return json({success:true,data:{...detail,datosFuente:options.withSources?[
+      {campo:'correo',documento_id:'doc-not-linked',pagina:2,estado:'CONFIRMADO',valor_confirmado:'maria@example.mx'},
+      {campo:'correo',documento_id:'doc-2',pagina:1,estado:'CONFIRMADO',valor_confirmado:'otro@example.mx'},
+      {campo:'correo',documento_id:'doc-1',pagina:2,estado:'CONFIRMADO',valor_confirmado:'maria@example.mx'},
+    ]:[],capabilities:{...detail.capabilities,canEdit:permissions.includes('comparecientes.write'),canReadDocuments:permissions.includes('documentos.read'),canUploadDocuments:permissions.includes('documentos.write'),canDeleteDocuments:permissions.includes('documentos.unlink'),canExtractWithAI:permissions.includes('ia.execute')}}})}
     if(url.endsWith('/comparecientes/party-1/documentos')&&init?.method==='POST') {
       const file = (init.body as FormData).get('file') as File;
       if (file.name === options.failUploadOnce && !uploadFailed) { uploadFailed = true; return json({error:'Carga interrumpida'}, 503); }
@@ -218,7 +222,35 @@ describe('Comparecientes client workspace',()=>{
 
   it('carga sin metadata, previsualiza contenido PDF/imagen y ofrece descarga y eliminación confirmada',async()=>{mockApi();const user=userEvent.setup();renderPath('/comparecientes/party-1');await screen.findByRole('button',{name:'Previsualizar INE.pdf'});const input=screen.getByLabelText(/Arrastra archivos aquí/) as HTMLInputElement;await user.upload(input,new File(['pdf'],'nuevo.pdf',{type:'application/pdf'}));await waitFor(()=>expect(vi.mocked(fetch).mock.calls.some(([url,init])=>String(url).endsWith('/party-1/documentos')&&init?.method==='POST')).toBe(true));expect(screen.queryByLabelText(/categoría/i)).not.toBeInTheDocument();await user.click(screen.getByRole('button',{name:'Previsualizar INE.pdf'}));const canvas=await screen.findByLabelText('Página 1 de INE.pdf');await waitFor(()=>expect(canvas).toHaveAttribute('data-preview-loaded','true'));await user.click(screen.getByRole('button',{name:'Cerrar vista previa'}));await user.click(screen.getByRole('button',{name:'Previsualizar domicilio.png'}));const image=await screen.findByAltText('Vista previa de domicilio.png');expect(image).toHaveAttribute('src',expect.stringContaining('blob:local-preview-'));fireEvent.load(image);expect(image).toHaveAttribute('data-preview-loaded','true');await user.click(screen.getByRole('button',{name:'Cerrar vista previa'}));await user.click(screen.getByRole('button',{name:'Descargar INE.pdf'}));await waitFor(()=>expect(vi.mocked(fetch).mock.calls.some(([url])=>String(url).includes('/documentos/doc-1/descargar'))).toBe(true));await user.click(screen.getByRole('button',{name:'Eliminar INE.pdf'}));const dialog=screen.getByRole('alertdialog');expect(within(dialog).getByText(/conservará la trazabilidad/)).toBeInTheDocument();await user.click(within(dialog).getByRole('button',{name:'Eliminar documento'}));await waitFor(()=>expect(vi.mocked(fetch).mock.calls.some(([url,init])=>String(url).includes('/documentos/doc-1')&&init?.method==='DELETE')).toBe(true))});
 
-  it('aplica propuesta IA al borrador sin guardarla automáticamente',async()=>{mockApi();const user=userEvent.setup();renderPath('/comparecientes/party-1');await screen.findByRole('button',{name:'Previsualizar INE.pdf'});await user.click(screen.getByRole('button',{name:'Extraer información con IA'}));expect(await screen.findByDisplayValue('ARQUITECTA')).toBeInTheDocument();expect(screen.getByText('Fuente: INE.pdf')).toBeInTheDocument();expect(vi.mocked(fetch).mock.calls.some(([url,init])=>String(url).endsWith('/party-1')&&init?.method==='PATCH')).toBe(false)});
+  it('aplica propuesta IA al borrador sin guardarla automáticamente',async()=>{mockApi();const user=userEvent.setup();renderPath('/comparecientes/party-1');await screen.findByRole('button',{name:'Previsualizar INE.pdf'});await user.click(screen.getByRole('button',{name:'Extraer información con IA'}));expect(await screen.findByDisplayValue('ARQUITECTA')).toBeInTheDocument();expect(screen.getByText('Fuente: INE.pdf · Sugerido')).toBeInTheDocument();expect(vi.mocked(fetch).mock.calls.some(([url,init])=>String(url).endsWith('/party-1')&&init?.method==='PATCH')).toBe(false)});
+
+  it('abre la fuente confirmada del correo en su página y retira el enlace al cambiar el valor', async () => {
+    mockApi({ withSources: true });
+    const user = userEvent.setup();
+    Element.prototype.scrollIntoView = vi.fn();
+    renderPath('/comparecientes/party-1');
+    const source = await screen.findByRole('button', { name: 'Abrir fuente de Correo electrónico: INE.pdf, página 2' });
+    expect(screen.getByText(/INE\.pdf.*p\. 2.*Validado/)).toBeInTheDocument();
+    expect(screen.getByLabelText('Correo electrónico')).toHaveValue('maria@example.mx');
+    source.focus();
+    await user.keyboard('{Enter}');
+    const dialog = await screen.findByRole('dialog', { name: 'INE.pdf' });
+    expect(await within(dialog).findByText('2 / 2')).toBeInTheDocument();
+    expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/documentos/doc-1/visualizar'), expect.anything());
+    await user.keyboard('{Escape}');
+    expect(source).toHaveFocus();
+    await user.clear(screen.getByLabelText('Correo electrónico'));
+    expect(source).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Abrir fuente de Correo electrónico/ })).not.toBeInTheDocument();
+  });
+
+  it('no ofrece abrir una fuente a quien no tiene permiso de documentos', async () => {
+    mockApi({ withSources: true, permissions: ['comparecientes.read'] });
+    renderPath('/comparecientes/party-1');
+    expect(await screen.findByDisplayValue('maria@example.mx')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Abrir fuente de Correo electrónico/ })).not.toBeInTheDocument();
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/visualizar'))).toBe(false);
+  });
   it('muestra la autoridad sugerida con su fuente y permite corregirla sin escribir en la ficha', async () => {
     mockApi();
     const fetchDefault = vi.mocked(fetch).getMockImplementation()!;

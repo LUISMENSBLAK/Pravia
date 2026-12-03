@@ -135,6 +135,29 @@ describe('H3-F-001 · alta asistida canónica', () => {
     expect(network.downloadFile).not.toHaveBeenCalled();
   });
 
+  it('traslada página y fragmento sólo de la fuente que queda vinculada al alta definitiva', async () => {
+    const included = { id: 'temp', nombre_original: 'qa.pdf', storage_key_temporal: 'private/qa.pdf',
+      tipo_documento: 'IDENTIFICACION', mime_type: 'application/pdf', tamano_bytes: 42, sha256: 'a'.repeat(64) };
+    const session = { ...fixture.getSession(), cargasTemporales: [included, { id: 'excluded' }], borrador_json: {
+      _ia_propuesta: {
+        correo: { valor: 'qa@example.test', documento_id: 'temp', pagina: 2, fragmento: 'Correo: qa@example.test', confianza: 'LECTURA_CLARA' },
+        telefono: { valor: '5550100100', documento_id: 'excluded', pagina: 4, fragmento: 'No mostrar: archivo sin vínculo' },
+      },
+    } };
+    fixture.db.comparecienteAltaSession.findUnique.mockResolvedValueOnce(session);
+    fixture.db.comparecienteAltaSession.findFirst.mockResolvedValueOnce(session);
+    fixture.db.cargaTemporalDocumento.findMany.mockResolvedValueOnce([included]);
+    fixture.db.documento.create.mockResolvedValueOnce({ id: 'official' });
+    await ComparecienteAltaSessionService.confirmarAltaDefinitiva({ sessionId: ids.session, usuarioId: ids.user,
+      documentosIntegrarIds: [included.id], datosFormulario: { tipo_persona: 'FISICA', nombre: 'PERSONA QA', correo: 'qa@example.test', telefono: '5550100100' } });
+    expect(fixture.db.comparecienteDatoFuente.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+      organization_id: ids.organization, campo: 'correo', documento_id: 'official', estado: 'CONFIRMADO', pagina: 2, fragmento_fuente: 'Correo: qa@example.test',
+    }) });
+    expect(fixture.db.comparecienteDatoFuente.create).toHaveBeenCalledWith({ data: expect.objectContaining({
+      campo: 'telefono', documento_id: null, pagina: null, fragmento_fuente: null,
+    }) });
+  });
+
   it('persiste domicilio social y fiscal en registros distintos al confirmar el alta moral', async () => {
     await ComparecienteAltaSessionService.confirmarAltaDefinitiva({ sessionId: ids.session, usuarioId: ids.user, documentosIntegrarIds: [], datosFormulario: {
       tipo_persona: 'MORAL', razon_social: 'SOCIEDAD QA', dom_social_calle: 'Calle social', dom_social_codigo_postal: '63001',

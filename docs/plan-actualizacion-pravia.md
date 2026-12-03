@@ -43,7 +43,7 @@ La [política de fuentes](../backend/src/domain/propertyDocumentPolicy.ts) admit
 | PF-01 | Parcial. El caso simulado de apellido incompleto produce observación, no alias falso ni apellido inventado. Verificar lectura visual y MRZ, segundo apellido y nombre calculado en el lote completo. |
 | PF-02 | **Brecha reproducida.** Los originales abren, cargan páginas y amplían el lienzo, pero el visor omite imágenes JBIG2 por no poder cargar su decodificador. La descarga conserva los bytes originales. Probar contenido pintado y ausencia de errores del decodificador, no solo el lienzo o el zoom. |
 | PF-03 | Parcial. Consolidación de estado civil y generales; probar Anexo 3 completo y lote degradado sin aplicar estado no acreditado. |
-| PF-04 | Parcial. El modelo guarda fuente; exigir documento y navegación al origen para correo, teléfono y todos los campos, también al recargar. |
+| PF-04 | [Fuente y página en Comparecientes](PRAVIA_FASE_1_PF_04_PROCEDENCIA.md). Hay prueba de navegación y persistencia de evidencia; falta el cotejo del correo del Anexo 3 y la homologación transversal de 2.2. |
 | PF-05 | Parcial. Jerarquía de domicilio existente; probar comprobante ajeno y comprobante correcto contra INE/CSF/generales sin mezclar domicilios. |
 | PF-06 | Parcial. Se sugieren autoridad de INE y de pasaporte según país acreditado. Verificar etiqueta editable, sugerencia sin país bloqueada y tarjeta de residente antes de fijar regla. |
 | PF-07 | Parcial. Convención desde intervalo rotulado en INE ya implementada; conservar prueba visual/MRZ, conflicto y año de registro no confundido. |

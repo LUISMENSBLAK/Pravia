@@ -9,7 +9,7 @@ import bcrypt from '../../backend/node_modules/bcryptjs/index.js';
 // Never persist images, private HTTP bodies, or credentials in test artifacts.
 test.use({ screenshot: 'off', trace: 'off', video: 'off' });
 
-const qaDb = 'postgresql://pravia_release_qa@127.0.0.1:55536/pravia_release_qa?schema=pravia_os';
+const qaDb = 'postgresql://qa@127.0.0.1:55643/pravia_predio_draft_qa?schema=pravia_os';
 const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const originalSamples = [
   { category: 'PASAPORTE', filename: process.env.PRAVIA_PDF_SCAN_QA_PASSPORT, pages: 1 },
@@ -109,8 +109,31 @@ for (const originals of [false, true]) {
         const original = await request.get(`/api/comparecientes/${id}/documentos/${master.id}/descargar`, { headers });
         expect(original.status()).toBe(200);
         expect(sha(await original.body())).toBe(sha(document.bytes));
+        if (!originals) await db.comparecienteDatoFuente.create({ data: {
+          organization_id: organization.id, compareciente_id: id, documento_id: master.id, campo: 'nombre',
+          estado: 'CONFIRMADO', valor_detectado: 'QA ESCANEO LOCAL', valor_confirmado: 'QA ESCANEO LOCAL',
+          fragmento_fuente: 'Evidencia QA sintética', pagina: 2, confianza: 'LECTURA_CLARA',
+          confirmado_por_id: user.id, confirmado_at: new Date(),
+        } });
       }
       await page.goto(`/comparecientes/${id}`);
+      if (!originals) {
+        for (const viewport of [{ width: 1366, height: 900 }, { width: 375, height: 760 }]) {
+          await page.setViewportSize(viewport);
+          const source = page.getByRole('button', { name: /Abrir fuente de Nombre\(s\): QA-patron-escaneos\.pdf, página 2/ });
+          await expect(source).toBeVisible();
+          await source.focus();
+          await page.keyboard.press('Enter');
+          const dialog = page.getByRole('dialog', { name: documents[0].name });
+          await expect(dialog.getByText('2 / 2')).toBeVisible();
+          const atSource = dialog.getByLabel(`Página 2 de ${documents[0].name}`, { exact: true });
+          await expect(atSource).toHaveAttribute('data-preview-loaded', 'true');
+          await expect(atSource).toBeInViewport({ ratio: .15 });
+          await page.keyboard.press('Escape');
+          await expect(dialog).toHaveCount(0);
+          await expect(source).toBeFocused();
+        }
+      }
       for (const document of documents) {
         await page.getByRole('button', { name: `Previsualizar ${document.name}`, exact: true }).click();
         const dialog = page.getByRole('dialog', { name: document.name });

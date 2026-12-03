@@ -937,6 +937,8 @@ export class ComparecienteAltaSessionService {
           : [propuesta];
         for (const alternative of alternatives) {
           const tempId = cargasSesion.has(alternative?.documento_id) ? alternative.documento_id : null;
+          const integratedDocumentId = tempId ? documentosDefinitivos.get(tempId) || null : null;
+          const sourcePage = alternative?.pagina;
           const detected = alternative?.valor === undefined ? null : String(alternative.valor);
           const confirmed = datosFormulario[campo] === undefined ? null : String(datosFormulario[campo]);
           const sourceState = propuesta?.estado === 'EN_CONFLICTO'
@@ -952,13 +954,16 @@ export class ComparecienteAltaSessionService {
                 : 'EDITADO_MANUALMENTE';
           await tx.comparecienteDatoFuente.create({
             data: {
+              organization_id: organizationId,
               compareciente_id: compareciente.id,
               campo,
               entidad_destino: esFisica ? 'PersonaFisica' : 'PersonaMoral',
               valor_detectado: detected,
               valor_confirmado: sourceState === 'EN_CONFLICTO' ? null : confirmed,
-              documento_id: tempId ? documentosDefinitivos.get(tempId) || null : null,
+              documento_id: integratedDocumentId,
               carga_temporal_id: tempId,
+              pagina: integratedDocumentId && Number.isSafeInteger(sourcePage) && sourcePage > 0 && sourcePage <= 2147483647 ? sourcePage : null,
+              fragmento_fuente: integratedDocumentId && typeof alternative?.fragmento === 'string' ? alternative.fragmento.slice(0, 4000) : null,
               proveedor_ia: borradorIA._ia_proveedor || 'OpenAI',
               modelo_ia: borradorIA._ia_modelo || null,
               confianza: alternative?.confianza || null,
@@ -974,6 +979,7 @@ export class ComparecienteAltaSessionService {
         if (propuesta?.estado === 'EN_CONFLICTO' && confirmedConflictValue && !matchesAlternative) {
           await tx.comparecienteDatoFuente.create({
             data: {
+              organization_id: organizationId,
               compareciente_id: compareciente.id,
               campo,
               entidad_destino: esFisica ? 'PersonaFisica' : 'PersonaMoral',
