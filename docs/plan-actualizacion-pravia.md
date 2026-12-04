@@ -9,6 +9,8 @@ Cortes posteriores de Fase 1: [PF-01 / PF-07, cotejo con originales](PRAVIA_FASE
 
 ## Arquitectura actual y decisiones transversales
 
+**Corte posterior, 4 de diciembre:** [validación de 15 originales, procedencias PF-05, lote PF-09 e integraciones especiales](PRAVIA_VALIDACION_ORIGINALES_20261204.md). La prueba de los seis archivos juntos ya pasó en Chrome y en la base local. Para PF-02 y PR-01/02, los informes de Fase 1 enlazados arriba sustituyen el diagnóstico histórico de esta matriz.
+
 - **Aplicación:** React/Vite/TypeScript en `frontend`; Express/TypeScript, Prisma y PostgreSQL en `backend`. Netlify sirve la web y enruta la API; Render ejecuta el backend. Las pruebas de esta fase no los modifican. El esquema y migraciones están bajo [Prisma](../backend/prisma/schema.prisma).
 - **Fuente única:** `Compareciente`, `Predio`, `Expediente` y `Cotizacion` son maestros u operaciones diferentes. Las relaciones de acto/inmueble/persona no deben crear fichas duplicadas. Finanzas usa el [servicio del expediente](../backend/src/services/expedienteFinance.service.ts), la [pestaña](../frontend/src/features/cases/components/tabs/FinanceTab.tsx) y accesos al módulo central conservando el identificador de operación. Cumplimiento debe reutilizar las mismas obligaciones, adjuntos y acuses desde ambas entradas.
 - **Documentos:** el [adaptador de almacenamiento](../backend/src/storage/storage.service.ts) distingue almacenamiento local de Supabase privado. `Documento` conserva bytes originales y checksum; los vínculos por módulo controlan vigencia y acceso. El [visor común](../frontend/src/components/documents/DocumentViewer.tsx) tiene PDF.js, paginación y zoom; la existencia de zoom no prueba la legibilidad de un original específico. Resolver referencias con el vínculo autorizado, no con una URL pública ni con una ruta de Storage expuesta.
@@ -48,7 +50,7 @@ La [política de fuentes](../backend/src/domain/propertyDocumentPolicy.ts) admit
 | PF-06 | Parcial. Se sugieren autoridad de INE y de pasaporte según país acreditado. Verificar etiqueta editable, sugerencia sin país bloqueada y tarjeta de residente antes de fijar regla. |
 | PF-07 | Parcial. Convención desde intervalo rotulado en INE ya implementada; conservar prueba visual/MRZ, conflicto y año de registro no confundido. |
 | PF-08 | Parcial. Categorías independientes e historial en maestro. Validar cupo en alta y maestro, confirmación y dos documentos del mismo tipo con nombres distintos. |
-| PF-09 | Brecha. El alta no demuestra clasificación automática correcta de los seis originales cargados en un lote. |
+| PF-09 | [Criterio del lote verificado el 4 de diciembre](PRAVIA_VALIDACION_ORIGINALES_20261204.md): seis originales cargados juntos con nombres neutros; seis categorías correctas en el alta local, conservadas en PostgreSQL. |
 | PF-10 | Parcial. Historial permite conservar originales; probar que reemplazar comprobante propone solo domicilio y no altera otros campos. |
 | PF-11 | Parcial. Los fallidos permanecen reintentables; falta acreditar reanudación persistente por documento y campo tras recargar, sin repetir consolidados. |
 | PF-12 | Brecha. Homologar ocupación libre, actividad y giro contra catálogos oficiales separados, conservar clave y vigencia. |
@@ -83,7 +85,7 @@ La [política de fuentes](../backend/src/domain/propertyDocumentPolicy.ts) admit
 | PR-07 | Parcial. Fuente de propuesta/indexación existente; comprobar ficha guardada, enlace a página, CP inexistente y sugerencia marcada. |
 | PR-08 | Parcial. Hay validador de literalidad y cotejo de unidad; faltan regresiones con escrituras extensas, proindiviso y varios segmentos reales. |
 | PR-09 | Parcial. PostgreSQL conserva folio de prueba, pero no demuestra lectura íntegra del CLG original en el mismo recorrido. |
-| PR-10 | Brecha. Etiqueta «Régimen» ambigua. Propuesta: «Régimen de propiedad», con ayuda; conservar el dato histórico. |
+| PR-10 | Verificado en la prueba de interfaz: «Régimen de propiedad» con explicación accesible; reabrir el registro conserva el valor histórico. No se modificó el esquema de Predios. |
 | PR-11 | Parcial. Cero exige evidencia de no comercial; probar que desconocido o lectura truncada permanece pendiente. |
 | PR-12 | Parcial. Valor de operación es manual y separado; conservarlo y no dejar que extracción/cotización lo sobreescriban. |
 | PR-13 | Brecha. Generar CLG y ambos avisos desde Predios y Expediente utilizando formato privado según jurisdicción del acto. |
