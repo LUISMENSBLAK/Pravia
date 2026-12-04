@@ -3,7 +3,8 @@ import type { Request } from 'express';
 import * as crypto from 'crypto';
 import { validateCurp, validateOptionalDate, validateRfc } from '../domain/mexicanIdentity';
 import { consolidateExtractedFields } from '../domain/documentExtraction';
-import { consolidatePartyDocuments, documentedPartyName, partyDocumentSources, proposePartyAddresses } from '../domain/partyDocumentPolicy';
+import { consolidatePartyDocuments, documentedPartyName, partyDocumentSources, resolvePartyAddresses } from '../domain/partyDocumentPolicy';
+import { generatedOriginNotice, independentPartyEvidence, isPraviaGeneratedPartyEvidence } from './partyDocumentIndependence';
 import { classifyPartyDocument, occupiedPartyDocumentError, partyDocumentCategory, partyDocumentSingleSlot } from '../domain/partyDocumentClassification';
 import { cotejarIneCurp } from '../domain/ineCurpCotejo';
 import { extraerMultiplesDocumentos, missingApplicableComparecienteFields, type DocumentoParaExtraccion } from './openaiDocument.service';
@@ -1355,17 +1356,22 @@ export class ComparecienteService {
         orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
       }),
       this.prisma.compareciente.findFirst({ where: { id: comparecienteId, organization_id: actorOrganizationId, archived_at: null },
-        select: { tipo_persona: true, personaFisica: { select: { curp: true } }, personaMoral: { select: { razon_social: true } } } }),
+        select: { tipo_persona: true, personaFisica: { select: { curp: true, nombre_completo_calculado: true } }, personaMoral: { select: { razon_social: true } } } }),
     ]);
     if (!compareciente) throw new Error('El compareciente no existe o ya no está disponible.');
     if (!links.length) throw new Error('Carga al menos un documento antes de extraer información.');
     const { downloadFile } = await import('./supabase.service');
     const readable: DocumentoParaExtraccion[] = [];
     const skipped: string[] = [];
+    const originAlerts: string[] = [];
     const sourceErrors: NonNullable<Awaited<ReturnType<typeof extraerMultiplesDocumentos>>['errores']> = [];
     for (const link of links) {
       try {
         assertDocumentarySourceScope(actorOrganizationId, link.documento.organization_id);
+        if (isPraviaGeneratedPartyEvidence(link.documento)) {
+          originAlerts.push(generatedOriginNotice(link.documento.nombre_original));
+          continue;
+        }
         const buffer = await downloadFile(link.documento.storage_key);
         verifyDocumentaryBytes(buffer, { sha256: link.documento.checksum_sha256, sizeBytes: link.documento.size_bytes });
         readable.push({ buffer, mimeType: link.documento.mime_type || 'application/octet-stream', tipoDocumento: partyDocumentCategory(link), documentoId: link.documento.id, nombreOriginal: link.documento.nombre_original });
@@ -1376,13 +1382,16 @@ export class ComparecienteService {
           error: error instanceof DocumentarySourceError ? error.message : 'No fue posible recuperar el original.' });
       }
     }
-    if (!readable.length) throw new Error(sourceErrors.some(item => item.code === 'DOCUMENT_INTEGRITY_MISMATCH')
+    const evidence = await independentPartyEvidence(this.prisma, actorOrganizationId, readable);
+    originAlerts.push(...evidence.ignored.map(document => generatedOriginNotice(document.nombreOriginal)));
+    if (!evidence.accepted.length && originAlerts.length && !sourceErrors.length) throw new Error('Los formatos generados por PRAVIA no son fuentes independientes. Adjunta el documento original.');
+    if (!evidence.accepted.length) throw new Error(sourceErrors.some(item => item.code === 'DOCUMENT_INTEGRITY_MISMATCH')
       ? 'Ningún original verificable: no se pudo confirmar la integridad de los documentos seleccionados.'
       : 'No fue posible leer los documentos disponibles.');
     try {
       const operationId = `compareciente-extraction:${actorOrganizationId}:${comparecienteId}:${requestKey}`;
       const correlationId = extractionCorrelationId(operationId);
-      const extraction = await extraerMultiplesDocumentos(readable, {
+      const extraction = await extraerMultiplesDocumentos(evidence.accepted, {
         actor: { userId: actor.id, organizationId: actor.organizationId, membershipId: actor.membershipId,
           role: actor.rol, permissions: actor.permissions, scope: actor.scope, sessionId: actor.sessionId },
         idempotencyKey: operationId, traceId: operationId, fullProfile: true,
@@ -1397,15 +1406,18 @@ export class ComparecienteService {
       // Folio is selected by the human in the existing identification field.
       if (ineIdentifiers.cic && ineIdentifiers.ocr) extraction.campos = (extraction.campos || []).filter((field) => field.campo !== 'folio_identificacion');
       const personType = compareciente.tipo_persona as 'FISICA' | 'MORAL';
-      const sources = partyDocumentSources(links.map(link => ({ documentoId: link.documento.id, nombreOriginal: link.documento.nombre_original, tipoDocumento: partyDocumentCategory(link) })), extraction.tipos_documentales);
+      const sources = partyDocumentSources(evidence.accepted, extraction.tipos_documentales);
       const cotejo = personType === 'FISICA' ? cotejarIneCurp(extraction.campos || [], { ine: extraction.documentos_ine,
         supporting: extraction.curp_cotejo_sources, confirmedCurp: compareciente.personaFisica?.curp })
         : { fields: extraction.campos || [], warnings: [] };
       const consolidated = consolidatePartyDocuments(cotejo.fields, sources, personType);
       {
         const eligibleAddresses = (extraction.domicilios_detectados || []).filter(address => !consolidated.excludedDocumentIds.includes(address.documento_id || ''));
-        const holder = personType === 'MORAL' ? consolidated.values.razon_social || compareciente.personaMoral?.razon_social : documentedPartyName(consolidated.values);
-        const address = consolidateExtractedFields(proposePartyAddresses(eligibleAddresses, sources, Boolean(consolidated.proposals.nombre_completo || consolidated.proposals.razon_social?.estado === 'EN_CONFLICTO'), Boolean(skipped.length || extraction.errores?.length), holder, personType));
+        const holder = personType === 'MORAL' ? consolidated.values.razon_social || compareciente.personaMoral?.razon_social
+          : compareciente.personaFisica?.nombre_completo_calculado || documentedPartyName(consolidated.values);
+        const resolution = resolvePartyAddresses(eligibleAddresses, sources, Boolean(consolidated.proposals.nombre_completo || consolidated.proposals.razon_social?.estado === 'EN_CONFLICTO'), Boolean(skipped.length || extraction.errores?.length), holder, personType);
+        const address = consolidateExtractedFields(resolution.fields);
+        consolidated.reviewWarnings.push(...originAlerts, ...resolution.observations);
         Object.assign(consolidated.values, address.values);
         Object.assign(consolidated.proposals, address.proposals);
       }

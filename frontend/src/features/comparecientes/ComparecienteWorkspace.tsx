@@ -314,7 +314,9 @@ export function ComparecienteWorkspace() {
         const document = byId.get(documento_id);
         if (result[campo] || estado !== 'CONFIRMADO' || !document || !draft[campo] ||
           typeof valor_confirmado !== 'string' || comparable(draft[campo]) !== comparable(valor_confirmado)) continue;
-        result[campo] = { fuente: document.name, documento_id, estado, pagina, confianza, fragmento: fragmento_fuente };
+        const fiscalSuggestion = campo.startsWith('dom_particular_') && typeof fragmento_fuente === 'string' &&
+          fragmento_fuente.startsWith('Sugerencia PRAVIA: domicilio fiscal de la CSF propuesto como particular;');
+        result[campo] = { fuente: fiscalSuggestion ? 'CSF (domicilio fiscal)' : document.name, documento_id, estado, pagina, confianza, fragmento: fragmento_fuente };
       }
     }
     for (const [field, source] of Object.entries(sources)) {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { consolidatePartyDocuments, partyDocumentSources, partySupplementalReaderKind, proposePartyAddresses, readBirthCertificateDate, readBirthCertificateName } from './partyDocumentPolicy';
+import { consolidatePartyDocuments, partyDocumentSources, partySupplementalReaderKind, proposePartyAddresses, readBirthCertificateDate, readBirthCertificateName, resolvePartyAddresses } from './partyDocumentPolicy';
 import type { ExtractionField } from './documentExtraction';
 import { mrzCheckDigit } from './machineReadableIdentity';
 
@@ -261,15 +261,29 @@ describe('Comparecientes: reglas documentales', () => {
   it('prioriza comprobante del titular, no mezcla domicilios y usa respaldo fiscal sólo sin CSF', () => {
     const base = { fuente: 'qa', calle: 'Agua', codigo_postal: '63000' };
     const list = [{ ...base, documento_id:'cd', tipo_sugerido:'COMPROBADO', titular_confirmado:false }, { ...base, calle:'Fiscal', documento_id:'csf', tipo_sugerido:'FISCAL', colonia:'Fiscal' }, { ...base, calle:'Declarada', documento_id:'general', tipo_sugerido:'DECLARADO' }, { ...base, calle:'INE parcial', documento_id:'ine', tipo_sugerido:'IDENTIFICACION' }];
-    const proposed = proposePartyAddresses(list, sources, false);
-    expect(proposed).toEqual(expect.arrayContaining([expect.objectContaining({ campo:'dom_particular_calle', valor:'Declarada' }),expect.objectContaining({ campo:'dom_fiscal_colonia', valor:'Fiscal' })]));
-    expect(proposed.some(field => field.campo === 'dom_particular_colonia')).toBe(false);
+    const proposed = resolvePartyAddresses(list, sources, false);
+    expect(proposed.fields).toEqual(expect.arrayContaining([
+      expect.objectContaining({ campo:'dom_particular_calle', valor:'Fiscal', fuente:'CSF (domicilio fiscal)', confianza:'LECTURA_DUDOSA', documento_id:'csf' }),
+      expect.objectContaining({ campo:'dom_fiscal_colonia', valor:'Fiscal', fuente:'02 CSF.pdf' }),
+    ]));
+    expect(proposed.observations).toEqual([expect.stringMatching(/Discrepancia.*CSF \(domicilio fiscal\).*02 CSF\.pdf.*Calle: Fiscal.*Anexo 3\.docx.*Calle: Declarada/)]);
     const noCsf = partyDocumentSources(documents.filter(doc => doc.documentoId !== 'csf'));
     const partial = [{ ...list[0], titular_confirmado: true, titular_literal:'PRUEBA MÓNICA' }, ...list.slice(2)];
     expect(proposePartyAddresses(partial, noCsf, false, false,'Monica Prueba')).toEqual(expect.arrayContaining([expect.objectContaining({ campo:'dom_fiscal_calle', valor:'Agua', fuente:expect.stringContaining('ausencia de CSF') })]));
     expect(proposePartyAddresses(partial, noCsf, false, false,'Persona Distinta').find(field => field.campo === 'dom_particular_calle')?.valor).toBe('Declarada');
     expect(proposePartyAddresses(partial, sources, false).some(field => field.campo.startsWith('dom_fiscal'))).toBe(false);
     expect(proposePartyAddresses(partial, noCsf, false, true).some(field => field.campo.startsWith('dom_fiscal'))).toBe(false);
+  });
+  it('toma una INE completa antes de CSF y advierte si Generales contradice el domicilio elegido', () => {
+    const inputs = [
+      { documento_id:'ine', fuente:'qa', tipo_sugerido:'PARTICULAR', calle:'Hidalgo', numero_exterior:'12', colonia:'Centro', codigo_postal:'63000', municipio:'Tepic', estado:'Nayarit' },
+      { documento_id:'csf', fuente:'qa', tipo_sugerido:'FISCAL', calle:'Reforma', numero_exterior:'31' },
+      { documento_id:'general', fuente:'qa', tipo_sugerido:'PARTICULAR', calle:'Allende', numero_exterior:'88' },
+    ];
+    const result = resolvePartyAddresses(inputs, sources, false);
+    expect(result.fields.find(field => field.campo === 'dom_particular_calle')).toMatchObject({ documento_id:'ine', valor:'Hidalgo' });
+    expect(result.observations).toEqual([expect.stringMatching(/Identificación INE\.jpg.*Hidalgo.*Anexo 3\.docx.*Allende/)]);
+    expect(resolvePartyAddresses([inputs[0], { ...inputs[2], calle:'C. Hidalgo', numero_exterior:'12' }], sources, false).observations).toEqual([]);
   });
   it('conserva componentes complementarios de la misma CSF sólo cuando el domicilio base coincide', () => {
     const core = { documento_id:'csf', tipo_sugerido:'FISCAL', fuente:'Prueba', calle:'Héroes', numero_exterior:'12', codigo_postal:'63000' };

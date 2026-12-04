@@ -100,7 +100,8 @@ const accepted = (field: ExtractionField) => !isAbsentDocumentValue(field.valor)
 const fieldAliases: Record<string, string> = { correo_electronico: 'correo', email: 'correo', celular: 'telefono' };
 
 export function consolidatePartyDocuments(fields: ExtractionField[], sources: Sources, personType: 'FISICA' | 'MORAL' = 'FISICA', preferredIdentityId?: string) {
-  let input = fields.filter(accepted).filter(({ campo }) => !['pep_estado', 'aliases'].includes(campo)).map(field => ({ ...field, campo: fieldAliases[field.campo] || field.campo, fuente: sources.get(field.documento_id || '')?.name || field.fuente }));
+  let input = fields.filter(accepted).filter(({ campo }) => !['pep_estado', 'aliases'].includes(campo) &&
+    !/^dom(?:icilio)?_(?:particular|fiscal|social)(?:_|$)/.test(campo)).map(field => ({ ...field, campo: fieldAliases[field.campo] || field.campo, fuente: sources.get(field.documento_id || '')?.name || field.fuente }));
   const byId = (field: ExtractionField) => sources.get(field.documento_id || '')?.kind;
   const excludedDocumentIds: string[] = [];
   const reviewWarnings: string[] = [];
@@ -332,18 +333,23 @@ export function consolidatePartyDocuments(fields: ExtractionField[], sources: So
 type Address = { documento_id?: string; tipo_sugerido: string; fuente: string; titular_confirmado?: boolean; titular_literal?: string; calle?: string; numero_exterior?: string; numero_interior?: string; colonia?: string; codigo_postal?: string; municipio?: string; ciudad?: string; localidad?: string; estado?: string; pais?: string; pagina?: number; fragmento?: string; confianza?: ExtractionField['confianza'] };
 const addressFields = { calle: 'calle', numero_exterior: 'exterior', numero_interior: 'interior', colonia: 'colonia', codigo_postal: 'codigo_postal', municipio: 'municipio', localidad: 'localidad', estado: 'estado', pais: 'pais' } as const;
 export const documentedPartyName = (values: Record<string, string>) => nameKeys.map(key => values[key]).filter(Boolean).join(' ');
-export function proposePartyAddresses(addresses: Address[], sources: Sources, preventMerge: boolean, fiscalFileUnavailable = false, holderName = '', personType: 'FISICA' | 'MORAL' = 'FISICA'): ExtractionField[] {
-  if (preventMerge) return [];
+export const CSF_RESIDENTIAL_SOURCE = 'CSF (domicilio fiscal)';
+const csfResidentialNote = 'Sugerencia PRAVIA: domicilio fiscal de la CSF propuesto como particular; confirma que corresponda.';
+
+export function resolvePartyAddresses(addresses: Address[], sources: Sources, preventMerge: boolean, fiscalFileUnavailable = false, holderName = '', personType: 'FISICA' | 'MORAL' = 'FISICA'): { fields: ExtractionField[]; observations: string[] } {
+  if (preventMerge) return { fields: [], observations: [] };
   const eligible = addresses.flatMap(address => {
     const source = sources.get(address.documento_id || '');
-    if (!source || address.confianza === 'LECTURA_DEFICIENTE' || !address.calle) return [];
+    if (!source || address.confianza === 'LECTURA_DEFICIENTE' || isAbsentDocumentValue(address.calle)) return [];
     return [{ ...address, localidad: address.localidad || address.ciudad, kind: source.kind, fuente: source.name, explicitAddress: source.explicitAddress }];
   });
   const nameParts = (value: string) => normalizeDocumentText(value).split(' ').filter(Boolean).sort().join(' ');
   const documentedHolder = nameParts(holderName);
   const firstUnambiguous = (items: typeof eligible) => new Set(items.map(item => Object.keys(addressFields).map(key => compareName(item[key as keyof typeof addressFields] || '')).join('|'))).size === 1 ? items[0] : undefined;
+  const noKnownHolderMismatch = (item: (typeof eligible)[number]) =>
+    !documentedHolder || !item.titular_literal || nameParts(item.titular_literal) === documentedHolder;
   const fiscalAddresses = eligible.filter(item => item.kind === 'CSF' && item.tipo_sugerido === 'FISCAL'
-    && (personType === 'FISICA' || !documentedHolder || !item.titular_literal || nameParts(item.titular_literal) === documentedHolder));
+    && noKnownHolderMismatch(item));
   type AddressKey = keyof typeof addressFields;
   const keys = Object.keys(addressFields) as AddressKey[];
   const fiscalEvidence = new Map<AddressKey, (typeof eligible)[number]>();
@@ -373,17 +379,47 @@ export function proposePartyAddresses(addresses: Address[], sources: Sources, pr
       fragmento: [item.fragmento, 'Comprobante clasificado expresamente como domicilio; titular no corroborado. Confirma su relación con el compareciente.'].filter(Boolean).join(' · ') }));
   const confirmedProofs = proofs.filter(ownerMatches);
   const classifiedAndConfirmed = confirmedProofs.filter(item => item.explicitAddress);
+  const generals = eligible.filter(item => item.kind === 'GENERAL' && item.tipo_sugerido !== 'FISCAL');
+  const completeIne = eligible.filter(item => item.kind === 'INE' && item.tipo_sugerido !== 'FISCAL' && noKnownHolderMismatch(item) &&
+    (['numero_exterior', 'colonia', 'municipio', 'estado'] as const).every(key => !isAbsentDocumentValue(item[key])) &&
+    /^\d{5}$/.test(item.codigo_postal?.trim() || ''));
   const groups = personType === 'MORAL'
     ? [classifiedAndConfirmed, confirmedProofs, explicitAddresses, !fiscalFileUnavailable && fiscal && ![...sources.values()].some(item => item.kind === 'ADDRESS') ? [fiscal] : []]
-    : [classifiedAndConfirmed, confirmedProofs, explicitAddresses, eligible.filter(item => item.kind === 'INE' && item.numero_exterior && item.colonia && item.codigo_postal && item.municipio && item.estado), eligible.filter(item => item.kind === 'GENERAL'), fiscal ? [fiscal] : []];
+    : [classifiedAndConfirmed, confirmedProofs, explicitAddresses, completeIne, fiscal ? [fiscal] : fiscalAddresses, generals];
   const residential = firstUnambiguous(groups.find(group => group.length) || []);
+  const observations = new Set<string>();
+  const present = (value: string | undefined) => !isAbsentDocumentValue(value);
+  const compareAddressPart = (value: string) => normalizeDocumentText(value).replace(/^(?:CALLE|C) /, '').replace(/^NAY$/, 'NAYARIT');
+  const summarize = (candidate: NonNullable<typeof residential>) => {
+    const names: Record<AddressKey, string> = { calle: 'Calle', numero_exterior: 'Exterior', numero_interior: 'Interior', colonia: 'Colonia',
+      codigo_postal: 'CP', municipio: 'Municipio', localidad: 'Localidad', estado: 'Estado', pais: 'País' };
+    return keys.filter(key => present(candidate[key])).map(key => `${names[key]}: ${candidate[key]}`).join(', ');
+  };
+  if (personType === 'FISICA' && residential) {
+    for (const general of generals) {
+      if (general === residential || !keys.some(key => present(general[key]) && present(residential[key]) &&
+        compareAddressPart(general[key]!) !== compareAddressPart(residential[key]!))) continue;
+      const source = residential === fiscal ? `${CSF_RESIDENTIAL_SOURCE} · ${residential.fuente}` : residential.fuente;
+      observations.add(`Discrepancia de domicilio particular. Propuesto de ${source}: ${summarize(residential)}. En Generales / Anexo 3 (${general.fuente}): ${summarize(general)}. Confirma cuál corresponde antes de guardar.`);
+    }
+  }
   const fiscalFallback = !fiscalFileUnavailable && ![...sources.values()].some(item => item.kind === 'CSF') && !fiscal;
-  return ([[personType === 'MORAL' ? 'social' : 'particular', residential], ['fiscal', fiscal || (personType === 'FISICA' && fiscalFallback ? residential : undefined)]] as const).flatMap(([type, address]) => address ? Object.entries(addressFields).flatMap(([key, suffix]) => {
+  const fields: ExtractionField[] = ([[personType === 'MORAL' ? 'social' : 'particular', residential], ['fiscal', fiscal || (personType === 'FISICA' && fiscalFallback ? residential : undefined)]] as const).flatMap(([type, address]) => address ? Object.entries(addressFields).flatMap(([key, suffix]) => {
     const valor = address[key as AddressKey];
     if (!valor || isAbsentDocumentValue(valor)) return [];
     const copied = type === 'fiscal' && !fiscal;
     const evidence = (address === fiscal ? fiscalEvidence.get(key as AddressKey) : undefined) || address;
     const socialFromFiscal = type === 'social' && address === fiscal;
-    return [{ campo: `dom_${type}_${suffix}`, valor, documento_id: evidence.documento_id, fuente: copied ? `${evidence.fuente} · domicilio particular propuesto por ausencia de CSF` : evidence.fuente, confianza: socialFromFiscal ? 'LECTURA_DUDOSA' : evidence.confianza || 'LECTURA_DUDOSA', pagina: evidence.pagina, fragmento: socialFromFiscal ? [evidence.fragmento, 'Sin comprobante separado; confirma que el domicilio fiscal también sea el social.'].filter(Boolean).join(' · ') : evidence.fragmento }];
+    const particularFromFiscal = type === 'particular' && address === fiscal;
+    return [{ campo: `dom_${type}_${suffix}`, valor, documento_id: evidence.documento_id,
+      fuente: particularFromFiscal ? CSF_RESIDENTIAL_SOURCE : copied ? `${evidence.fuente} · domicilio particular propuesto por ausencia de CSF` : evidence.fuente,
+      confianza: socialFromFiscal || particularFromFiscal ? 'LECTURA_DUDOSA' : evidence.confianza || 'LECTURA_DUDOSA', pagina: evidence.pagina,
+      fragmento: particularFromFiscal ? [csfResidentialNote, evidence.fragmento].filter(Boolean).join(' · ')
+        : socialFromFiscal ? [evidence.fragmento, 'Sin comprobante separado; confirma que el domicilio fiscal también sea el social.'].filter(Boolean).join(' · ') : evidence.fragmento }];
   }) : []);
+  return { fields, observations: [...observations] };
+}
+
+export function proposePartyAddresses(...args: Parameters<typeof resolvePartyAddresses>) {
+  return resolvePartyAddresses(...args).fields;
 }

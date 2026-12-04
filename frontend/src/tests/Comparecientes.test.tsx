@@ -251,6 +251,26 @@ describe('Comparecientes client workspace',()=>{
     expect(screen.queryByRole('button', { name: /Abrir fuente de Correo electrónico/ })).not.toBeInTheDocument();
     expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/visualizar'))).toBe(false);
   });
+
+  it('identifica una propuesta residencial de CSF y muestra ambos domicilios sin guardar automáticamente', async () => {
+    mockApi();
+    const mock = fetch;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo|URL, init?: RequestInit) => {
+      if (String(input).endsWith('/extraer-ia') && init?.method === 'POST') return json({ success:true, data:{
+        values:{ dom_particular_localidad:'Tepic' }, proposals:{ dom_particular_localidad:{ valor:'Tepic', fuente:'CSF (domicilio fiscal)',
+          fragmento:'Sugerencia PRAVIA: domicilio fiscal de la CSF propuesto como particular; confirma que corresponda.',
+          confianza:'LECTURA_DUDOSA', estado:'PENDIENTE_CONFIRMACION' } },
+        alertas:['Discrepancia de domicilio particular. CSF: Reforma 12. Anexo 3: Allende 99.'], faltantes:[],
+      } });
+      return mock(input, init);
+    }));
+    const user = userEvent.setup();
+    renderPath('/comparecientes/party-1');
+    await user.click(await screen.findByRole('button', { name:'Extraer información con IA' }));
+    expect(await screen.findByText(/Fuente: CSF \(domicilio fiscal\).*Sugerido/)).toBeVisible();
+    expect(screen.getByText(/Discrepancia.*Reforma 12.*Allende 99/)).toBeVisible();
+    expect(vi.mocked(fetch).mock.calls.some(([url,init]) => String(url).endsWith('/party-1') && init?.method === 'PATCH')).toBe(false);
+  });
   it('muestra la autoridad sugerida con su fuente y permite corregirla sin escribir en la ficha', async () => {
     mockApi();
     const fetchDefault = vi.mocked(fetch).getMockImplementation()!;

@@ -16,7 +16,8 @@ import { PDFParse } from 'pdf-parse';
 import { parsePropertyPdfPages, PROPERTY_PDF_ANALYSIS_MAX_PAGES } from '../domain/propertyPdfPages';
 import { locateLiteralPropertyDescription, propertyDocumentKind, propertyIdentityMismatch, propertyScopePages, propertyTargetFrom, propertyDocumentRules, propertyDecimalComparison, propertyNumericLiteralMatches, isUnitSurfaceEvidence, isDocumentedCommercialZero, type PropertySurfaceScope, type PropertyTarget } from '../domain/propertyDocumentPolicy';
 import { partySource, partySupplementalReaderKind, readBirthCertificateDate, readBirthCertificateName, normalizeDocumentText } from '../domain/partyDocumentPolicy';
-import { readPartyGeneralForm } from '../domain/partyGeneralForm';
+import { readPartyGeneralAddresses, readPartyGeneralForm } from '../domain/partyGeneralForm';
+import { readCfeReceiptImage } from './cfeReceiptOcr.service';
 import { corroborateIneValidity, mrzCheckDigit, type IneValidityFront, type IneValidityReverse } from '../domain/machineReadableIdentity';
 import { readLatestPredialFiscalValue } from '../domain/predialFiscalPeriod';
 import { documentFocusImages } from './documentFocusImages';
@@ -1310,6 +1311,8 @@ export async function extraerMultiplesDocumentos(
   }
   const localResults: DocumentExtractionResult[] = [];
   const generalFormDocs = new Set<string>();
+  const generalAddressDocs = new Set<string>();
+  const cfeDocs = new Set<string>();
   const passportNames: Array<{ documentId: string; given: string; family: string; issuer: string; page: number }> = [];
   const ineFronts: IneValidityFront[] = [];
   const ineReverses: IneValidityReverse[] = [];
@@ -1336,14 +1339,32 @@ export async function extraerMultiplesDocumentos(
     const pdf = mimeType === 'application/pdf';
     const declaredKind = document.tipoDocumento.toUpperCase();
     const kind = economicContext.fullProfile ? partySupplementalReaderKind(declaredKind, document.nombreOriginal) : declaredKind;
+    if (economicContext.fullProfile && !economicContext.purpose && image &&
+        (partySource(declaredKind) === 'ADDRESS' || partySource(document.nombreOriginal) === 'ADDRESS')) {
+      const receipt = await readCfeReceiptImage(document.buffer, mimeType).catch(() => undefined);
+      if (receipt) {
+        cfeDocs.add(document.documentoId);
+        localResults.push({ proveedor: 'LOCAL_OCR', modelo: 'CFE_RECIPIENT_V1', campos: [],
+          tipos_documentales: [{ documento_id: document.documentoId, tipo_documental: 'COMPROBANTE DE DOMICILIO' }],
+          domicilios_detectados: [{ ...receipt, tipo_sugerido: 'COMPROBADO', titular_confirmado: Boolean(receipt.titular_literal),
+            documento_id: document.documentoId, fuente: document.nombreOriginal, pagina: 1 }],
+          alertas: ['Comprobante CFE leído localmente. Revisa el domicilio y que corresponda al titular.'],
+          resumen_ejecutivo: 'Domicilio leído del bloque del abonado, sin inferir campos ausentes.', usos: [] });
+        if (!localOnly) remoteDocuments.push(document);
+        continue;
+      }
+    }
     if (economicContext.fullProfile && !economicContext.purpose && mimeType.includes('wordprocessingml')) {
       const text = await extractDocxText(document.buffer).catch(() => '');
       const fields = readPartyGeneralForm(text);
       if (fields.length) {
         generalFormDocs.add(document.documentoId);
+        const addresses = readPartyGeneralAddresses(text);
+        if (addresses.length) generalAddressDocs.add(document.documentoId);
         localResults.push({ proveedor: 'LOCAL_DETERMINISTIC', modelo: 'PARTY_GENERAL_FORM_V1', tipo_persona_detectado: 'FISICA',
           campos: fields.map(field => ({ ...field, confianza: 'LECTURA_CLARA', documento_id: document.documentoId, fuente: document.nombreOriginal })),
           tipos_documentales: [{ documento_id: document.documentoId, tipo_documental: 'GENERALES' }],
+          domicilios_detectados: addresses.map(address => ({ ...address, tipo_sugerido: 'DECLARADO', documento_id: document.documentoId, fuente: document.nombreOriginal })),
           alertas: ['Se leyeron los campos rotulados de un Anexo 3. Las referencias a otro archivo y el contenido no corroborado no completan campos por esta vía.'],
           resumen_ejecutivo: 'Campos rotulados del Anexo 3 listos para revisión.', usos: [] });
         if (!localOnly) remoteDocuments.push(document);
@@ -1522,6 +1543,12 @@ export async function extraerMultiplesDocumentos(
         // remaining fields, but cannot turn a phone reference into a number.
         const boundLabels = new Set(['nombre', 'apellido_paterno', 'apellido_materno', 'estado_civil', 'correo', 'correo_electronico', 'email', 'telefono', 'celular']);
         read.campos = read.campos.filter(field => !field.documento_id || !generalFormDocs.has(field.documento_id) || !boundLabels.has(field.campo));
+      }
+      if (cfeDocs.size || generalAddressDocs.size) {
+        // The layout-specific local read is bounded to the subscriber block.
+        // Don't merge a second rendition with the issuer address or footer.
+        read.domicilios_detectados = read.domicilios_detectados?.filter(address => !address.documento_id ||
+          (!cfeDocs.has(address.documento_id) && !generalAddressDocs.has(address.documento_id)));
       }
       results.push(read);
     } catch (error) { batchFailures.push({ error, documents: batch }); }

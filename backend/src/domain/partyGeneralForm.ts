@@ -60,3 +60,45 @@ export function readPartyGeneralForm(text: string): Field[] {
   add('curp', general, /^(?:CURP|CLAVE UNICA DE REGISTRO DE POBLACION)$/u, value => hasValidIdentifierStructure('curp', value) ? value : undefined);
   return output;
 }
+
+const addressLabels = {
+  calle: /^(?:NOMBRE DE LA )?CALLE(?: O AVENIDA)?$/u,
+  numero_exterior: /^NUMERO EXTERIOR$/u,
+  numero_interior: /^NUMERO INTERIOR$/u,
+  colonia: /^COLONIA(?: O URBANIZACION)?$/u,
+  localidad: /^(?:LOCALIDAD|CIUDAD O POBLACION)$/u,
+  municipio: /^(?:MUNICIPIO|MUNICIPIO O ALCALDIA)$/u,
+  estado: /^(?:ESTADO|ENTIDAD FEDERATIVA)$/u,
+  codigo_postal: /^(?:CP|CODIGO POSTAL)$/u,
+  pais: /^PAIS$/u,
+} as const;
+
+/** Call only when readPartyGeneralForm has recognized the holder/form. */
+export function readPartyGeneralAddresses(text: string) {
+  const rows = text.split(/\r?\n/u).map(row => row.trim()).filter(Boolean).slice(0, 100);
+  const addresses: Array<Partial<Record<keyof typeof addressLabels, string>> & { fragmento: string }> = [];
+  const start = rows.findIndex(row => /^DATOS GENERALES\s*(?:\([^)]*\))?\s*:?$/u.test(normalized(row)));
+  if (start < 0) return addresses;
+  const end = rows.findIndex((row, i) => i > start && /^(?:IDENTIFICACION(?: OFICIAL)?\s*(?:\([^)]*\))?\s*:?$|DATOS (?:DEL|DE LA) (?:REPRESENTANTE|APODERAD[OA]|CONYUGE|BENEFICIARI[OA])\b)/u.test(normalized(row)));
+  for (let index = start + 1; index < (end < 0 ? rows.length : end); index++) {
+    const row = rows[index];
+    if (!/^DOMICILIO PARTICULAR(?: EN (?:SU LUGAR DE RESIDENCIA|MEXICO))?\s*(?:\([^)]*\))?\s*:?$/u.test(normalized(row))) continue;
+    const data: Partial<Record<keyof typeof addressLabels, string>> = {};
+    const literals: string[] = [];
+    for (const line of rows.slice(index + 1, Math.min(end < 0 ? rows.length : end, index + 16))) {
+      const split = line.indexOf(':');
+      if (split <= 0) break;
+      const label = normalized(line.slice(0, split).replace(/\s*\([^()]*\)\s*$/u, ''));
+      if (/^(?:DOMICILIO|CORREO|CLAVE|NOMBRE DE LA IDENTIFICACION|NUMERO\(S\) DE TELEFONO|TELEFONO)/u.test(label)) break;
+      const campo = (Object.keys(addressLabels) as Array<keyof typeof addressLabels>).find(field => addressLabels[field].test(label));
+      const value = line.slice(split + 1).trim();
+      if (campo && value.length <= 160 && !empty(value) && (campo !== 'codigo_postal' || /^\d{5}$/u.test(value))) {
+        if (data[campo] && normalized(data[campo]) !== normalized(value)) { delete data.calle; break; }
+        data[campo] = value;
+        literals.push(line);
+      }
+    }
+    if (data.calle && (data.numero_exterior || data.codigo_postal || data.localidad)) addresses.push({ ...data, fragmento: literals.join(' · ') });
+  }
+  return addresses;
+}

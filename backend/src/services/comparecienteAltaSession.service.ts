@@ -13,7 +13,8 @@ import {
 } from './openaiDocument.service';
 import { validateCurp, validateOptionalDate, validateRfc } from '../domain/mexicanIdentity';
 import { consolidateExtractedFields } from '../domain/documentExtraction';
-import { consolidatePartyDocuments, documentedPartyName, partyDocumentSources, proposePartyAddresses } from '../domain/partyDocumentPolicy';
+import { consolidatePartyDocuments, documentedPartyName, partyDocumentSources, resolvePartyAddresses } from '../domain/partyDocumentPolicy';
+import { generatedOriginNotice, independentPartyEvidence } from './partyDocumentIndependence';
 import { classifyPartyDocument } from '../domain/partyDocumentClassification';
 import { cotejarIneCurp } from '../domain/ineCurpCotejo';
 import { requireActorContext } from '../auth/actorContext';
@@ -336,7 +337,7 @@ export class ComparecienteAltaSessionService {
     });
 
     // ── 1. DESCARGAR Y VALIDAR TODOS LOS ARCHIVOS REALES ──────────────────────
-    const documentosParaIA: DocumentoParaExtraccion[] = [];
+    const recuperados: DocumentoParaExtraccion[] = [];
     const erroresCarga: any[] = [];
 
     for (const carga of cargasTemporales) {
@@ -353,7 +354,7 @@ export class ComparecienteAltaSessionService {
 
         verifyDocumentaryBytes(buffer, { sha256: carga.sha256, sizeBytes: carga.tamano_bytes });
 
-        documentosParaIA.push({
+        recuperados.push({
           buffer,
           mimeType: carga.mime_type || 'application/pdf',
           tipoDocumento: carga.tipo_documento || 'OTRO',
@@ -371,9 +372,12 @@ export class ComparecienteAltaSessionService {
       }
     }
 
+    const evidence = await independentPartyEvidence(prisma, actor.organizationId, recuperados);
+    const documentosParaIA = evidence.accepted;
+    const originAlerts = evidence.ignored.map(document => generatedOriginNotice(document.nombreOriginal));
     if (documentosParaIA.length === 0) {
       await prisma.comparecienteAltaSession.update({ where: { id: sessionId }, data: { estatus: 'FALLIDO' } });
-      throw new Error(
+      throw new Error(originAlerts.length ? 'Los formatos generados por PRAVIA no son fuentes independientes. Adjunta el documento original.' :
         'No fue posible ejecutar la extracción documental con IA. ' +
         'Ningún documento pudo descargarse correctamente. Los campos permanecen sin cambios.'
       );
@@ -394,7 +398,7 @@ export class ComparecienteAltaSessionService {
 
     // ── 3. CONSOLIDAR CAMPOS CON TRAZABILIDAD ─────────────────────────────────
     const personType = (selectedType || sesion.tipo_persona || resultadoIA.tipo_persona_detectado || 'FISICA') as 'FISICA' | 'MORAL';
-    const sources = partyDocumentSources(cargasTemporales.map(carga => ({ documentoId: carga.id, nombreOriginal: carga.nombre_original, tipoDocumento: carga.tipo_documento || undefined })), resultadoIA.tipos_documentales);
+    const sources = partyDocumentSources(documentosParaIA, resultadoIA.tipos_documentales);
     const campos = resultadoIA.identificadores_ine?.cic && resultadoIA.identificadores_ine?.ocr ? resultadoIA.campos.filter(field => field.campo !== 'folio_identificacion') : resultadoIA.campos;
     const draftCurp = (sesion.borrador_json as { curp?: unknown } | null)?.curp;
     const cotejo = personType === 'FISICA' ? cotejarIneCurp(campos, { ine: resultadoIA.documentos_ine,
@@ -405,7 +409,9 @@ export class ComparecienteAltaSessionService {
     {
       const eligibleAddresses = (resultadoIA.domicilios_detectados || []).filter(address => !consolidacion.excludedDocumentIds.includes(address.documento_id || ''));
       const holder = personType === 'MORAL' ? consolidacion.values.razon_social : documentedPartyName(consolidacion.values);
-      const address = consolidateExtractedFields(proposePartyAddresses(eligibleAddresses, sources, Boolean(consolidacion.proposals.nombre_completo || consolidacion.proposals.razon_social?.estado === 'EN_CONFLICTO'), Boolean(erroresExtraccion.length), holder, personType));
+      const resolution = resolvePartyAddresses(eligibleAddresses, sources, Boolean(consolidacion.proposals.nombre_completo || consolidacion.proposals.razon_social?.estado === 'EN_CONFLICTO'), Boolean(erroresExtraccion.length), holder, personType);
+      const address = consolidateExtractedFields(resolution.fields);
+      consolidacion.reviewWarnings.push(...originAlerts, ...resolution.observations);
       Object.assign(consolidacion.values, address.values);
       Object.assign(consolidacion.proposals, address.proposals);
     }

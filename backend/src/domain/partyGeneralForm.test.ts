@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { readPartyGeneralForm } from './partyGeneralForm';
+import { readPartyGeneralAddresses, readPartyGeneralForm } from './partyGeneralForm';
 
 const form = (...rows: string[]) => [
   'ANEXO 3: FORMATO INDIVIDUAL SINTÉTICO',
@@ -11,6 +11,16 @@ const form = (...rows: string[]) => [
 ].join('\n');
 
 describe('Generales del titular en Anexo 3', () => {
+  it('conserva cada domicilio particular rotulado por separado y excluye el fiscal o el representante', () => {
+    const text = form('Domicilio particular en su lugar de residencia (Current address)', 'Nombre de la calle o avenida (Street): Reforma',
+      'Número exterior: 12', 'Código postal: 63001', 'Correo electrónico: qa@example.test',
+      'Domicilio particular en México', 'Nombre de la calle: Allende', 'Ciudad o población: Tepic',
+      'Domicilio fiscal', 'Calle: Hidalgo', 'Número exterior: 37');
+    expect(readPartyGeneralAddresses(text)).toEqual([
+      expect.objectContaining({ calle:'Reforma', numero_exterior:'12', codigo_postal:'63001' }),
+      expect.objectContaining({ calle:'Allende', localidad:'Tepic' }),
+    ]);
+  });
   it('lee campos rotulados de un formulario bilingüe y conserva sus fragmentos', () => {
     const data = readPartyGeneralForm(form(
       'Estado Civil (Marital Status): SOLTERA', 'Correo electrónico (Email address): contacto@example.test',

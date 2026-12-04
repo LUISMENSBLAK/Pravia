@@ -54,7 +54,7 @@ const fixture = vi.hoisted(() => {
     comparecienteDomicilio: { create: vi.fn() },
     comparecienteIdentificacion: { create: vi.fn() },
     cargaTemporalDocumento: { findMany: vi.fn().mockResolvedValue([]), update: vi.fn() },
-    documento: { create: vi.fn() },
+    documento: { create: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
     comparecienteDocumento: { create: vi.fn() },
     comparecienteDatoFuente: { create: vi.fn() },
     auditLog: { create: vi.fn().mockResolvedValue({}) },

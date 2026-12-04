@@ -35,4 +35,30 @@ describe('Compareciente: persistencia tras extracción pagada', () => {
     await expect(service.extraerDocumentosExistentesConIA('party', actor, 'request')).rejects.toThrow('unexpected');
     expect(mocks.extract).toHaveBeenCalledTimes(1); expect(db.$transaction).toHaveBeenCalledTimes(1);
   });
+
+  it('excluye un formato generado, propone la CSF y emite una observación con las dos fuentes externas', async () => {
+    const { db, tx, service } = setup();
+    const doc = (id: string, name: string, marker?: { exp006: { via: string } }) => ({
+      categoria:'OTRO', documento: { id, organization_id:'org', storage_key:`local/${id}`, mime_type:'image/png',
+        nombre_original:name, tipo:marker ? 'EXP006_PLANTILLA_FORMATO' : 'OTROS', datos_extraidos:marker },
+    });
+    db.comparecienteDocumento.findMany.mockResolvedValueOnce([
+      doc('generated', 'Generales generados por PRAVIA.docx', { exp006:{ via:'IA' } }),
+      doc('csf', 'CSF externa.pdf'), doc('general', 'Anexo 3 aportado.docx'),
+    ]);
+    mocks.extract.mockResolvedValueOnce({ proveedor:'QA', modelo:'synthetic', campos: [], alertas: [], domicilios_detectados: [
+      { documento_id:'csf', tipo_sugerido:'FISCAL', calle:'Reforma', numero_exterior:'12', pagina:2, fragmento:'Reforma 12' },
+      { documento_id:'general', tipo_sugerido:'DECLARADO', calle:'Allende', numero_exterior:'99', pagina:1 },
+    ] });
+    const result = await service.extraerDocumentosExistentesConIA('party', actor, 'pf05');
+    expect(mocks.download).not.toHaveBeenCalledWith('local/generated');
+    expect(result.proposals.dom_particular_calle).toMatchObject({ documento_id:'csf', fuente:'CSF (domicilio fiscal)', confianza:'LECTURA_DUDOSA', estado:'PENDIENTE_CONFIRMACION' });
+    expect(result.alertas).toEqual(expect.arrayContaining([
+      expect.stringMatching(/Generales generados por PRAVIA.*no se usó/),
+      expect.stringMatching(/CSF externa\.pdf.*Reforma.*Anexo 3 aportado\.docx.*Allende/),
+    ]));
+    expect(tx.comparecienteDatoFuente.create).toHaveBeenCalledWith({ data:expect.objectContaining({
+      campo:'dom_particular_calle', documento_id:'csf', pagina:2, fragmento_fuente:expect.stringContaining('CSF propuesto como particular'),
+    }) });
+  });
 });

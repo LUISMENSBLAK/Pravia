@@ -23,7 +23,9 @@ function FieldSource({ source, label, onOpenSource }: { source?: FieldEvidence; 
   const convention = source.fragmento?.match(/Convención PRAVIA: (.+)$/)?.[1];
   const issuerRule = source.fragmento?.startsWith('Regla PRAVIA de autoridad:');
   const literal = source.valor?.trim().toLocaleUpperCase('es-MX');
-  const origin = source.estado === 'CONFIRMADO' ? 'Validado'
+  const fiscalSuggestion = source.fuente === 'CSF (domicilio fiscal)';
+  const origin = source.estado === 'CONFIRMADO' ? (fiscalSuggestion ? 'Validado · origen sugerido' : 'Validado')
+    : fiscalSuggestion ? 'Sugerido'
     : !convention && !issuerRule && source.confianza === 'LECTURA_CLARA' && literal && source.fragmento?.toLocaleUpperCase('es-MX').includes(literal)
       ? 'Extraído' : 'Sugerido';
   const preview = source.preview;
