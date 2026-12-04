@@ -10,4 +10,6 @@ La prueba de Chrome `party-general-form-local.spec.ts` (caso `retry`) simula un 
 
 Regresión PF-09: al correr pruebas en paralelo, un acta escaneada agotó el presupuesto de OCR y quedó en «Otros». Se cambió el primer modo del OCR de PDF a lectura por disposición de página; la lectura dispersa sigue como alternativa y los límites no se ampliaron. En Chrome, con los seis originales renombrados y enviados juntos, quedaron los seis en su categoría, y también volvió a pasar el recorrido de reintento.
 
+Preflight de Render para el lote acumulado: se añadieron `20261202010000_predio_drafts` y `20261204010000_party_draft_classification` a la lista cerrada de arranque. La prueba parte del corte de migraciones anterior, comprueba los avances parciales permitidos y sigue rechazando reordenamientos, cambios de checksum y migraciones ajenas. PF-11 no añade una tercera migración.
+
 Alcance: reintento de las fuentes pendientes en el alta. No significa que una lectura correcta vaya a encontrar campos que los originales no contienen. La recuperación de las propuestas en la misma pestaña no implica autosalvado de cualquier edición manual posterior a la última extracción. Los cotejos externos y muestras societarias descritos en el [informe previo](PRAVIA_REVALIDACION_PREDEPLOY_20261204.md) se mantienen como pruebas de aceptación separadas.
