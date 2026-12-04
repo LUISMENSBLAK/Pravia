@@ -8,7 +8,8 @@ import { Prisma, PrismaClient } from '@prisma/client';
 import { AiGateway, type AiProviderAdapter } from '../src/platform/aiGateway.service';
 import { OpenAiResponsesGatewayAdapter } from '../src/platform/openaiResponsesGateway.adapter';
 import { extraerMultiplesDocumentos, extraerPredioDesdeDocumento, type DocumentoParaExtraccion } from '../src/services/openaiDocument.service';
-import { partyDocumentSources, consolidatePartyDocuments, proposePartyAddresses, documentedPartyName } from '../src/domain/partyDocumentPolicy';
+import { partyDocumentSources, consolidatePartyDocuments, resolvePartyAddresses, documentedPartyName } from '../src/domain/partyDocumentPolicy';
+import { cotejarIneCurp } from '../src/domain/ineCurpCotejo';
 import { consolidateExtractedFields } from '../src/domain/documentExtraction';
 import { propertyTargetFrom } from '../src/domain/propertyDocumentPolicy';
 import type { ActorContext } from '../src/auth/actorContext';
@@ -71,9 +72,11 @@ async function main() {
   if (manifest.mode === 'IDENTITY') {
     const typed = result as Awaited<ReturnType<typeof extraerMultiplesDocumentos>>;
     const sources = partyDocumentSources(docs, typed.tipos_documentales);
-    const consolidated = consolidatePartyDocuments(typed.campos, sources);
-    const addresses = consolidateExtractedFields(proposePartyAddresses(typed.domicilios_detectados || [], sources, Boolean(consolidated.proposals.nombre_completo), Boolean(typed.errores?.length), documentedPartyName(consolidated.values)));
-    proposal = { ...consolidated, addresses };
+    const checked = cotejarIneCurp(typed.campos, { ine:typed.documentos_ine, supporting:typed.curp_cotejo_sources });
+    const consolidated = consolidatePartyDocuments(checked.fields, sources);
+    const eligible = (typed.domicilios_detectados || []).filter(row => !consolidated.excludedDocumentIds.includes(row.documento_id || ''));
+    const resolution = resolvePartyAddresses(eligible, sources, Boolean(consolidated.proposals.nombre_completo), Boolean(typed.errores?.length), documentedPartyName(consolidated.values));
+    proposal = { ...consolidated, addresses:consolidateExtractedFields(resolution.fields), observations:[...checked.warnings, ...resolution.observations] };
   }
   const usages = await db.aiUsageEvent.findMany({ where: { organization_id: org.id }, select: { model_code: true, input_tokens: true, output_tokens: true, provider_cost_amount: true, provider_cost_currency: true, status: true } });
   const output = path.join(path.dirname(manifestPath), `${path.basename(manifestPath, '.json')}.result.json`);

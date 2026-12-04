@@ -13,6 +13,12 @@ const f = (documento_id: string, campo: string, valor: string, fragmento?: strin
 const name = (id: string, given: string, last: string, maternal?: string) => [f(id, 'nombre', given), f(id, 'apellido_paterno', last), ...(maternal ? [f(id, 'apellido_materno', maternal)] : [])];
 
 describe('Comparecientes: reglas documentales', () => {
+  it('una lectura inequívoca prevalece sobre un archivo mal nombrado, sin confundir detección con selección manual', () => {
+    const original = {documentoId:'x',nombreOriginal:'CSF.pdf',tipoDocumento:'OTROS'};
+    const detected = {documento_id:'x',tipo_documental:'COMPROBANTE DE DOMICILIO'};
+    expect(partyDocumentSources([original],[detected]).get('x')).toEqual({kind:'ADDRESS',name:'CSF.pdf'});
+    expect(partyDocumentSources([original],[detected,{documento_id:'x',tipo_documental:'INE'}]).has('x')).toBe(false);
+  });
   it('sólo separa los apellidos del acta cuando están en columnas de la persona registrada', () => {
     const header = 'Acta de nacimiento\nDatos de la persona registrada\n';
     const labels = '\nNombre(s)     Primer Apellido     Segundo Apellido';
@@ -134,6 +140,7 @@ describe('Comparecientes: reglas documentales', () => {
     expect(partySupplementalReaderKind('CURP', 'archivo llamado pasaporte.pdf')).toBe('CURP');
     expect(partySupplementalReaderKind('IDENTIFICACION', 'Escaneo 1.pdf')).toBe('IDENTIFICACION');
     expect(partySupplementalReaderKind('INE', 'Escaneo 1.pdf')).toBe('IDENTIFICACION');
+    expect(files.map(file => partySupplementalReaderKind('OTROS', file))).toEqual(files.map(file => partySupplementalReaderKind('OTRO', file)));
   });
   it('coteja la fecha rotulada del acta escaneada y no la confunde con el registro o la filiación', () => {
     const start = 'Acta de nacimiento\nFecha de registro: 03/04/1994\nDatos de la persona registrada\nMónica Prueba\n';
@@ -197,6 +204,10 @@ describe('Comparecientes: reglas documentales', () => {
     const linked = consolidatePartyDocuments([...data,...name('general','Elisa','Prueba'),f('general','rfc','QAFA010101QA1')],sources);
     expect(linked.proposals.rfc.documento_id).toBe('csf');
     expect(linked.excludedDocumentIds).toEqual([]);
+    const duplicate = { ...f('pass','nombre','Elisa'), confianza:'LECTURA_DUDOSA' as const };
+    const reread = consolidatePartyDocuments([...data,duplicate,...name('general','Elisa','Prueba'),f('general','rfc','QAFA010101QA1')],sources);
+    expect(reread.proposals.rfc.documento_id).toBe('csf');
+    expect(reread.excludedDocumentIds).toEqual([]);
   });
   it('usa el folio del MRZ cotejado frente a variantes dudosas, sin ocultar un conflicto claro', () => {
     const checked = { ...f('pass','folio_identificacion','Z12345678'), verificacion_local:'MRZ_TD3' as const };
@@ -284,6 +295,16 @@ describe('Comparecientes: reglas documentales', () => {
     expect(result.fields.find(field => field.campo === 'dom_particular_calle')).toMatchObject({ documento_id:'ine', valor:'Hidalgo' });
     expect(result.observations).toEqual([expect.stringMatching(/Identificación INE\.jpg.*Hidalgo.*Anexo 3\.docx.*Allende/)]);
     expect(resolvePartyAddresses([inputs[0], { ...inputs[2], calle:'C. Hidalgo', numero_exterior:'12' }], sources, false).observations).toEqual([]);
+  });
+  it('PF-05: una segunda lectura de la INE sin localidad no anula la primera; dos números distintos sí requieren cotejo', () => {
+    const ine = { documento_id:'ine', fuente:'qa', tipo_sugerido:'IDENTIFICACION', calle:'Hidalgo', numero_exterior:'12', colonia:'Centro', codigo_postal:'63000', municipio:'Tepic', estado:'Nayarit' };
+    for (const pair of [[ine, { ...ine, ciudad:'Centro' }], [{ ...ine, ciudad:'Centro' }, ine]]) {
+      const result = resolvePartyAddresses(pair, sources, false);
+      expect(result.fields.find(field => field.campo === 'dom_particular_localidad')).toMatchObject({ documento_id:'ine', valor:'Centro' });
+    }
+    const conflict = resolvePartyAddresses([ine, { ...ine, numero_exterior:'13' }], sources, false);
+    expect(conflict.fields).toEqual([]);
+    expect(conflict.observations).toEqual([expect.stringContaining('no coinciden')]);
   });
   it('conserva componentes complementarios de la misma CSF sólo cuando el domicilio base coincide', () => {
     const core = { documento_id:'csf', tipo_sugerido:'FISCAL', fuente:'Prueba', calle:'Héroes', numero_exterior:'12', codigo_postal:'63000' };

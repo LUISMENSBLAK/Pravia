@@ -20,10 +20,12 @@ async function synthetic() {
   return zip.generateAsync({ type: 'nodebuffer' });
 }
 
-for (const original of [false, true]) {
-  test(`PF-03/PF-04 · alta asistida con Anexo 3 ${original ? 'original' : 'sintético'}`, async ({ browser, request }, info) => {
+for (const mode of ['synthetic','original','batch']) {
+  const original = mode !== 'synthetic';
+  test(`PF-03/PF-04/PF-09 · alta asistida · ${mode}`, async ({ browser, request }, info) => {
     const privatePath = process.env.PRAVIA_PF03_PRIVATE_DOCX;
     test.skip(process.env.PRAVIA_PF03_QA !== '1' || (original && !privatePath), 'Requiere QA local explícito y ruta privada para el original.');
+    test.skip(mode === 'batch' && !process.env.PRAVIA_PF09_MANIFEST, 'Prueba optativa con seis originales seleccionados.');
     const baseURL = new URL(String(info.project.use.baseURL)).origin;
     expect(baseURL).toBe('http://127.0.0.1:5187');
     expect(process.env.PRAVIA_E2E_LOCAL_DATABASE_URL).toBe(database);
@@ -37,7 +39,7 @@ for (const original of [false, true]) {
       const user = await db.user.create({ data: { email, password_hash: await bcrypt.hash(password, 10),
         nombre: 'QA', apellido: 'Anexo', rol: 'DIRECCION', activo: true, requires_password_change: false } });
       await db.organizationMembership.create({ data: { organization_id, user_id: user.id, rol: 'DIRECCION' } });
-      await db.tenantEntitlement.create({ data: { organization_id, included_storage_bytes: 1048576n, total_storage_capacity_bytes: 1048576n } });
+      await db.tenantEntitlement.create({ data: { organization_id, included_storage_bytes: 16777216n, total_storage_capacity_bytes: 16777216n } });
       await db.tenantStorageUsage.create({ data: { organization_id } });
       await page.goto('/login');
       await page.getByLabel('Correo electrónico').fill(email);
@@ -45,6 +47,36 @@ for (const original of [false, true]) {
       await page.getByRole('button', { name: 'Iniciar sesión', exact: true }).click();
       await expect(page).toHaveURL(/\/mi-dia$/);
       await page.goto('/comparecientes/nuevo');
+      if (mode === 'batch') {
+        const files = JSON.parse(await readFile(process.env.PRAVIA_PF09_MANIFEST!, 'utf8')).documents as Array<{path:string}>;
+        expect(files.length).toBe(6);
+        const expected = ['ACTA_NACIMIENTO','GENERALES','COMPROBANTE_DOMICILIO','CONSTANCIA_FISCAL','CURP','PASAPORTE'];
+        const uploads: Promise<{tipo_documento:string}>[] = [];
+        let sessionId = '';
+        page.on('response', r => {
+          const hit = new URL(r.url()).pathname.match(/\/altas\/([^/]+)\/documentos$/);
+          if (hit && r.request().method() === 'POST') { sessionId=hit[1]; uploads.push(r.json().then(body=>({tipo_documento: r.status() === 201 ? body.documento?.tipo_documento : 'HTTP '+r.status()}))); }
+        });
+        try {
+          await page.locator('input[type=file]').setInputFiles(await Promise.all(files.map(async (file,i) => ({
+            name: `original-${i+1}.${i===1?'docx':'pdf'}`, mimeType:i===1?mimeType:'application/pdf', buffer:await readFile(file.path),
+          }))));
+          await expect.poll(()=>uploads.length,{timeout:240000}).toBe(6);
+          const categories=(await Promise.all(uploads)).map(d=>d.tipo_documento);
+          expect(categories).toEqual(expected);
+          await expect(page.getByRole('button',{name:/Previsualizar original-/})).toHaveCount(6);
+          const stored=await db.cargaTemporalDocumento.findMany({where:{alta_session_id:sessionId,organization_id},orderBy:{nombre_original:'asc'},select:{tipo_documento:true,clasificacion_automatica:true}});
+          expect(stored.map(d=>d.tipo_documento)).toEqual(expected);
+          expect(stored.every(d=>d.clasificacion_automatica===true)).toBe(true);
+        } finally {
+          if (sessionId) {
+            const cancelled=page.waitForResponse(r=>new URL(r.url()).pathname.endsWith('/altas/'+sessionId)&&r.request().method()==='DELETE');
+            await page.getByRole('button',{name:'Cancelar',exact:true}).click();
+            expect((await cancelled).ok()).toBe(true);
+          }
+        }
+        return;
+      }
       const file = { name: 'QA-Anexo-privado.docx', mimeType, buffer: original ? await readFile(privatePath!) : await synthetic() };
       await page.locator('input[type=file]').setInputFiles(file);
       await expect(page.getByRole('button', { name: `Previsualizar ${file.name}` })).toBeVisible();

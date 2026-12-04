@@ -20,10 +20,28 @@ const photo = (id: string) => {
   return { buffer:canvas.toBuffer('image/jpeg', 75), mimeType:'image/jpeg', tipoDocumento:'OTRO', documentoId:id, nombreOriginal:`${id}.jpg` };
 };
 const reply = (value: unknown) => ({ status:'completed', output:[{ content:[{ type:'output_text', text:JSON.stringify(value) }] }] });
-const field = (id: string, campo: string, valor: string, confianza: string) => ({ documento_id:id, campo, valor, confianza, fragmento:valor });
+const field = (id: string, campo: string, valor: string, confianza: string) => ({ documento_id:id, campo, valor, confianza, fragmento:valor, pagina:1 });
 afterEach(() => vi.unstubAllEnvs());
 
 describe('Contrato de visión documental · Gateway simulado, no proveedor real', () => {
+  it('recupera un lote truncado una sola vez, sin confiar en el JSON parcial ni omitir la fuente ilegible', async () => {
+    vi.stubEnv('AI_ESCALATION_ENABLED','true'); vi.stubEnv('AI_IDENTITY_LOCAL_ONLY','false');
+    const execute = vi.fn().mockResolvedValueOnce({ status:'incomplete', incomplete_details:{reason:'max_output_tokens'}, output:[{content:[{type:'output_text',text:'{"campos":'}]}], usage:{input_tokens:100,output_tokens:55} })
+      .mockResolvedValueOnce(reply({ campos:[field('ok','nombre','ELISA','LECTURA_CLARA')], alertas:[] }));
+    const result = await extraerMultiplesDocumentos([photo('ok'),photo('unread')],{actor,gateway:{execute},idempotencyKey:'recover',traceId:'recover'});
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(execute.mock.calls[1][0]).toMatchObject({routingProfile:'ESCALATED'});
+    expect(execute.mock.calls[1][0].idempotencyKey).not.toBe(execute.mock.calls[0][0].idempotencyKey);
+    expect(result.campos).toEqual([expect.objectContaining({valor:'ELISA',pagina:1,confianza:'LECTURA_DUDOSA'})]);
+    expect(result.errores).toEqual([expect.objectContaining({documento_id:'unread',code:'DOCUMENT_REVIEW_UNREAD'})]);
+    expect(result.usos).toHaveLength(2);
+  });
+  it.each(['content_filter','max_output_tokens'])('no reintenta %s con escalamiento desactivado o filtro activo', async reason => {
+    vi.stubEnv('AI_ESCALATION_ENABLED',reason === 'content_filter' ? 'true' : 'false'); vi.stubEnv('AI_IDENTITY_LOCAL_ONLY','false');
+    const execute = vi.fn().mockResolvedValue({status:'incomplete',incomplete_details:{reason}});
+    await expect(extraerMultiplesDocumentos([photo('x')],{actor,gateway:{execute},idempotencyKey:'failed',traceId:'failed'})).rejects.toMatchObject({code:'DOCUMENT_RESPONSE_INCOMPLETE'});
+    expect(execute).toHaveBeenCalledOnce();
+  });
   it('revisa una foto identificada por contenido como INE aunque se adjunte como Otro', async () => {
     vi.stubEnv('AI_ESCALATION_ENABLED','true'); vi.stubEnv('AI_IDENTITY_LOCAL_ONLY', 'false');
     const execute = vi.fn().mockResolvedValue(reply({ tipo_persona_detectado: 'FISICA', tipos_documentales: [{ documento_id: 'photo-generic', tipo_documental: 'INE' }], campos: [field('photo-generic', 'nombre', 'ELISA', 'LECTURA_CLARA')], alertas: [] }));
@@ -277,7 +295,7 @@ describe('Contrato de visión documental · Gateway simulado, no proveedor real'
       { actividad: 'Sin fuente' },
     ] }));
     const result = await extraerMultiplesDocumentos([photo('csf')], { actor, idempotencyKey: 'activity', traceId: 'activity', gateway: { execute } });
-    expect(result.campos).toEqual([{ campo: 'actividad_economica', valor: 'Actividad QA uno; Actividad QA dos', fuente: 'csf.jpg', documento_id: 'csf', fragmento: 'Actividad QA uno; Actividad QA dos', confianza: 'LECTURA_CLARA' }]);
+    expect(result.campos).toEqual([{ campo: 'actividad_economica', valor: 'Actividad QA uno; Actividad QA dos', fuente: 'csf.jpg', documento_id: 'csf', pagina:1, fragmento: 'Actividad QA uno; Actividad QA dos', confianza: 'LECTURA_CLARA' }]);
     expect(result.campos.some(f => f.campo === 'ocupacion' || f.campo === 'giro')).toBe(false);
   });
   it('no confía en LECTURA_CLARA si el identificador tiene longitud inválida', async () => {

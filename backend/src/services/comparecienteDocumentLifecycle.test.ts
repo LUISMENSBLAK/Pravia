@@ -24,7 +24,7 @@ describe('Ciclo de clasificación documental: sustitución explícita y original
     await run(() => service.actualizarVigenciaDocumentoMaster('party', 'target-doc', 'VIGENTE', 'user-1', { categoria: 'PASAPORTE', replaceDocumentId: 'prior-doc' }));
     expect(tx.comparecienteDocumento.update.mock.calls).toEqual([
       [{ where: { id: 'prior' }, data: { vigencia: 'HISTORICO' } }],
-      [{ where: { id: 'target' }, data: { vigencia: 'VIGENTE', categoria: 'IDENTIFICACION', subcategoria: 'PASAPORTE' } }],
+      [{ where: { id: 'target' }, data: { vigencia: 'VIGENTE', categoria: 'IDENTIFICACION', subcategoria: 'PASAPORTE', clasificacion_automatica: false } }],
     ]);
     expect(tx.auditLog.create).toHaveBeenCalledTimes(2);
     expect(tx.$executeRaw).toHaveBeenCalledOnce();

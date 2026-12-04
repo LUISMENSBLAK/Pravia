@@ -38,12 +38,12 @@ describe('Confirmación de clasificación y restauración', () => {
     await waitFor(() => expect(close).toHaveBeenCalledOnce());
     expect(save).toHaveBeenCalledTimes(2);
   });
-  it('clasifica cada documento temporal después de cargar, sin ofrecer historial ficticio', async () => {
+  it('permite clasificar un temporal histórico sin restaurarlo automáticamente', async () => {
     const save = vi.fn(async () => {});
     render(<DocumentClassificationDialog document={{ ...target, temporary: true, category: 'OTROS' }} documents={[]} onClose={vi.fn()} onSave={save} />);
-    expect(screen.queryByLabelText('Estado documental')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Estado documental')).toHaveValue('HISTORICO');
     fireEvent.change(screen.getByRole('combobox', { name: 'Tipo de este documento' }), { target: { value: 'TARJETA_RESIDENTE' } });
     fireEvent.click(screen.getByRole('button', { name: 'Guardar clasificación' }));
-    await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith('TARJETA_RESIDENTE', 'VIGENTE', undefined));
+    await waitFor(() => expect(save).toHaveBeenCalledExactlyOnceWith('TARJETA_RESIDENTE', 'HISTORICO', undefined));
   });
 });

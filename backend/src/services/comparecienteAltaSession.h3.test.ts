@@ -200,7 +200,7 @@ describe('H3-F-001 · alta asistida canónica', () => {
     expect(result.errores).toEqual(errors);
     expect(fixture.getSession().borrador_json._ia_errores).toEqual(errors);
     expect(fixture.db.cargaTemporalDocumento.update).toHaveBeenCalledTimes(1);
-    expect(fixture.db.cargaTemporalDocumento.update).toHaveBeenCalledWith({ where: { id: 'local' }, data: { estado: 'PROCESADO' } });
+    expect(fixture.db.cargaTemporalDocumento.update).toHaveBeenCalledWith({ where: { id: 'local', archived_at: null, vigencia: 'VIGENTE' }, data: { estado: 'PROCESADO' } });
     expect(fixture.db.compareciente.create).not.toHaveBeenCalled();
   });
 

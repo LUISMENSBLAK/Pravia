@@ -15,8 +15,10 @@ import { validateCurp, validateOptionalDate, validateRfc } from '../domain/mexic
 import { consolidateExtractedFields } from '../domain/documentExtraction';
 import { consolidatePartyDocuments, documentedPartyName, partyDocumentSources, resolvePartyAddresses } from '../domain/partyDocumentPolicy';
 import { generatedOriginNotice, independentPartyEvidence } from './partyDocumentIndependence';
-import { classifyPartyDocument } from '../domain/partyDocumentClassification';
+import { classifyPartyDocument, occupiedPartyDocumentError, partyClassificationPlan, partyDocumentSingleSlot } from '../domain/partyDocumentClassification';
 import { cotejarIneCurp } from '../domain/ineCurpCotejo';
+import { detectPartyUpload } from './partyUploadClassification';
+import { PlatformDomainError } from '../platform/platform.errors';
 import { requireActorContext } from '../auth/actorContext';
 import { enqueueComparecienteCreatedTx } from './complianceScreening.service';
 import { assertDocumentarySourceScope, DocumentarySourceError, verifyDocumentaryBytes } from '../domain/documentarySource';
@@ -226,19 +228,29 @@ export class ComparecienteAltaSessionService {
     const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
     const extension = path.extname(nombreOriginal) || '.pdf';
     const storageKey = `organizations/${requireActorContext().organizationId}/temporales/comparecientes/${sessionId}/${Date.now()}_${crypto.randomBytes(4).toString('hex')}${extension}`;
+    const detected = ['OTRO','OTROS','IDENTIFICACION'].includes(tipoDocumento) ? await detectPartyUpload(buffer, mimeType) : undefined;
+    const eligible = detected && (tipoDocumento !== 'IDENTIFICACION' || ['INE','PASAPORTE'].includes(detected)) ? detected : undefined;
+    const selectedCategory = eligible || tipoDocumento || 'OTROS';
 
     await uploadFile(buffer, storageKey, mimeType);
 
     try {
       const cargaTemporal = await prisma.$transaction(async (tx) => {
         await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`party-draft-document:${sessionId}`}))`;
-        const duplicate = await tx.cargaTemporalDocumento.findFirst({ where: { alta_session_id: sessionId, sha256, estado: 'TEMPORAL' }, select: { id: true } });
-        if (duplicate) throw new Error('Este archivo ya está cargado en el borrador, aunque tenga otro nombre.');
+        const active = { alta_session_id: sessionId, archived_at: null, estado: { in: ['TEMPORAL', 'PROCESADO'] as Array<'TEMPORAL'|'PROCESADO'> } };
+        const duplicate = await tx.cargaTemporalDocumento.findFirst({ where: { ...active, sha256 }, select: { id: true } });
+        if (duplicate) throw new PlatformDomainError('DUPLICATE_DOCUMENT','Este archivo ya está cargado en el borrador, aunque tenga otro nombre.',409);
+        // Keep both originals available for review; never displace the current
+        // one just because the same type was selected for the whole upload.
+        const occupied = partyDocumentSingleSlot(selectedCategory) && await tx.cargaTemporalDocumento.findFirst({
+          where: { ...active, tipo_documento: selectedCategory, vigencia: 'VIGENTE' }, select: { id: true },
+        });
         return tx.cargaTemporalDocumento.create({
         data: {
           alta_session_id: sessionId,
           usuario_id: finalUsuarioId,
-          tipo_documento: tipoDocumento || 'OTRO',
+          tipo_documento: occupied ? 'OTROS' : selectedCategory,
+          clasificacion_automatica: occupied ? null : eligible ? true : ['OTROS','OTRO','IDENTIFICACION'].includes(selectedCategory) ? null : false,
           nombre_original: nombreOriginal,
           storage_key_temporal: storageKey,
           mime_type: mimeType,
@@ -251,13 +263,13 @@ export class ComparecienteAltaSessionService {
       });
       return cargaTemporal;
     } catch (dbErr: any) {
-      console.error('[subirDocumentoTemporal] Error registrando en DB. Rollback en Storage:', dbErr);
+      if (!(dbErr instanceof PlatformDomainError)) console.error('[subirDocumentoTemporal] Falló el registro; se revierte la carga.');
       try {
         await deleteFile(storageKey);
       } catch (storageErr) {
-        console.warn('[subirDocumentoTemporal] Error en rollback Storage:', storageErr);
+        console.warn('[subirDocumentoTemporal] No fue posible retirar la carga del almacenamiento.');
       }
-      throw new Error(`Error de persistencia en base de datos: ${dbErr.message}`);
+      throw dbErr;
     }
   }
 
@@ -295,11 +307,25 @@ export class ComparecienteAltaSessionService {
   /**
    * Clasifica individualmente un documento temporal
    */
-  static async clasificarDocumentoTemporal(cargaId: string, tipoDocumento: string) {
-    classifyPartyDocument(tipoDocumento === 'OTRO' ? 'OTROS' : tipoDocumento);
-    return await prisma.cargaTemporalDocumento.update({
-      where: { id: cargaId },
-      data: { tipo_documento: tipoDocumento }
+  static async clasificarDocumentoTemporal(sessionId: string, cargaId: string, tipoDocumento: string,
+    vigencia: 'VIGENTE'|'HISTORICO' = 'VIGENTE', replacement?: string) {
+    const category = tipoDocumento === 'OTRO' ? 'OTROS' : tipoDocumento;
+    classifyPartyDocument(category);
+    if (!['VIGENTE','HISTORICO'].includes(vigencia)) throw new Error('Estado documental no válido.');
+    const actor = requireActorContext();
+    return prisma.$transaction(async tx => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`party-draft-document:${sessionId}`}))`;
+      const docs = await tx.cargaTemporalDocumento.findMany({ where: {
+        alta_session_id: sessionId, organization_id: actor.organizationId, archived_at: null, estado: { in: ['TEMPORAL','PROCESADO'] },
+        altaSession: { usuario_id: actor.userId, archived_at: null, estatus: { in: ['BORRADOR','PENDIENTE_CONFIRMACION','FALLIDO'] } },
+      } });
+      if (!docs.some(doc => doc.id === cargaId)) throw new Error('El documento ya no está disponible en este borrador.');
+      const occupied = vigencia === 'VIGENTE' && partyDocumentSingleSlot(category)
+        ? docs.filter(d => d.id !== cargaId && d.vigencia === 'VIGENTE' && d.tipo_documento === category) : [];
+      if (occupied.length > 1 || occupied[0]?.id !== replacement) throw occupiedPartyDocumentError();
+      if (replacement) await tx.cargaTemporalDocumento.update({ where: { id: replacement }, data: { vigencia: 'HISTORICO' } });
+      return tx.cargaTemporalDocumento.update({ where: { id: cargaId },
+        data: { tipo_documento: category, vigencia, clasificacion_automatica: false } });
     });
   }
 
@@ -322,6 +348,7 @@ export class ComparecienteAltaSessionService {
       where: {
         alta_session_id: sessionId,
         id: documentosSolicitados.length > 0 ? { in: documentosSolicitados } : undefined,
+        vigencia: 'VIGENTE',
         archived_at: null,
         estado: { in: ['TEMPORAL', 'PROCESADO'] }
       }
@@ -358,6 +385,7 @@ export class ComparecienteAltaSessionService {
           buffer,
           mimeType: carga.mime_type || 'application/pdf',
           tipoDocumento: carga.tipo_documento || 'OTRO',
+          clasificacionAutomatica: carga.clasificacion_automatica === true,
           documentoId: carga.id,
           nombreOriginal: carga.nombre_original
         });
@@ -466,26 +494,29 @@ export class ComparecienteAltaSessionService {
       _ia_lecturas_descartadas: resultadoIA.lecturas_descartadas || [],
     };
 
-    await prisma.comparecienteAltaSession.update({
-      where: { id: sessionId },
-      data: {
-        estatus: 'PENDIENTE_CONFIRMACION',
-        borrador_json: JSON.parse(JSON.stringify(borradorMejorado)) as Prisma.InputJsonValue,
-        tipo_persona: resultadoIA.tipo_persona_detectado || sesion.tipo_persona
-      }
-    });
-
-    // Keep failed sources retryable; only successfully analyzed sources advance.
-    for (const doc of documentosProcesados) {
-      await prisma.cargaTemporalDocumento.update({
-        where: { id: doc.documentoId },
-        data: { estado: 'PROCESADO' }
+    const clasificaciones = await prisma.$transaction(async tx => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`party-draft-document:${sessionId}`}))`;
+      const current = await tx.cargaTemporalDocumento.findMany({ where: { alta_session_id: sessionId, archived_at: null,
+        vigencia: 'VIGENTE', estado: { in: ['TEMPORAL','PROCESADO'] } } });
+      const plan = partyClassificationPlan(current.map(d => ({ id: d.id, category: d.tipo_documento, manual: d.clasificacion_automatica === false })),
+        resultadoIA.tipos_documentales?.filter(t => documentosProcesados.some(d => d.documentoId === t.documento_id)));
+      await tx.comparecienteAltaSession.update({
+        where: { id: sessionId, estatus: 'EN_EXTRACCION' },
+        data: { estatus: 'PENDIENTE_CONFIRMACION', borrador_json: JSON.parse(JSON.stringify(borradorMejorado)) as Prisma.InputJsonValue,
+          tipo_persona: resultadoIA.tipo_persona_detectado || sesion.tipo_persona }
       });
-    }
+      for (const doc of documentosProcesados) {
+        const detected = plan.find(item => item.id === doc.documentoId && !item.occupied);
+        await tx.cargaTemporalDocumento.update({ where: { id: doc.documentoId, archived_at: null, vigencia: 'VIGENTE' },
+          data: { estado: 'PROCESADO', ...(detected ? { tipo_documento: detected.category, clasificacion_automatica: true } : {}) } });
+      }
+      return plan;
+    });
 
     return {
       success: true,
       procesados: documentosProcesados.length,
+      clasificaciones,
       errores: erroresExtraccion,
       sesion_id: sessionId,
       propuesta: propuestaRespuesta,
@@ -620,6 +651,7 @@ export class ComparecienteAltaSessionService {
 
     return await prisma.$transaction(async (tx) => {
       await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`pravia:compareciente-alta-confirm:${sessionId}`}))`);
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`party-draft-document:${sessionId}`}))`;
       const currentSession = await tx.comparecienteAltaSession.findFirst({
         where: { id: sessionId, organization_id: organizationId, archived_at: null },
         include: { cargasTemporales: { where: { archived_at: null } } },
@@ -881,9 +913,10 @@ export class ComparecienteAltaSessionService {
           }
         });
 
+        const occupiedSlots = new Set<string>();
         for (const tempDoc of temporalesIntegrar) {
           const hint = String(tempDoc.tipo_documento || '').toUpperCase();
-          const categoria = Object.values(TipoDocumentoCompareciente).includes(hint as TipoDocumentoCompareciente) || ['INE', 'PASAPORTE', 'TARJETA_RESIDENTE'].includes(hint) ? hint : hint.includes('FISCAL') || hint.includes('CSF') ? 'CONSTANCIA_FISCAL'
+          const categoria = Object.values(TipoDocumentoCompareciente).includes(hint as TipoDocumentoCompareciente) || ['INE', 'PASAPORTE', 'TARJETA_RESIDENTE', 'GENERALES'].includes(hint) ? hint : hint.includes('FISCAL') || hint.includes('CSF') ? 'CONSTANCIA_FISCAL'
             : hint.includes('DOMICILIO') || hint.includes('CFE') ? 'COMPROBANTE_DOMICILIO'
               : hint.includes('CURP') ? 'CURP'
                 : hint.includes('NACIMIENTO') ? 'ACTA_NACIMIENTO'
@@ -891,6 +924,10 @@ export class ComparecienteAltaSessionService {
                     : hint.includes('INE') || hint.includes('PASAPORTE') || hint.includes('IDENTIFICACION') ? 'IDENTIFICACION'
                       : 'OTROS';
           const classification = classifyPartyDocument(categoria);
+          if (tempDoc.vigencia !== 'HISTORICO' && partyDocumentSingleSlot(categoria)) {
+            if (occupiedSlots.has(categoria)) throw occupiedPartyDocumentError();
+            occupiedSlots.add(categoria);
+          }
           const docMaestro = await tx.documento.create({
             data: {
               nombre_original: tempDoc.nombre_original,
@@ -910,6 +947,8 @@ export class ComparecienteAltaSessionService {
               compareciente_id: compareciente.id,
               documento_id: docMaestro.id,
               ...classification,
+              vigencia: tempDoc.vigencia,
+              clasificacion_automatica: tempDoc.clasificacion_automatica,
               creado_por_id: finalUsuarioId
             }
           });

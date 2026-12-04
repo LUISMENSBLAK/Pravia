@@ -3216,6 +3216,7 @@ model ComparecienteDocumento {
   documento_id                   String                     @db.Uuid
   source_expediente_documento_id String?                    @db.Uuid
   categoria                      TipoDocumentoCompareciente @default(IDENTIFICACION)
+  clasificacion_automatica        Boolean?
   subcategoria                   String?                    @db.VarChar(100)
   principal                      Boolean?                   @default(false)
   fecha_documento                DateTime?                  @db.Date
@@ -6770,6 +6771,8 @@ model CargaTemporalDocumento {
   alta_session_id        String                    @db.Uuid
   usuario_id             String                    @db.Uuid
   tipo_documento         String
+  vigencia               PredioDocumentoVigencia @default(VIGENTE)
+  clasificacion_automatica Boolean?
   nombre_original        String
   storage_key_temporal   String
   mime_type              String

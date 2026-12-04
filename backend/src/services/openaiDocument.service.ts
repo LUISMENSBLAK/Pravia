@@ -171,6 +171,7 @@ export function missingApplicableComparecienteFields(
 }
 
 export interface DocumentoParaExtraccion {
+  clasificacionAutomatica?: boolean;
   buffer: Buffer;
   mimeType: string;
   tipoDocumento: string;
@@ -749,6 +750,12 @@ export function buildUsageMetrics(
  * Mensaje de error: "No fue posible ejecutar la extracción documental con IA.
  * Los campos permanecen sin cambios."
  */
+class TruncatedDocumentRead extends PlatformDomainError {
+  constructor(readonly usage: AIUsageMetrics) {
+    super('DOCUMENT_RESPONSE_INCOMPLETE', 'La lectura quedó incompleta. Revisa las fuentes pendientes.', 502);
+  }
+}
+
 async function executeDocumentExtraction(
   documentos: DocumentoParaExtraccion[],
   model: string,
@@ -1022,13 +1029,13 @@ No agregues texto antes ni después del JSON.`;
           type: 'object',
           additionalProperties: false,
           properties: {
-            actividad: { type: 'string' },
+            actividad: { type: 'string' }, pagina: { type: 'integer', minimum: 0 },
             porcentaje: { type: 'string' },
             tipo: { type: 'string' },
             documento_id: { type: 'string' },
             confianza: { type: 'string', enum: ['LECTURA_CLARA', 'LECTURA_DUDOSA', 'LECTURA_DEFICIENTE'] }
           },
-          required: ['actividad', 'porcentaje', 'tipo', 'documento_id', 'confianza']
+          required: ['actividad', 'porcentaje', 'tipo', 'documento_id', 'pagina', 'confianza']
         }
       },
       regimenes: { type: 'array', items: { type: 'string' } },
@@ -1081,6 +1088,9 @@ No agregues texto antes ni después del JSON.`;
     } },
   });
   if (data.status === 'incomplete') {
+    if (data.incomplete_details?.reason === 'max_output_tokens') {
+      throw new TruncatedDocumentRead(buildUsageMetrics(data, typeof data.model === 'string' ? data.model : model, startedAt, documentos.length, escalated));
+    }
     throw new PlatformDomainError('DOCUMENT_RESPONSE_INCOMPLETE',
       'El proveedor no terminó el análisis documental. Los campos permanecen sin cambios.', 502);
   }
@@ -1109,8 +1119,13 @@ No agregues texto antes ni después del JSON.`;
   }
 
   const documentIds = new Set(documentos.map((document) => document.documentoId));
+  const evidencePage = (id?: string, page?: number) => {
+    const source = documentos.find(doc => doc.documentoId === id);
+    if (source && /^image\/(?:png|jpeg|bmp)$/i.test(source.mimeType)) return 1;
+    return Number.isSafeInteger(page) && Number(page) > 0 ? page : undefined;
+  };
   const fields: ExtractedField[] = [...(Array.isArray(parsed.campos) ? parsed.campos : []), ...nativeContactFields]
-    .map((field: ExtractedField) => ({ ...field, verificacion_local: undefined, mrz_control: undefined, campo: String(field?.campo || '').trim().toLocaleLowerCase('es-MX') }))
+    .map((field: ExtractedField) => ({ ...field, pagina: evidencePage(field?.documento_id, field?.pagina), verificacion_local: undefined, mrz_control: undefined, campo: String(field?.campo || '').trim().toLocaleLowerCase('es-MX') }))
     .filter((field: ExtractedField) => allowedFieldSet.has(field.campo)
       && !isAbsentDocumentValue(field.valor)
       && Boolean(field.documento_id && documentIds.has(field.documento_id)));
@@ -1124,8 +1139,9 @@ No agregues texto antes ni después del JSON.`;
       .filter((item: any) => item.documento_id === document.documentoId && typeof item.actividad === 'string' && item.actividad.trim());
     if (!activities.length) continue;
     const names = [...new Set<string>(activities.map((item: any) => item.actividad.trim()))];
+    const pages = new Set<number | undefined>(activities.map((item: any) => evidencePage(document.documentoId, item.pagina)));
     fields.push({ campo: 'actividad_economica', valor: names.join('; '), fuente: document.nombreOriginal,
-      documento_id: document.documentoId, fragmento: names.join('; '),
+      documento_id: document.documentoId, pagina: pages.size === 1 ? [...pages][0] : undefined, fragmento: names.join('; '),
       confianza: activities.every((item: any) => item.confianza === 'LECTURA_CLARA') ? 'LECTURA_CLARA' : 'LECTURA_DUDOSA' });
   }
 
@@ -1141,7 +1157,8 @@ No agregues texto antes ni después del JSON.`;
     resumen_ejecutivo: parsed.resumen_ejecutivo || '',
     alertas: parsed.alertas || [],
     tipos_documentales: (Array.isArray(parsed.tipos_documentales) ? parsed.tipos_documentales : []).filter((item: any) => documentIds.has(item.documento_id)),
-    domicilios_detectados: (Array.isArray(parsed.domicilios_detectados) ? parsed.domicilios_detectados : []).filter((item: any) => documentIds.has(item.documento_id)),
+    domicilios_detectados: (Array.isArray(parsed.domicilios_detectados) ? parsed.domicilios_detectados : []).filter((item: any) => documentIds.has(item.documento_id))
+      .map((item: any) => ({ ...item, pagina: evidencePage(item.documento_id, item.pagina) })),
     actividades_economicas: parsed.actividades_economicas || [],
     regimenes: parsed.regimenes || [],
     identificadores_ine: {
@@ -1180,9 +1197,29 @@ async function extractDocumentBatch(
   documentos: DocumentoParaExtraccion[],
   economicContext: { actor: ActorContext; idempotencyKey: string; traceId: string; gateway?: AiGatewayExecutor; purpose?: DocumentExtractionPurpose; fullProfile?: boolean; identityReviewIds?: ReadonlySet<string> },
 ): Promise<DocumentExtractionResult> {
-  const primary = await executeDocumentExtraction(documentos, getOpenAIModelName(), false, {
-    ...economicContext, idempotencyKey: `${economicContext.idempotencyKey}:primary`, traceId: `${economicContext.traceId}:primary`,
-  });
+  const escalationEnabled = String(process.env.AI_ESCALATION_ENABLED || 'true').toLowerCase() !== 'false';
+  let primary: DocumentExtractionResult;
+  try {
+    primary = await executeDocumentExtraction(documentos, getOpenAIModelName(), false, {
+      ...economicContext, idempotencyKey: `${economicContext.idempotencyKey}:primary`, traceId: `${economicContext.traceId}:primary`,
+    });
+  } catch (error) {
+    // Never parse partial JSON. Only output exhaustion permits one additional
+    // gateway reservation, not a refusal, policy error or transport failure.
+    if (!(error instanceof TruncatedDocumentRead) || !escalationEnabled || documentos.length > 4) throw error;
+    const review = await executeDocumentExtraction(documentos, getOpenAIEscalationModelName(), true, {
+      ...economicContext, idempotencyKey: `${economicContext.idempotencyKey}:escalated`, traceId: `${economicContext.traceId}:escalated`,
+    });
+    const usos = [error.usage, ...(review.uso ? [review.uso] : [])];
+    const covered = new Set([...review.campos, ...(review.domicilios_detectados || []), ...(review.contenido_documental || [])].map(v => v.documento_id));
+    return { ...review, usos, uso: aggregateProjectUsage(usos),
+      campos: review.campos.map(field => ({ ...field, confianza: field.confianza === 'LECTURA_CLARA' ? 'LECTURA_DUDOSA' : field.confianza })),
+      errores: documentos.filter(doc => !covered.has(doc.documentoId)).map(doc => ({
+        documento_id: doc.documentoId, nombre: doc.nombreOriginal, code: 'DOCUMENT_REVIEW_UNREAD',
+        error: 'La segunda lectura no recuperó datos de este documento. Revisa el original o reintenta.',
+      })),
+      alertas: [...review.alertas, 'La primera lectura quedó incompleta. Revisa las propuestas de la segunda lectura contra los originales.'] };
+  }
   const escalation = escalationCandidates(primary);
   const identityClassifications = new Set((primary.tipos_documentales || []).filter(reading => ['INE', 'PASSPORT'].includes(partySource(reading.tipo_documental) || '')).map(reading => reading.documento_id));
   const independentPhotoIds = new Set(documentos.filter(document => document.mimeType.startsWith('image/') && (economicContext.purpose === 'CHAT'
@@ -1209,7 +1246,6 @@ async function extractDocumentBatch(
     escalation.documentIds.push(document.documentoId);
     escalation.reasons.push('fuente sin datos legibles en la primera lectura');
   }
-  const escalationEnabled = String(process.env.AI_ESCALATION_ENABLED || 'true').toLowerCase() !== 'false';
   if (!escalation.required || !escalationEnabled) return { ...primary, usos: primary.uso ? [primary.uso] : [] };
 
   // A combined response can omit one person's sheet while describing the

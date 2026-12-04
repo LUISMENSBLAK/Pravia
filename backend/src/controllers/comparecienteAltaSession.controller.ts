@@ -125,7 +125,11 @@ export class ComparecienteAltaSessionController {
           error: 'No se recibió ningún archivo en el campo "archivo"'
         });
       }
-      const canonicalMime = canonicalUploadedDocumentMime(archivo);
+      let canonicalMime: string;
+      try { canonicalMime = canonicalUploadedDocumentMime(archivo); }
+      catch {
+        return res.status(400).json({success:false, ok:false, code:'INVALID_UPLOAD', error:'El archivo está vacío, no es compatible o no coincide con su extensión.'});
+      }
 
       const carga = await ComparecienteAltaSessionService.subirDocumentoTemporal({
         sessionId,
@@ -143,17 +147,21 @@ export class ComparecienteAltaSessionController {
           id: carga.id,
           nombre_original: carga.nombre_original,
           tipo_documento: carga.tipo_documento,
+          clasificacion_automatica: carga.clasificacion_automatica === true,
           estado: carga.estado,
           tamano_bytes: carga.tamano_bytes,
           created_at: carga.created_at
         }
       });
     } catch (err: any) {
-      console.error('[AltaSessionController] Error al subir documento temporal:', err);
+      if (err instanceof PlatformDomainError) {
+        return res.status(err.status).json({success:false, ok:false, code:err.code, error:err.message});
+      }
+      console.error('[AltaSessionController] Error interno al subir documento temporal.');
       return res.status(500).json({
         success: false,
         ok: false,
-        error: err.message || 'Error al persistir documento en el servidor'
+        error: 'Error al persistir documento en el servidor'
       });
     }
   }
@@ -201,15 +209,17 @@ export class ComparecienteAltaSessionController {
       }
 
       const { tipo_documento } = req.body;
-      const resultado = await ComparecienteAltaSessionService.clasificarDocumentoTemporal(cargaId, tipo_documento);
+      const resultado = await ComparecienteAltaSessionService.clasificarDocumentoTemporal(sessionId, cargaId, tipo_documento,
+        req.body.vigencia, req.body.reemplazar_documento_id);
 
       return res.status(200).json({
         success: true,
         ok: true,
-        documento: resultado
+        documento: { id: resultado.id, tipo_documento: resultado.tipo_documento, vigencia: resultado.vigencia }
       });
     } catch (err: any) {
-      return res.status(500).json({ success: false, ok: false, error: err.message });
+      return res.status(err.status === 409 ? 409 : 400).json({ success: false, ok: false,
+        error: err.status === 409 ? err.message : 'No se pudo actualizar la clasificación. Comprueba el estado del documento.' });
     }
   }
 

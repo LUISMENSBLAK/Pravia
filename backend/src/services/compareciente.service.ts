@@ -5,7 +5,7 @@ import { validateCurp, validateOptionalDate, validateRfc } from '../domain/mexic
 import { consolidateExtractedFields } from '../domain/documentExtraction';
 import { consolidatePartyDocuments, documentedPartyName, partyDocumentSources, resolvePartyAddresses } from '../domain/partyDocumentPolicy';
 import { generatedOriginNotice, independentPartyEvidence, isPraviaGeneratedPartyEvidence } from './partyDocumentIndependence';
-import { classifyPartyDocument, occupiedPartyDocumentError, partyDocumentCategory, partyDocumentSingleSlot } from '../domain/partyDocumentClassification';
+import { classifyPartyDocument, occupiedPartyDocumentError, partyDocumentCategory, partyClassificationPlan, partyDocumentSingleSlot } from '../domain/partyDocumentClassification';
 import { cotejarIneCurp } from '../domain/ineCurpCotejo';
 import { extraerMultiplesDocumentos, missingApplicableComparecienteFields, type DocumentoParaExtraccion } from './openaiDocument.service';
 import { requireActorContext } from '../auth/actorContext';
@@ -1307,12 +1307,12 @@ export class ComparecienteService {
         const occupied = await tx.comparecienteDocumento.findFirst({ where: { ...scope, ...classification, vigencia: 'VIGENTE', id: { notIn: [link.id, ...(replaced ? [replaced.id] : [])] } }, select: { id: true } });
         if (occupied) throw occupiedPartyDocumentError();
       }
-      if (link.vigencia === vigencia && link.categoria === classification.categoria && (link.subcategoria || null) === (classification.subcategoria || null) && !replaced) return link;
+      if (link.vigencia === vigencia && link.categoria === classification.categoria && (link.subcategoria || null) === (classification.subcategoria || null) && !replaced && (!options.categoria || link.clasificacion_automatica === false)) return link;
       if (replaced) {
         await tx.comparecienteDocumento.update({ where: { id: replaced.id }, data: { vigencia: 'HISTORICO' } });
         await tx.auditLog.create({ data: { user_id: actorUserId, accion: 'CLASIFICAR_DOCUMENTO_COMPARECIENTE', entidad: 'ComparecienteDocumento', entidad_id: replaced.id, valores_anteriores: { vigencia: 'VIGENTE' }, valores_nuevos: { vigencia: 'HISTORICO', sustituto: documentoId }, detalles: { modulo: 'COMPARECIENTES', compareciente_id: comparecienteId }, correlation_id: crypto.randomUUID() } });
       }
-      const updated = await tx.comparecienteDocumento.update({ where: { id: link.id }, data: { vigencia, ...classification } });
+      const updated = await tx.comparecienteDocumento.update({ where: { id: link.id }, data: { vigencia, ...classification, ...(options.categoria ? { clasificacion_automatica: false } : {}) } });
       await tx.auditLog.create({ data: {
         user_id: actorUserId, accion: 'CLASIFICAR_DOCUMENTO_COMPARECIENTE', entidad: 'ComparecienteDocumento', entidad_id: link.id,
         valores_anteriores: { vigencia: link.vigencia, categoria: link.categoria, subcategoria: link.subcategoria || null }, valores_nuevos: { vigencia, ...classification },
@@ -1374,7 +1374,7 @@ export class ComparecienteService {
         }
         const buffer = await downloadFile(link.documento.storage_key);
         verifyDocumentaryBytes(buffer, { sha256: link.documento.checksum_sha256, sizeBytes: link.documento.size_bytes });
-        readable.push({ buffer, mimeType: link.documento.mime_type || 'application/octet-stream', tipoDocumento: partyDocumentCategory(link), documentoId: link.documento.id, nombreOriginal: link.documento.nombre_original });
+        readable.push({ buffer, mimeType: link.documento.mime_type || 'application/octet-stream', tipoDocumento: partyDocumentCategory(link), clasificacionAutomatica: link.clasificacion_automatica === true, documentoId: link.documento.id, nombreOriginal: link.documento.nombre_original });
       } catch (error) {
         skipped.push(link.documento.nombre_original);
         sourceErrors.push({ documento_id: link.documento.id, nombre: link.documento.nombre_original,
@@ -1545,6 +1545,7 @@ export class ComparecienteService {
       return {
         values: consolidated.values, proposals: consolidated.proposals, conflicts: consolidated.conflicts,
         domicilios_detectados: [], documentos_omitidos: skipped,
+        clasificaciones: partyClassificationPlan(links.map(link => ({ id: link.documento_id, category: partyDocumentCategory(link), manual: link.clasificacion_automatica === false })), extraction.tipos_documentales),
         errores: [...sourceErrors, ...(extraction.errores || [])],
         documentos_curp: extraction.documentos_curp || [],
         documentos_csf: extraction.documentos_csf || [],

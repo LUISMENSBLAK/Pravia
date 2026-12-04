@@ -3,7 +3,7 @@ import { hasValidIdentifierStructure } from './mexicanIdentity';
 import { mrzCheckDigit, readInePrintedValidity } from './machineReadableIdentity';
 
 export type PartySource = 'INE' | 'PASSPORT' | 'CURP' | 'CSF' | 'BIRTH' | 'MARRIAGE' | 'ADDRESS' | 'GENERAL';
-type SourceDocument = { documentoId: string; tipoDocumento?: string; nombreOriginal: string };
+type SourceDocument = { documentoId: string; tipoDocumento?: string; nombreOriginal: string; clasificacionAutomatica?: boolean };
 export const normalizeDocumentText = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
 export function partySource(label: string): PartySource | undefined {
   const text = normalizeDocumentText(label);
@@ -21,13 +21,13 @@ export function partySource(label: string): PartySource | undefined {
  * This only routes supplemental readers; their results still need evidence. */
 export function partySupplementalReaderKind(declared: string, filename: string): string {
   if (declared === 'INE') return 'IDENTIFICACION';
-  if (declared !== 'OTRO' && declared !== 'IDENTIFICACION') return declared;
+  if (declared !== 'OTRO' && declared !== 'OTROS' && declared !== 'IDENTIFICACION') return declared;
   const source = partySource(filename);
   if (source === 'PASSPORT') return 'PASAPORTE';
   if (source === 'CSF') return 'CONSTANCIA_FISCAL';
   if (source === 'CURP') return 'CURP';
   if (source === 'INE') return 'IDENTIFICACION';
-  return source ? 'OTRO' : declared;
+  return source || declared === 'OTROS' ? 'OTRO' : declared;
 }
 
 /** Read the labelled date in the registrant section only. The printed
@@ -70,13 +70,24 @@ export function partyDocumentSources(documents: SourceDocument[], readings: Arra
   for (const doc of documents) {
     const kind = partySource(doc.tipoDocumento || '') || partySource(doc.nombreOriginal);
     if (kind) sources.set(doc.documentoId, { kind, name: doc.nombreOriginal,
-      ...(partySource(doc.tipoDocumento || '') === 'ADDRESS' ? { explicitAddress: true } : {}) });
+      ...(partySource(doc.tipoDocumento || '') === 'ADDRESS' && !doc.clasificacionAutomatica ? { explicitAddress: true } : {}) });
   }
+  const recognized = new Map<string, Set<PartySource>>();
   for (const reading of readings) {
     if (!reading.documento_id || !reading.tipo_documental) continue;
     const kind = partySource(reading.tipo_documental);
-    const root = documents.find(doc => doc.documentoId === reading.documento_id || reading.documento_id!.startsWith(`${doc.documentoId}:`));
-    if (kind && root && !sources.has(reading.documento_id)) sources.set(reading.documento_id, { kind, name: reading.documento_id === root.documentoId ? root.nombreOriginal : `${root.nombreOriginal} · ${reading.documento_id.slice(root.documentoId.length + 1)}` });
+    if (!kind) continue;
+    const kinds = recognized.get(reading.documento_id) || new Set<PartySource>();
+    kinds.add(kind); recognized.set(reading.documento_id,kinds);
+  }
+  for (const [id,kinds] of recognized) {
+    const root = documents.find(doc => doc.documentoId === id || id.startsWith(`${doc.documentoId}:`));
+    if (!root) continue;
+    // A filename is not a classification. Give consistent content priority;
+    // never rank conflicting source types by their position in the batch.
+    if (id === root.documentoId && partySource(root.tipoDocumento || '') && !root.clasificacionAutomatica) continue;
+    if (kinds.size !== 1) { sources.delete(id); continue; }
+    sources.set(id, {kind:[...kinds][0],name:id === root.documentoId ? root.nombreOriginal : `${root.nombreOriginal} · ${id.slice(root.documentoId.length+1)}`});
   }
   return sources;
 }
@@ -195,14 +206,17 @@ export function consolidatePartyDocuments(fields: ExtractionField[], sources: So
     for (const field of doubtful) {
       const id = field.documento_id!;
       const candidate = candidates.find(name => name.id === id);
-      const clearAnchor = anchorSource && anchorSource.own.every(part => part.confianza === 'LECTURA_CLARA');
+      const clearlyRead = (parts: ExtractionField[]) => [...new Set(parts.map(part => part.campo))].every(key => parts.some(part => part.campo === key && part.confianza === 'LECTURA_CLARA'));
+      // A matching supplemental OCR reading with lower confidence cannot erase
+      // an independently clear reading of the same name part.
+      const clearAnchor = anchorSource?.unambiguous && clearlyRead(anchorSource.own);
       const linked = clearAnchor && candidate && candidate.id !== anchorSource.id && candidate.key === anchorSource.key && candidate.unambiguous;
       // A labelled RFC in the fiscal document can link it without relying
       // on that same OCR's weak CURP, but only if independently confirmed by
       // a generales form already tied to the same complete, clear name.
       const fiscalRfcs = input.filter(item => item.campo === 'rfc' && item.documento_id === id && hasValidIdentifierStructure('rfc', canonicalExtractedValue('rfc',item.valor))).map(item => canonicalExtractedValue('rfc',item.valor));
       const linkedByRfc = Boolean(byId(field) === 'CSF' && clearAnchor && new Set(fiscalRfcs).size === 1 &&
-        candidates.some(name => name.id !== id && sources.get(name.id)?.kind === 'GENERAL' && name.key === anchorSource.key && name.unambiguous && name.own.every(part => part.confianza === 'LECTURA_CLARA') &&
+        candidates.some(name => name.id !== id && sources.get(name.id)?.kind === 'GENERAL' && name.key === anchorSource.key && name.unambiguous && clearlyRead(name.own) &&
           input.some(item => item.campo === 'rfc' && item.documento_id === name.id && item.confianza === 'LECTURA_CLARA' && canonicalExtractedValue('rfc',item.valor) === fiscalRfcs[0])));
       const matchingCurpSameSource = clearCurps.some(clear => clear.documento_id === id && curpValue(clear) === trustedCurp);
       if (!linked && !linkedByRfc && !matchingCurpSameSource && !excludedDocumentIds.includes(id)) excludedDocumentIds.push(id);
@@ -383,11 +397,20 @@ export function resolvePartyAddresses(addresses: Address[], sources: Sources, pr
   const completeIne = eligible.filter(item => item.kind === 'INE' && item.tipo_sugerido !== 'FISCAL' && noKnownHolderMismatch(item) &&
     (['numero_exterior', 'colonia', 'municipio', 'estado'] as const).every(key => !isAbsentDocumentValue(item[key])) &&
     /^\d{5}$/.test(item.codigo_postal?.trim() || ''));
+  // Two passes over the same INE can omit locality or interior in one
+  // reading. Prefer an actual, more complete reading, never a composite.
+  // If a shared component differs, or the sources differ, keep the conflict.
+  const matchingIne = completeIne.find(candidate => candidate.documento_id && completeIne.every(other =>
+    other.documento_id === candidate.documento_id && keys.every(key => isAbsentDocumentValue(other[key]) ||
+      compareName(other[key]!) === compareName(candidate[key] || ''))));
   const groups = personType === 'MORAL'
     ? [classifiedAndConfirmed, confirmedProofs, explicitAddresses, !fiscalFileUnavailable && fiscal && ![...sources.values()].some(item => item.kind === 'ADDRESS') ? [fiscal] : []]
-    : [classifiedAndConfirmed, confirmedProofs, explicitAddresses, completeIne, fiscal ? [fiscal] : fiscalAddresses, generals];
+    : [classifiedAndConfirmed, confirmedProofs, explicitAddresses, matchingIne ? [matchingIne] : completeIne, fiscal ? [fiscal] : fiscalAddresses, generals];
   const residential = firstUnambiguous(groups.find(group => group.length) || []);
   const observations = new Set<string>();
+  if (personType === 'FISICA' && !residential && completeIne.length > 1 && !confirmedProofs.length && !explicitAddresses.length) {
+    observations.add('Las lecturas del domicilio de la INE no coinciden. Coteja el original antes de completar el domicilio particular.');
+  }
   const present = (value: string | undefined) => !isAbsentDocumentValue(value);
   const compareAddressPart = (value: string) => normalizeDocumentText(value).replace(/^(?:CALLE|C) /, '').replace(/^NAY$/, 'NAYARIT');
   const summarize = (candidate: NonNullable<typeof residential>) => {

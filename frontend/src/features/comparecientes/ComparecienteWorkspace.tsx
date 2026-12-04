@@ -224,6 +224,7 @@ export function ComparecienteWorkspace() {
     createMode ? "ready" : "loading",
   );
   const [sessionId, setSessionId] = useState("");
+  const [suggestions, setSuggestions] = useState<{ owner: string; categories: Record<string,string> }>({ owner: '', categories: {} });
   const [temporaryDocuments, setTemporaryDocuments] = useState<
     WorkspaceDocument[]
   >([]);
@@ -297,9 +298,11 @@ export function ComparecienteWorkspace() {
             mimeType: link.documento.mime_type,
             size: link.documento.size_bytes,
             category: classificationKey(link),
+            automatic: link.clasificacion_automatica === true,
+            suggestedCategory: suggestions.owner === id ? suggestions.categories[link.documento.id] : undefined,
             vigencia: link.vigencia || "VIGENTE",
           })),
-    [createMode, temporaryDocuments, item],
+    [createMode, temporaryDocuments, item, suggestions, id],
   );
   const canReadSources = createMode
     ? Boolean(user?.permissions?.includes("documentos.read"))
@@ -432,7 +435,8 @@ export function ComparecienteWorkspace() {
             name: response.documento.nombre_original,
             mimeType: file.type,
             size: file.size,
-            category: options.categoria,
+            category: response.documento.tipo_documento || options.categoria,
+            automatic: response.documento.clasificacion_automatica === true,
             temporary: true,
             vigencia: "VIGENTE",
           });
@@ -466,10 +470,13 @@ export function ComparecienteWorkspace() {
     setError("");
     try {
       if (document.temporary) {
-        await comparecientesService.classifyAssistedDocument(sessionId, document.id, options.categoria || document.category || 'OTROS');
-        setTemporaryDocuments(current => current.map(item => item.id === document.id ? { ...item, category: options.categoria || item.category } : item));
+        await comparecientesService.classifyAssistedDocument(sessionId, document.id, options.categoria || document.category || 'OTROS', vigencia, options.replaceDocumentId);
+        setTemporaryDocuments(current => current.map(item => item.id === document.id
+          ? { ...item, category: options.categoria || item.category, vigencia, suggestedCategory: undefined, automatic: false }
+          : item.id === options.replaceDocumentId ? { ...item, vigencia: 'HISTORICO' } : item));
       } else {
         await comparecientesService.classifyDocument(id, document.id, vigencia, options);
+        setSuggestions(current => ({ ...current, categories: Object.fromEntries(Object.entries(current.categories).filter(([key]) => key !== document.id)) }));
         await refreshDocuments();
       }
       setExtractionState("");
@@ -532,36 +539,7 @@ export function ComparecienteWorkspace() {
       if (proposal[source] && !mappedSources[target])
         mappedSources[target] = proposal[source];
     }
-    for (const address of response.domicilios_detectados || []) {
-      const prefix =
-        address.tipo_sugerido === "FISCAL"
-          ? "dom_fiscal"
-          : address.tipo_sugerido === "COMPROBADO"
-            ? "dom_particular"
-            : "";
-      if (!prefix) continue;
-      const fields: Record<string, string> = {
-        calle: "calle",
-        numero_exterior: "exterior",
-        numero_interior: "interior",
-        colonia: "colonia",
-        codigo_postal: "codigo_postal",
-        municipio: "municipio",
-        ciudad: "localidad",
-        localidad: "localidad",
-        estado: "estado",
-        pais: "pais",
-      };
-      for (const [source, target] of Object.entries(fields)) {
-        if (address[source] && !values[`${prefix}_${target}`])
-          values[`${prefix}_${target}`] = address[source];
-        if (address[source] && !mappedSources[`${prefix}_${target}`])
-          mappedSources[`${prefix}_${target}`] = {
-            fuente: address.fuente,
-            estado: "PENDIENTE_CONFIRMACION",
-          };
-      }
-    }
+    // Only the server's holder- and hierarchy-checked address proposals can populate the form.
     const safeValues = Object.fromEntries(
       Object.entries(values).filter(
         ([key, value]) =>
@@ -638,11 +616,19 @@ export function ComparecienteWorkspace() {
       const response = createMode
         ? await comparecientesService.extractAssisted(
             sessionId,
-            documents.map((document) => document.id),
+            documents.filter(document => document.vigencia !== 'HISTORICO').map(document => document.id),
             draft.tipo_persona,
           )
         : await comparecientesService.extractExisting(id);
       setExtractionState("Completando información");
+      const detected: Array<{id:string;category:string;occupied:boolean}> = response.clasificaciones || [];
+      if (createMode) {
+        setTemporaryDocuments(current => current.map(doc => {
+          const suggestion = detected.find(row => row.id === doc.id);
+          if (!suggestion) return { ...doc, suggestedCategory: undefined };
+          return suggestion.occupied ? { ...doc, suggestedCategory: suggestion.category } : { ...doc, category: suggestion.category, automatic: true, suggestedCategory: undefined };
+        }));
+      } else setSuggestions({ owner: id, categories: Object.fromEntries(detected.map(row => [row.id, row.category])) });
       applyExtraction(response);
       setExtractionState("Listo · revisa los datos propuestos");
     } catch (err) {
