@@ -196,6 +196,8 @@ export function ComparecienteWorkspace() {
   const navigate = useNavigate();
   const location = useLocation();
   const { user } = useAuth();
+  const resumeKey = createMode && user?.id && user.organization?.id
+    ? `pravia:alta:${user.organization.id}:${user.id}:${location.search}` : "";
   const creationContext = useMemo(
     () =>
       createMode ? resolveExpedienteCreationContext(location.search) : null,
@@ -398,6 +400,7 @@ export function ComparecienteWorkspace() {
       creationContext?.expedienteId,
     );
     setSessionId(response.session.id);
+    if (resumeKey) try { sessionStorage.setItem(resumeKey, response.session.id); } catch { /* Storage may be disabled. */ }
     return response.session.id;
   };
   const refreshDocuments = async () => {
@@ -591,11 +594,53 @@ export function ComparecienteWorkspace() {
       alerts: Array.from(new Set<string>([...(response.alertas || nested._ia_alertas || response.resultado?.alertas || []),
         ...(response.conflicts || response.conflictos || nested._ia_conflictos || []).map((item: { motivo?: string }) => item.motivo).filter(Boolean)])),
       curpDocuments: response.documentos_curp || response.resultado?.documentos_curp || nested._ia_documentos_curp || [],
-      csfDocuments: response.documentos_csf || response.resultado?.documentos_csf || [],
+      csfDocuments: response.documentos_csf || response.resultado?.documentos_csf || nested._ia_documentos_csf || [],
       structure: response.estructura_persona_moral || nested._ia_estructura_persona_moral || response.resultado?.estructura_persona_moral || null,
     });
     setDirty(true);
   };
+  const clearRememberedDraft = () => {
+    if (resumeKey) try { sessionStorage.removeItem(resumeKey); } catch { /* Storage may be disabled. */ }
+  };
+  useEffect(() => {
+    if (!resumeKey) return;
+    let remembered = '';
+    try { remembered = sessionStorage.getItem(resumeKey) || ''; } catch { return; }
+    if (!remembered) return;
+    const request = new AbortController();
+    setStatus("loading");
+    void comparecientesService.assistedDraft(remembered, request.signal).then(({ session }) => {
+      if (request.signal.aborted) return;
+      if (!["BORRADOR","PENDIENTE_CONFIRMACION","FALLIDO","EN_EXTRACCION"].includes(session.estatus)) {
+        clearRememberedDraft();
+        return;
+      }
+      setSessionId(session.id);
+      setDraft(current => ({ ...current, tipo_persona: session.tipo_persona === "MORAL" ? "MORAL" : "FISICA" }));
+      const restored = session.cargasTemporales.filter(doc => ['TEMPORAL','PROCESADO'].includes(doc.estado));
+      setTemporaryDocuments(restored.map(doc => ({
+        id: doc.id, name: doc.nombre_original, mimeType: doc.mime_type, size: doc.tamano_bytes,
+        category: doc.tipo_documento, automatic: doc.clasificacion_automatica, vigencia: doc.vigencia, temporary: true,
+      })));
+      const activeIds = new Set(restored.filter(doc => doc.vigencia !== 'HISTORICO').map(doc => doc.id));
+      const saved = { ...session.borrador_json };
+      const evidence = { ...(saved._ia_propuesta as Record<string,FieldEvidence> || {}) };
+      for (const [field, source] of Object.entries(evidence)) {
+        if (source.documento_id && !activeIds.has(source.documento_id.split(':')[0])) {
+          if (saved[field] === source.valor) delete saved[field];
+          delete evidence[field];
+        }
+      }
+      if (saved._ia_propuesta) applyExtraction({ borrador_actualizado: { ...saved, _ia_propuesta:evidence } });
+    }).catch(err => {
+      if (request.signal.aborted) return;
+      if ([403,404].includes(Number(err?.status))) clearRememberedDraft();
+      else setError("No pudimos recuperar el borrador. Recarga para volver a intentar.");
+    }).finally(() => { if (!request.signal.aborted) setStatus("ready"); });
+    return () => request.abort();
+    // The authenticated draft is rehydrated once for each account/context.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resumeKey]);
   const decideExtractionConflict = (field: string, decision: "UPDATE" | "KEEP") => {
     const conflict = extractionConflicts.find((entry) => entry.field === field);
     if (!conflict) return;
@@ -630,7 +675,7 @@ export function ComparecienteWorkspace() {
         }));
       } else setSuggestions({ owner: id, categories: Object.fromEntries(detected.map(row => [row.id, row.category])) });
       applyExtraction(response);
-      setExtractionState("Listo · revisa los datos propuestos");
+      setExtractionState(response.errores?.length ? "" : "Listo · revisa los datos propuestos");
     } catch (err) {
       setExtractionState("");
       setError(
@@ -679,6 +724,7 @@ export function ComparecienteWorkspace() {
           draft,
           documents.map((document) => document.id),
         );
+        clearRememberedDraft();
         if (ownershipContext) {
           navigate(ownershipContext.returnPath, {
             replace: true,
@@ -742,6 +788,7 @@ export function ComparecienteWorkspace() {
         /* TTL y compensación garantizan limpieza diferida */
       }
     }
+    clearRememberedDraft();
     navigate(safeReturn || "/comparecientes");
   };
   if (status === "loading")
@@ -910,6 +957,7 @@ export function ComparecienteWorkspace() {
               canExtract={canExtract}
               busy={busy}
               extractionState={extractionState}
+              retryExtraction={createMode && Boolean(extractionReview?.errors.length)}
               previewSource={canReadSources ? previewSource : undefined}
               onUpload={upload}
               onDelete={remove}

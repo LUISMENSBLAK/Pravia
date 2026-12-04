@@ -10,18 +10,18 @@ const mimeType = 'application/vnd.openxmlformats-officedocument.wordprocessingml
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 test.use({ video: 'off', trace: 'off', screenshot: 'off' });
 
-async function synthetic() {
+async function synthetic(phone = 'Revisar comprobante') {
   const zip = new JSZip();
   const lines = ['ANEXO 3: PRUEBA SIN VALIDEZ', 'Apellido paterno: PRUEBA', 'Nombre(s): ELENA', 'Datos generales',
-    'Estado civil (Marital Status): Soltera', 'Correo electrónico: general.form@example.test', 'Celular: Revisar comprobante'];
+    'Estado civil (Marital Status): Soltera', 'Correo electrónico: general.form@example.test', 'Celular: ' + phone];
   zip.file('word/document.xml', `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${lines.map(text => `<w:p><w:r><w:t>${text}</w:t></w:r></w:p>`).join('')}</w:body></w:document>`);
   zip.file('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>');
   zip.file('_rels/.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>');
   return zip.generateAsync({ type: 'nodebuffer' });
 }
 
-for (const mode of ['synthetic','original','batch']) {
-  const original = mode !== 'synthetic';
+for (const mode of ['synthetic','original','batch','retry']) {
+  const original = mode === 'original' || mode === 'batch';
   test(`PF-03/PF-04/PF-09 · alta asistida · ${mode}`, async ({ browser, request }, info) => {
     const privatePath = process.env.PRAVIA_PF03_PRIVATE_DOCX;
     test.skip(process.env.PRAVIA_PF03_QA !== '1' || (original && !privatePath), 'Requiere QA local explícito y ruta privada para el original.');
@@ -47,6 +47,51 @@ for (const mode of ['synthetic','original','batch']) {
       await page.getByRole('button', { name: 'Iniciar sesión', exact: true }).click();
       await expect(page).toHaveURL(/\/mi-dia$/);
       await page.goto('/comparecientes/nuevo');
+      if (mode === 'retry') {
+        const firstName = 'QA-correo.docx', secondName = 'QA-telefono.docx';
+        const legalPhone = '5550100100';
+        await page.locator('input[type=file]').setInputFiles([
+          {name:firstName,mimeType,buffer:await synthetic()},
+          {name:secondName,mimeType,buffer:await synthetic(legalPhone)},
+        ]);
+        await expect(page.getByRole('button',{name:`Previsualizar ${secondName}`})).toBeVisible();
+        const pending = await db.cargaTemporalDocumento.findFirstOrThrow({where:{organization_id,nombre_original:secondName}});
+        const sessionId = pending.alta_session_id!;
+        const read = () => page.waitForResponse(item => new URL(item.url()).pathname.endsWith('/altas/'+sessionId+'/extraer') && item.request().method()==='POST');
+        const clear = async() => {
+          const cancelled=page.waitForResponse(r=>new URL(r.url()).pathname.endsWith('/altas/'+sessionId)&&r.request().method()==='DELETE');
+          await page.getByRole('button',{name:'Cancelar',exact:true}).click();
+          expect((await cancelled).ok()).toBe(true);
+        };
+        try {
+          // Simulate an integrity failure only on the synthetic second upload.
+          await db.cargaTemporalDocumento.update({where:{id:pending.id},data:{sha256:'f'.repeat(64)}});
+          try {
+            const extraction=read();
+            await page.getByRole('button',{name:'Extraer información con IA'}).click();
+            const result=await extraction;
+            expect(result.status()).toBe(200);
+            expect(await result.json()).toMatchObject({procesados:1,reutilizados:0,errores:[{documento_id:pending.id}]});
+            await expect(page.getByLabel('Correo electrónico',{exact:true})).toHaveValue('general.form@example.test');
+          } finally {
+            await db.cargaTemporalDocumento.update({where:{id:pending.id},data:{sha256:pending.sha256}});
+          }
+          const resumed=page.waitForResponse(r=>new URL(r.url()).pathname.endsWith('/altas/'+sessionId)&&r.request().method()==='GET');
+          await page.reload();
+          expect((await resumed).ok()).toBe(true);
+          expect((await (await resumed).json()).session.borrador_json).not.toHaveProperty('_ia_checkpoint_v1');
+          await expect(page.getByLabel('Correo electrónico',{exact:true})).toHaveValue('general.form@example.test');
+          await expect(page.getByRole('button',{name:`Abrir fuente de Correo electrónico: ${firstName}`})).toBeVisible();
+          const retry=read();
+          await page.getByRole('button',{name:'Reintentar extracción pendiente'}).click();
+          const response=await retry;
+          expect(response.status()).toBe(200);
+          expect(await response.json()).toMatchObject({procesados:1,reutilizados:1,errores:[]});
+          await expect(page.getByLabel('Teléfono',{exact:true})).toHaveValue(legalPhone);
+          await expect(page.getByLabel('Correo electrónico',{exact:true})).toHaveValue('general.form@example.test');
+        } finally { await clear(); }
+        return;
+      }
       if (mode === 'batch') {
         const files = JSON.parse(await readFile(process.env.PRAVIA_PF09_MANIFEST!, 'utf8')).documents as Array<{path:string}>;
         expect(files.length).toBe(6);

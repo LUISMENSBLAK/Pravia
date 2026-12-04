@@ -83,7 +83,7 @@ import { ComparecienteAltaSessionService } from './comparecienteAltaSession.serv
 
 describe('H3-F-001 · alta asistida canónica', () => {
   beforeEach(() => { fixture.reset(); vi.clearAllMocks(); });
-  it('PF-11 · reproduce que una segunda extracción vuelve a enviar una fuente ya procesada', async () => {
+  it('PF-11 · reutiliza la evidencia procesada tras una extracción parcial', async () => {
     const docs = ['complete', 'pending'].map(id => ({
       id, nombre_original: id + '.pdf', tipo_documento: id === 'complete' ? 'GENERALES' : 'OTROS',
       mime_type: 'application/pdf', storage_key_temporal: 'private/' + id, organization_id: ids.organization,
@@ -96,12 +96,15 @@ describe('H3-F-001 · alta asistida canónica', () => {
     network.extract
       .mockResolvedValueOnce({ proveedor: 'QA', modelo: 'QA', alertas: [], campos: [savedField],
         errores: [{ documento_id: 'pending', nombre: 'pending.pdf', code: 'QA_FAILURE', error: 'Interrupción simulada' }] })
-      .mockResolvedValueOnce({ proveedor: 'QA', modelo: 'QA', alertas: [], campos: [savedField] });
+      .mockResolvedValueOnce({ proveedor: 'QA', modelo: 'QA', alertas: [], campos: [] });
     const first = await ComparecienteAltaSessionService.extraerDatosConIA(ids.session, docs.map(d=>d.id), undefined, 'initial');
     expect(first).toMatchObject({procesados: 1, errores: [{documento_id: 'pending'}], values: {correo: 'qa@example.test'}});
     expect(fixture.db.cargaTemporalDocumento.update.mock.calls.map(([args]: any[]) => args.where.id)).toEqual(['complete']);
-    await ComparecienteAltaSessionService.extraerDatosConIA(ids.session, docs.map(d=>d.id), undefined, 'retry');
-    expect(network.extract.mock.calls[1][0].map((document: {documentoId:string}) => document.documentoId)).toEqual(['complete', 'pending']);
+    const retry = await ComparecienteAltaSessionService.extraerDatosConIA(ids.session, docs.map(d=>d.id), undefined, 'retry');
+    expect(network.extract.mock.calls[1][0].map((document: {documentoId:string}) => document.documentoId)).toEqual(['pending']);
+    expect(network.downloadFile.mock.calls.flat().filter(path => path === 'private/complete')).toHaveLength(1);
+    expect(retry).toMatchObject({procesados:1, reutilizados:1, errores:[], propuesta:{correo:{documento_id:'complete',valor:'qa@example.test'}}});
+    expect(retry.borrador_actualizado).not.toHaveProperty('_ia_checkpoint_v1');
   });
   it('no elimina datos manuales ausentes ni deduce la autoridad del nombre de un archivo', async () => {
     fixture.getSession().borrador_json = { telefono: '3111234567', correo: 'qa@example.test', regimen_matrimonial: 'SEPARACION' };

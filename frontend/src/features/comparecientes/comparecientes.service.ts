@@ -47,6 +47,11 @@ export const comparecientesService = {
   update(id: string, input: Record<string, unknown>) { return apiRequest(`/comparecientes/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(input) }); },
   resolveConflict(id: string, sourceId: string, action: 'CONSERVAR_ACTUAL' | 'ACTUALIZAR') { return apiRequest(`/comparecientes/${encodeURIComponent(id)}/provenance/${encodeURIComponent(sourceId)}/resolve`, { method: 'PATCH', body: JSON.stringify({ action }) }); },
   startAssisted(type: string, originExpedienteId?: string | null) { return apiRequest<{ session: { id: string } }>('/comparecientes/altas', { method: 'POST', body: JSON.stringify({ tipo_persona: type, idempotency_key: globalThis.crypto?.randomUUID?.() || String(Date.now()), origen_expediente_id: originExpedienteId || undefined }) }); },
+  assistedDraft(sessionId: string, signal?: AbortSignal) {
+    return apiRequest<{ session: { id: string; estatus: string; tipo_persona: NewComparecienteDraft['tipo_persona']; borrador_json: Record<string, unknown>; cargasTemporales: Array<{
+      id: string; nombre_original: string; mime_type: string; tamano_bytes: number; tipo_documento: string; clasificacion_automatica?: boolean; estado: string; vigencia: 'VIGENTE'|'HISTORICO';
+    }> } }>(`/comparecientes/altas/${encodeURIComponent(sessionId)}`, { signal });
+  },
   uploadAssisted(sessionId: string, file: File, type = 'OTRO') { const body = new FormData(); body.set('archivo', file); body.set('tipo_documento', type); return apiRequest<{ documento: { id: string; nombre_original: string; tipo_documento?: string; clasificacion_automatica?: boolean } }>(`/comparecientes/altas/${sessionId}/documentos`, { method: 'POST', body }); },
   extractAssisted(sessionId: string, ids: string[], type: NewComparecienteDraft['tipo_persona']) { const requestKey=crypto.randomUUID(); return apiRequest<any>(`/comparecientes/altas/${sessionId}/extraer`, { method: 'POST', headers:{'Idempotency-Key':requestKey}, body: JSON.stringify({ documentos: ids, request_key: requestKey, tipo_persona: type }) }); },
   confirmAssisted(sessionId: string, draft: NewComparecienteDraft, ids: string[]) { return apiRequest<{ compareciente: { id: string } }>(`/comparecientes/altas/${sessionId}/confirmar`, { method: 'POST', body: JSON.stringify({

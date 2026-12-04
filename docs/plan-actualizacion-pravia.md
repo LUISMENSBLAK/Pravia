@@ -52,7 +52,7 @@ La [política de fuentes](../backend/src/domain/propertyDocumentPolicy.ts) admit
 | PF-08 | Parcial. Categorías independientes e historial en maestro. Validar cupo en alta y maestro, confirmación y dos documentos del mismo tipo con nombres distintos. |
 | PF-09 | [Criterio del lote verificado el 4 de diciembre](PRAVIA_VALIDACION_ORIGINALES_20261204.md): seis originales cargados juntos con nombres neutros; seis categorías correctas en el alta local, conservadas en PostgreSQL. |
 | PF-10 | Parcial. Historial permite conservar originales; probar que reemplazar comprobante propone solo domicilio y no altera otros campos. |
-| PF-11 | Parcial. Los fallidos permanecen reintentables; falta acreditar reanudación persistente por documento y campo tras recargar, sin repetir consolidados. |
+| PF-11 | [Reintento del alta verificado localmente](PRAVIA_PF11_REINTENTO_DOCUMENTAL.md): la recarga recupera errores, archivos y propuestas; el reintento procesa la fuente pendiente y conserva la procedencia del dato ya leído. |
 | PF-12 | Brecha. Homologar ocupación libre, actividad y giro contra catálogos oficiales separados, conservar clave y vigencia. |
 | PF-13 | Por verificar. Mantener nacionalidad, situación migratoria y residencia fiscal separadas de extremo a extremo; no inferir residencia desde un permiso. |
 | PF-14 | Parcial. Panel de cónyuge y relación existentes; verificar alta simple/vinculada, evidencia privada y consumo por formatos. |

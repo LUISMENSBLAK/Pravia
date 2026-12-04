@@ -18,6 +18,7 @@ import { generatedOriginNotice, independentPartyEvidence } from './partyDocument
 import { classifyPartyDocument, occupiedPartyDocumentError, partyClassificationPlan, partyDocumentSingleSlot } from '../domain/partyDocumentClassification';
 import { cotejarIneCurp } from '../domain/ineCurpCotejo';
 import { detectPartyUpload } from './partyUploadClassification';
+import { EXTRACTION_CHECKPOINT_KEY, privateCheckpoint, loadPartyCheckpoint, combinePartyCheckpoint, makePartyCheckpoint } from './partyExtractionCheckpoint';
 import { PlatformDomainError } from '../platform/platform.errors';
 import { requireActorContext } from '../auth/actorContext';
 import { enqueueComparecienteCreatedTx } from './complianceScreening.service';
@@ -132,7 +133,7 @@ export class ComparecienteAltaSessionService {
   }
 
   /**
-   * Obtiene la sesión activa y renueva el timestamp de actividad
+   * Obtiene la sesión activa sin alterar el punto de avance de una extracción.
    */
   static async obtenerSesion(sessionId: string) {
     const sesion = await prisma.comparecienteAltaSession.findUnique({
@@ -154,11 +155,6 @@ export class ComparecienteAltaSessionService {
       throw new Error('La sesión de alta ha expirado');
     }
 
-    await prisma.comparecienteAltaSession.update({
-      where: { id: sessionId },
-      data: { ultima_actividad_at: new Date() }
-    });
-
     return sesion;
   }
 
@@ -167,15 +163,16 @@ export class ComparecienteAltaSessionService {
    */
   static async actualizarBorrador(sessionId: string, datosParciales: any) {
     const sesion = await this.obtenerSesion(sessionId);
+    if (sesion.estatus === 'EN_EXTRACCION') throw new PlatformDomainError('DOCUMENT_EXTRACTION_IN_PROGRESS', 'Espera a que termine la lectura actual.', 409);
     const borradorActual = (sesion.borrador_json as any) || {};
 
     const borradorActualizado = {
       ...borradorActual,
-      ...datosParciales
+      ...Object.fromEntries(Object.entries(datosParciales || {}).filter(([key]) => !key.startsWith('_ia_')))
     };
 
     return await prisma.comparecienteAltaSession.update({
-      where: { id: sessionId },
+      where: { id: sessionId, estatus: sesion.estatus },
       data: {
         borrador_json: borradorActualizado,
         tipo_persona: datosParciales.tipo_persona || sesion.tipo_persona,
@@ -358,18 +355,39 @@ export class ComparecienteAltaSessionService {
       throw new Error('No hay documentos válidos en la sesión para analizar.');
     }
 
-    await prisma.comparecienteAltaSession.update({
-      where: { id: sessionId },
-      data: { estatus: 'EN_EXTRACCION' }
-    });
+    const lease = new Date();
+    const staleBefore = new Date(lease.getTime() - 15 * 60_000);
+    if (!['BORRADOR', 'PENDIENTE_CONFIRMACION', 'FALLIDO', 'EN_EXTRACCION'].includes(sesion.estatus) ||
+      (sesion.estatus === 'EN_EXTRACCION' && sesion.ultima_actividad_at >= staleBefore)) {
+      throw new PlatformDomainError('DOCUMENT_EXTRACTION_IN_PROGRESS','La lectura ya está en curso o el borrador se cerró.',409);
+    }
+    try {
+      await prisma.comparecienteAltaSession.update({
+        where: { id: sessionId, estatus: sesion.estatus,
+          ...(sesion.estatus === 'EN_EXTRACCION' ? { ultima_actividad_at: { lt: staleBefore } } : {}) },
+        data: { estatus: 'EN_EXTRACCION', ultima_actividad_at: lease }
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+        throw new PlatformDomainError('DOCUMENT_EXTRACTION_IN_PROGRESS','La lectura ya está en curso. Recarga el borrador.',409);
+      }
+      throw error;
+    }
+    try {
 
     // ── 1. DESCARGAR Y VALIDAR TODOS LOS ARCHIVOS REALES ──────────────────────
+    const profile = selectedType || sesion.tipo_persona || 'FISICA';
+    const checkpoint = optionalBuffer ? undefined : loadPartyCheckpoint(sesion.borrador_json, profile, cargasTemporales);
+    const completed = new Set(checkpoint?.sources.filter(source => source.complete).map(source => source.id) || []);
+    const reused = cargasTemporales.filter(carga => completed.has(carga.id) && carga.estado === 'PROCESADO');
+    const reusedIds = new Set(reused.map(carga => carga.id));
     const recuperados: DocumentoParaExtraccion[] = [];
     const erroresCarga: any[] = [];
 
     for (const carga of cargasTemporales) {
       try {
         assertDocumentarySourceScope(actor.organizationId, carga.organization_id);
+        if (reusedIds.has(carga.id)) continue;
         let buffer: Buffer | undefined;
 
         // Si se proporcionó un buffer externo y hay solo un doc, usarlo
@@ -403,8 +421,7 @@ export class ComparecienteAltaSessionService {
     const evidence = await independentPartyEvidence(prisma, actor.organizationId, recuperados);
     const documentosParaIA = evidence.accepted;
     const originAlerts = evidence.ignored.map(document => generatedOriginNotice(document.nombreOriginal));
-    if (documentosParaIA.length === 0) {
-      await prisma.comparecienteAltaSession.update({ where: { id: sessionId }, data: { estatus: 'FALLIDO' } });
+    if (documentosParaIA.length === 0 && !reused.length) {
       throw new Error(originAlerts.length ? 'Los formatos generados por PRAVIA no son fuentes independientes. Adjunta el documento original.' :
         'No fue posible ejecutar la extracción documental con IA. ' +
         'Ningún documento pudo descargarse correctamente. Los campos permanecen sin cambios.'
@@ -413,20 +430,18 @@ export class ComparecienteAltaSessionService {
 
     // ── 2. LLAMADA ÚNICA A OPENAI CON TODOS LOS DOCUMENTOS ───────────────────
     // Si falla, el error se propaga sin fallback
-    let resultadoIA: DocumentExtractionResult;
-    try {
-      const operationId = `compareciente-alta-extraction:${actor.organizationId}:${sesion.id}:${requestKey}`;
-      resultadoIA = await extraerMultiplesDocumentos(documentosParaIA, {
-        actor, idempotencyKey: operationId, traceId: operationId, fullProfile: true,
-      });
-    } catch (error: any) {
-      await prisma.comparecienteAltaSession.update({ where: { id: sessionId }, data: { estatus: 'FALLIDO' } });
-      throw error;
-    }
+    const operationId = `compareciente-alta-extraction:${actor.organizationId}:${sesion.id}:${requestKey}`;
+    const newResult: DocumentExtractionResult | undefined = documentosParaIA.length ? await extraerMultiplesDocumentos(documentosParaIA, {
+      actor, idempotencyKey: operationId, traceId: operationId, fullProfile: true,
+    }) : undefined;
+    const resultadoIA = combinePartyCheckpoint(checkpoint?.result, newResult);
 
     // ── 3. CONSOLIDAR CAMPOS CON TRAZABILIDAD ─────────────────────────────────
     const personType = (selectedType || sesion.tipo_persona || resultadoIA.tipo_persona_detectado || 'FISICA') as 'FISICA' | 'MORAL';
-    const sources = partyDocumentSources(documentosParaIA, resultadoIA.tipos_documentales);
+    const reusedSources = reused.map(doc => ({ documentoId: doc.id, nombreOriginal: doc.nombre_original,
+      tipoDocumento: doc.tipo_documento, clasificacionAutomatica: doc.clasificacion_automatica === true }));
+    const availableSources = [...reusedSources, ...documentosParaIA];
+    const sources = partyDocumentSources(availableSources, resultadoIA.tipos_documentales);
     const campos = resultadoIA.identificadores_ine?.cic && resultadoIA.identificadores_ine?.ocr ? resultadoIA.campos.filter(field => field.campo !== 'folio_identificacion') : resultadoIA.campos;
     const draftCurp = (sesion.borrador_json as { curp?: unknown } | null)?.curp;
     const cotejo = personType === 'FISICA' ? cotejarIneCurp(campos, { ine: resultadoIA.documentos_ine,
@@ -465,7 +480,11 @@ export class ComparecienteAltaSessionService {
     // The filename/upload category is not evidence of the issuing authority.
     // Only the sourced extraction may propose it (a passport may be foreign).
 
-    const borradorLimpio = { ...(sesion.borrador_json as any) || {} };
+    const borradorLimpio = privateCheckpoint(sesion.borrador_json);
+    const priorProposals = (borradorLimpio._ia_propuesta || {}) as Record<string, {valor?: unknown}>;
+    for (const [key, proposal] of Object.entries(priorProposals)) {
+      if (proposal.valor !== undefined && borradorLimpio[key] === proposal.valor) delete borradorLimpio[key];
+    }
     // Missing documentary evidence never deletes manually entered draft data.
 
     const borradorMejorado = {
@@ -500,10 +519,13 @@ export class ComparecienteAltaSessionService {
         vigencia: 'VIGENTE', estado: { in: ['TEMPORAL','PROCESADO'] } } });
       const plan = partyClassificationPlan(current.map(d => ({ id: d.id, category: d.tipo_documento, manual: d.clasificacion_automatica === false })),
         resultadoIA.tipos_documentales?.filter(t => documentosProcesados.some(d => d.documentoId === t.documento_id)));
+      const auto = new Map(plan.filter(item => !item.occupied).map(item => [item.id, item.category]));
+      const savedCheckpoint = makePartyCheckpoint(profile, cargasTemporales.map(doc => ({ ...doc, tipo_documento: auto.get(doc.id) || doc.tipo_documento })),
+        availableSources, new Set([...reusedIds, ...documentosProcesados.map(doc => doc.documentoId)]), resultadoIA);
       await tx.comparecienteAltaSession.update({
-        where: { id: sessionId, estatus: 'EN_EXTRACCION' },
-        data: { estatus: 'PENDIENTE_CONFIRMACION', borrador_json: JSON.parse(JSON.stringify(borradorMejorado)) as Prisma.InputJsonValue,
-          tipo_persona: resultadoIA.tipo_persona_detectado || sesion.tipo_persona }
+        where: { id: sessionId, estatus: 'EN_EXTRACCION', ultima_actividad_at: lease },
+        data: { estatus: 'PENDIENTE_CONFIRMACION', borrador_json: JSON.parse(JSON.stringify({ ...borradorMejorado, [EXTRACTION_CHECKPOINT_KEY]: savedCheckpoint })) as Prisma.InputJsonValue,
+          tipo_persona: personType }
       });
       for (const doc of documentosProcesados) {
         const detected = plan.find(item => item.id === doc.documentoId && !item.occupied);
@@ -516,6 +538,7 @@ export class ComparecienteAltaSessionService {
     return {
       success: true,
       procesados: documentosProcesados.length,
+      reutilizados: reused.length,
       clasificaciones,
       errores: erroresExtraccion,
       sesion_id: sessionId,
@@ -542,6 +565,15 @@ export class ComparecienteAltaSessionService {
       },
       borrador_actualizado: borradorMejorado
     };
+    } catch (error) {
+      try {
+        await prisma.comparecienteAltaSession.update({
+          where: { id: sessionId, estatus: 'EN_EXTRACCION', ultima_actividad_at: lease },
+          data: { estatus: 'FALLIDO' }
+        });
+      } catch { /* Do not overwrite a newer attempt or a cancelled session. */ }
+      throw error;
+    }
   }
 
 
@@ -1046,7 +1078,7 @@ export class ComparecienteAltaSessionService {
         data: {
           estatus: 'COMPLETADO',
           confirmado_at: new Date(),
-          borrador_json: { ...currentDraft, _resultado_compareciente_id: compareciente.id, _resultado_docs_integrados_count: docsIntegradosCount }
+          borrador_json: { ...privateCheckpoint(currentDraft), _resultado_compareciente_id: compareciente.id, _resultado_docs_integrados_count: docsIntegradosCount } as Prisma.InputJsonValue
         }
       });
       await tx.auditLog.create({ data: {
@@ -1118,7 +1150,8 @@ export class ComparecienteAltaSessionService {
       where: { id: sessionId },
       data: {
         estatus: 'CANCELADO',
-        cancelado_at: new Date()
+        cancelado_at: new Date(),
+        borrador_json: {}
       }
     });
   }

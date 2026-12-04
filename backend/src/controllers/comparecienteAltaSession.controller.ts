@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { ComparecienteAltaSessionService } from '../services/comparecienteAltaSession.service';
 import { canonicalUploadedDocumentMime } from '../services/documentUploadValidation';
 import { PlatformDomainError } from '../platform/platform.errors';
+import { privateCheckpoint } from '../services/partyExtractionCheckpoint';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -64,7 +65,7 @@ export class ComparecienteAltaSessionController {
       return res.status(200).json({
         success: true,
         ok: true,
-        session: sesion
+        session: { ...sesion, borrador_json: privateCheckpoint(sesion.borrador_json) }
       });
     } catch (err: any) {
       return res.status(404).json({ success: false, ok: false, error: err.message });
@@ -91,7 +92,7 @@ export class ComparecienteAltaSessionController {
       return res.status(200).json({
         success: true,
         ok: true,
-        session: sesion
+        session: { ...sesion, borrador_json: privateCheckpoint(sesion.borrador_json) }
       });
     } catch (err: any) {
       return res.status(400).json({ success: false, ok: false, error: err.message });
