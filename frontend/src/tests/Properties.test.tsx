@@ -70,6 +70,12 @@ describe('PRD-001 ficha maestra inmobiliaria', () => {
     await user.click(screen.getByRole('button', { name: /Extraer información con IA/ }));
     expect(mocks.propose).toHaveBeenCalledWith('property-1', ['doc-1'], { 'doc-1': '6' });
   });
+  it('explica el régimen de propiedad sin perder el valor guardado', async () => {
+    renderPath('/predios/property-1');
+    const field = await screen.findByRole('textbox',{name:/Régimen de propiedad/i});
+    await waitFor(()=>expect(field).toHaveValue('Propiedad privada'));
+    expect(field).toHaveAccessibleDescription(/según el título/i);
+  });
   it('sube un lote al borrador sin apodo y reintenta sólo el archivo fallido', async () => {
     const user = userEvent.setup();
     const a = new File(['A'], 'predial.pdf', { type: 'application/pdf' });
