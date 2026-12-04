@@ -67,7 +67,7 @@ test('PM-01 · alta, propuesta fiscal, originales y edición después de volver 
     const rfcInput = page.locator('input[name="rfc"]');
     await expect(rfcInput).toHaveValue(rfc);
     const edited = `${name} REVISADA`;
-    await page.getByLabel(/Razón social/).fill(edited);
+    await page.getByRole('textbox', { name: /Razón social/ }).fill(edited);
     await page.getByRole('button', { name: 'Guardar cambios' }).click();
     await expect(page.getByText('Cambios guardados correctamente.')).toBeVisible();
     expect(await read()).toMatchObject({ personaMoral: { rfc, razon_social: edited } });

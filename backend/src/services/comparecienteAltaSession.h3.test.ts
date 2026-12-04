@@ -83,6 +83,26 @@ import { ComparecienteAltaSessionService } from './comparecienteAltaSession.serv
 
 describe('H3-F-001 · alta asistida canónica', () => {
   beforeEach(() => { fixture.reset(); vi.clearAllMocks(); });
+  it('PF-11 · reproduce que una segunda extracción vuelve a enviar una fuente ya procesada', async () => {
+    const docs = ['complete', 'pending'].map(id => ({
+      id, nombre_original: id + '.pdf', tipo_documento: id === 'complete' ? 'GENERALES' : 'OTROS',
+      mime_type: 'application/pdf', storage_key_temporal: 'private/' + id, organization_id: ids.organization,
+      estado: 'TEMPORAL',
+    }));
+    fixture.db.cargaTemporalDocumento.findMany.mockResolvedValueOnce(docs).mockResolvedValueOnce(docs)
+      .mockResolvedValueOnce([{ ...docs[0], estado: 'PROCESADO' }, docs[1]]).mockResolvedValueOnce(docs);
+    network.downloadFile.mockResolvedValue(Buffer.from('synthetic-bytes'));
+    const savedField = {campo: 'correo', valor: 'qa@example.test', documento_id: 'complete', confianza: 'LECTURA_CLARA'};
+    network.extract
+      .mockResolvedValueOnce({ proveedor: 'QA', modelo: 'QA', alertas: [], campos: [savedField],
+        errores: [{ documento_id: 'pending', nombre: 'pending.pdf', code: 'QA_FAILURE', error: 'Interrupción simulada' }] })
+      .mockResolvedValueOnce({ proveedor: 'QA', modelo: 'QA', alertas: [], campos: [savedField] });
+    const first = await ComparecienteAltaSessionService.extraerDatosConIA(ids.session, docs.map(d=>d.id), undefined, 'initial');
+    expect(first).toMatchObject({procesados: 1, errores: [{documento_id: 'pending'}], values: {correo: 'qa@example.test'}});
+    expect(fixture.db.cargaTemporalDocumento.update.mock.calls.map(([args]: any[]) => args.where.id)).toEqual(['complete']);
+    await ComparecienteAltaSessionService.extraerDatosConIA(ids.session, docs.map(d=>d.id), undefined, 'retry');
+    expect(network.extract.mock.calls[1][0].map((document: {documentoId:string}) => document.documentoId)).toEqual(['complete', 'pending']);
+  });
   it('no elimina datos manuales ausentes ni deduce la autoridad del nombre de un archivo', async () => {
     fixture.getSession().borrador_json = { telefono: '3111234567', correo: 'qa@example.test', regimen_matrimonial: 'SEPARACION' };
     fixture.db.cargaTemporalDocumento.findMany.mockResolvedValueOnce([

@@ -3,11 +3,16 @@ import { expect, test } from '@playwright/test';
 import { PrismaClient } from '../../backend/node_modules/@prisma/client/default.js';
 import bcrypt from '../../backend/node_modules/bcryptjs/index.js';
 import { ISR2026_RULESET } from '../../backend/src/domain/isrTaxEngine';
+import { ISR_V3_CALCULATION_REVISION } from '../../backend/src/domain/isrV3Engine';
 
 test('Word ISR-1 · fechas distintas: API real, guardado/recarga, cálculo, idempotencia y snapshots inmutables', async ({ request, page }, info) => {
   const origin = new URL(String(info.project.use.baseURL)).origin;
   const url = process.env.PRAVIA_E2E_LOCAL_DATABASE_URL;
-  if (origin !== 'http://127.0.0.1:5193' || url !== 'postgresql://pravia_release_qa@127.0.0.1:55536/pravia_release_qa?schema=pravia_os') throw new Error('ISOLATED_WORD_QA_ONLY');
+  const targets: Record<string, string> = {
+    'http://127.0.0.1:5193': 'postgresql://pravia_release_qa@127.0.0.1:55536/pravia_release_qa?schema=pravia_os',
+    'http://127.0.0.1:5188': 'postgresql://qa@127.0.0.1:55643/pravia_predio_draft_qa?schema=pravia_os',
+  };
+  if (!url || targets[origin] !== url) throw new Error('ISOLATED_WORD_QA_ONLY');
   expect(await (await request.get('/api/health')).json()).toMatchObject({ environment: 'test', database_mode: 'local', storage_mode: 'local' });
   const db = new PrismaClient({ datasources: { db: { url } } });
   try {
@@ -41,7 +46,8 @@ test('Word ISR-1 · fechas distintas: API real, guardado/recarga, cálculo, idem
     const response = await calculate(); expect(response.status()).toBe(201);
     const version = (await response.json()).data;
     expect(version.result.saleISR[0]).toMatchObject({ amount: '136566.60', taxableBase: '1265800.00', distribution: { statePayment: '63290.00', federalRemainder: '73276.60' } });
-    expect(version.ruleset_snapshot.calculationRevision).toBe('2026-12-01.1');
+    expect(version.ruleset_snapshot.calculationRevision).toBe(ISR_V3_CALCULATION_REVISION);
+    expect(version.result.calculationRevision).toBe(ISR_V3_CALCULATION_REVISION);
     expect((await (await calculate()).json()).data.id).toBe(version.id);
     expect(await db.calculoISRVersion.count({ where: { calculo_id: record.id } })).toBe(1);
     await page.route(/^https?:/, route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
@@ -57,5 +63,6 @@ test('Word ISR-1 · fechas distintas: API real, guardado/recarga, cálculo, idem
     expect((await request.patch(`/api/isr/${record.id}`, { headers, data: { input_data: input, expected_updated_at: current.updated_at } })).status()).toBe(200);
     const historical = await db.calculoISRVersion.findUniqueOrThrow({ where: { id: version.id } });
     expect(historical.result).toEqual(version.result); expect(historical.input_snapshot).toEqual(version.input_snapshot);
+    expect(historical.ruleset_snapshot).toEqual(version.ruleset_snapshot);
   } finally { await db.$disconnect(); }
 });
