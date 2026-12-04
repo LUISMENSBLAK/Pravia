@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { PrismaClient } from '@prisma/client';
 
@@ -21,6 +21,7 @@ const prisma = new PrismaClient({ datasources: { db: { url: isolatedDatabaseUrl(
 const execute = (sql: string) => prisma.$executeRawUnsafe(sql);
 const fp = 'a'.repeat(64);
 const digest = 'b'.repeat(64);
+const semanticA = createHash('sha256').update(ids.reportA).digest('hex');
 
 const h3Query = (id: string, org: string, party: string, trigger: string, state = 'QUEUED') => `INSERT INTO pravia_os.compliance_screening_results
   (id,organization_id,compareciente_id,provider,status,query_snapshot,contract_version,query_kind,execution_state,trigger_reason,trigger_key,requested_by_id,identity_fingerprint,completed_at,created_at)
@@ -61,7 +62,7 @@ describe('H3 PostgreSQL tenant, lineage and immutability', () => {
       `INSERT INTO pravia_os.documentos (id,organization_id,nombre_original,nombre_interno,tipo,categoria,storage_key,mime_type,size_bytes,fecha_carga,estatus,subido_por_id) VALUES ('${ids.docA}','${ids.orgA}','h3-report.pdf','${ids.docA}-h3-report.pdf','REPORTE_CONSULTA_SCREENING','OTROS','synthetic/${ids.docA}/h3-report.pdf','application/pdf',10,now(),'VIGENTE','${ids.userA}')`,
       `INSERT INTO pravia_os.documentos (id,organization_id,nombre_original,nombre_interno,tipo,categoria,storage_key,mime_type,size_bytes,fecha_carga,estatus,subido_por_id) VALUES ('${ids.docB}','${ids.orgB}','h3-report-b.pdf','${ids.docB}-h3-report-b.pdf','REPORTE_CONSULTA_SCREENING','OTROS','synthetic/${ids.docB}/h3-report-b.pdf','application/pdf',10,now(),'VIGENTE','${ids.userB}')`,
       `INSERT INTO pravia_os.documentos (id,organization_id,nombre_original,nombre_interno,tipo,categoria,storage_key,mime_type,size_bytes,fecha_carga,estatus,subido_por_id) VALUES ('${ids.legacyDoc}','${ids.orgA}','legacy-report.pdf','${ids.legacyDoc}-legacy-report.pdf','REPORTE_CONSULTA_SCREENING','OTROS','synthetic/${ids.legacyDoc}/legacy-report.pdf','application/pdf',10,now(),'VIGENTE','${ids.userA}')`,
-      `INSERT INTO pravia_os.screening_reports (id,organization_id,query_id,documento_id,generated_by_id,idempotency_key,semantic_fingerprint,content_checksum) VALUES ('${ids.reportA}','${ids.orgA}','${ids.queryA}','${ids.docA}','${ids.userA}','report-a','${'c'.repeat(64)}','${digest}')`,
+      `INSERT INTO pravia_os.screening_reports (id,organization_id,query_id,documento_id,generated_by_id,idempotency_key,semantic_fingerprint,content_checksum) VALUES ('${ids.reportA}','${ids.orgA}','${ids.queryA}','${ids.docA}','${ids.userA}','report-a','${semanticA}','${digest}')`,
     ];
     for (const statement of statements) await execute(statement);
   });
@@ -125,7 +126,6 @@ describe('H3 PostgreSQL tenant, lineage and immutability', () => {
   });
 
   it('arbitra reportes por fingerprint semántico dentro del tenant y permite historia/cross-tenant', async () => {
-    const semanticA = 'c'.repeat(64);
     await expect(execute(`INSERT INTO pravia_os.screening_reports (organization_id,query_id,documento_id,generated_by_id,idempotency_key,semantic_fingerprint,content_checksum) VALUES ('${ids.orgA}','${ids.queryA}','${ids.docA}','${ids.userA}','semantic-duplicate','${semanticA}','${'d'.repeat(64)}')`)).rejects.toThrow(/23505|already exists/i);
     await execute(`INSERT INTO pravia_os.screening_reports (organization_id,query_id,documento_id,generated_by_id,idempotency_key,semantic_fingerprint,content_checksum) VALUES ('${ids.orgA}','${ids.queryA}','${ids.docA}','${ids.userA}','semantic-new-state','${'d'.repeat(64)}','${'e'.repeat(64)}')`);
     await execute(`INSERT INTO pravia_os.screening_reports (organization_id,query_id,documento_id,generated_by_id,idempotency_key,semantic_fingerprint,content_checksum) VALUES ('${ids.orgB}','${ids.queryB}','${ids.docB}','${ids.userB}','semantic-cross-tenant','${semanticA}','${'f'.repeat(64)}')`);
