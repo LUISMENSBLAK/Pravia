@@ -47,6 +47,7 @@ export async function detectPartyUpload(buffer: Buffer, mime: string) {
       return detectPartyUploadText(await extractDocxText(buffer));
     }
     let image: Buffer;
+    const pdf = mime === 'application/pdf';
     if (mime === 'application/pdf' && buffer.subarray(0,5).toString() === '%PDF-') {
       parser = new PDFParse({data:buffer,maxImageSize:16_000_000});
       const info = await parser.getInfo();
@@ -66,11 +67,13 @@ export async function detectPartyUpload(buffer: Buffer, mime: string) {
       assertBoundedImage(buffer,mime); image=buffer;
     } else return;
     worker = await createWorker('spa',1,{langPath:path.join(path.dirname(require.resolve('@tesseract.js-data/spa')), '4.0.0_best_int'),cacheMethod:'none'});
-    await worker.setParameters({tessedit_pageseg_mode:PSM.SPARSE_TEXT});
+    // A scanned page benefits from reading its layout before any sparse
+    // fallback. For a photo, sparse text instead handles surrounding space.
+    await worker.setParameters({tessedit_pageseg_mode:pdf ? PSM.AUTO : PSM.SPARSE_TEXT});
     const ocr = async () => {
-      const sparse = detectPartyUploadText((await worker!.recognize(image)).data.text);
-      if (sparse) return sparse;
-      await worker!.setParameters({ tessedit_pageseg_mode:PSM.AUTO });
+      const initial = detectPartyUploadText((await worker!.recognize(image)).data.text);
+      if (initial) return initial;
+      await worker!.setParameters({ tessedit_pageseg_mode:pdf ? PSM.SPARSE_TEXT : PSM.AUTO });
       return detectPartyUploadText((await worker!.recognize(image)).data.text);
     };
     return await Promise.race([ocr(),new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined),30000); })]);
