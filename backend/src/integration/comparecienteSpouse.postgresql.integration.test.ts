@@ -7,6 +7,10 @@ import prisma from '../config/prisma';
 import { ComparecienteSpouseController } from '../controllers/comparecienteSpouse.controller';
 import { ComparecienteAltaSessionService } from '../services/comparecienteAltaSession.service';
 import { ComparecienteService } from '../services/compareciente.service';
+import {generatePartyForm} from '../services/partyForm.service';
+import PizZip from 'pizzip';
+import {BeneficialControllerService} from '../services/beneficialController.service';
+import {independentPartyEvidence} from '../services/partyDocumentIndependence';
 
 const enabled = process.env.PRAVIA_SPOUSE_QA === '1';
 const isolatedUrl = 'postgresql://spouse_qa@127.0.0.1:55642/pravia_spouse_qa?schema=pravia_os';
@@ -46,6 +50,37 @@ describe.runIf(enabled)('Ficha de comparecientes con PostgreSQL aislado', () => 
     }
   });
   afterAll(async () => { await Promise.all([db.$disconnect(), prisma.$disconnect()]); });
+
+  it('genera generales desde fichas sin expediente, con la identidad correcta y sin acceso entre notarías',async()=>{
+    const pf=await createParty(owner,'TITULAR SINTÉTICA'), spouse=await createParty(owner,'CÓNYUGE SINTÉTICO');
+    const pm=await db.compareciente.create({data:{organization_id:owner.organizationId,creado_por_id:owner.id,nombre_busqueda:'SOCIEDAD QA',tipo_persona:'MORAL',personaMoral:{create:{organization_id:owner.organizationId,razon_social:'SOCIEDAD QA'}}},include:{personaMoral:true}});
+    await call(owner,pf.id,{operation:'LINK',compareciente_id:spouse.id});
+    const render=(actor:Actor,id:string,kind:string)=>runWithActorContext({userId:actor.id,organizationId:actor.organizationId,sessionId:actor.sessionId,membershipId:actor.membershipId,scope:actor.scope,role:actor.rol,permissions:actor.permissions},()=>generatePartyForm(actor,id,kind));
+    const xml=(buf:Buffer)=>new PizZip(buf).file('word/document.xml')!.asText();
+    const generated=await render(owner,pf.id,'PF');
+    const individual=xml(generated);expect(individual).toContain('TITULAR SINTÉTICA');expect(individual).toContain('CÓNYUGE SINTÉTICO');
+    const renamed={buffer:generated,nombreOriginal:'renombrado.docx',mimeType:'application/vnd.openxmlformats-officedocument.wordprocessingml.document'};
+    expect((await independentPartyEvidence(db,owner.organizationId,[renamed])).accepted).toEqual([]);
+    expect(xml(await render(owner,pf.id,'VISITANTE'))).toContain('TITULAR SINTÉTICA');
+    const holder=await db.personaFisica.findUniqueOrThrow({where:{compareciente_id:pf.id}});
+    for(const [role,dateEnd] of [['CARGO VIGENTE QA',null],['CARGO TERMINADO QA',new Date('2010-01-01')]] as const){
+      await db.personaMoralRepresentante.create({data:{organization_id:owner.organizationId,persona_moral_id:pm.personaMoral!.id,
+        representante_persona_fisica_id:holder.id,cargo_descripcion:role,fecha_fin:dateEnd,creado_por_id:owner.id}});
+    }
+    const company=xml(await render(owner,pm.id,'PM'));expect(company).toContain('SOCIEDAD QA');expect(company).toContain('CARGO VIGENTE QA');expect(company).not.toContain('CARGO TERMINADO QA');
+    await expect(render(owner,pm.id,'PF')).rejects.toMatchObject({status:422});
+    await expect(render(otherTenant,pf.id,'PF')).rejects.toMatchObject({status:404});
+    await expect(render(owner,pm.id,'CADENA')).rejects.toMatchObject({status:403});
+    const root=randomUUID(),member=randomUUID(),org=owner.organizationId;
+    await db.comparecienteIdentificacion.create({data:{organization_id:org,compareciente_id:spouse.id,creado_por_id:owner.id,tipo_identificacion:'PASAPORTE',numero:'SOLO-QA'}});
+    const s=await db.personaMoralOwnershipStructure.create({data:{organization_id:org,persona_moral_id:pm.personaMoral!.id,root_node_id:root,fingerprint:'0'.repeat(64),incomplete_markers:[],created_by_id:owner.id,updated_by_id:owner.id}});
+    for(const [k,id,kind] of [[root,pm.id,'PM'],[member,pf.id,'PF']] as const) await db.personaMoralOwnershipNode.create({data:{id:k,structure_id:s.id,organization_id:org,party_kind:kind,linked_compareciente_id:id,identity_mode:'LINKED',metadata:kind==='PF'?{administration_role:'Comisaria'}:{}}});
+    await db.personaMoralOwnershipEdge.create({data:{organization_id:org,structure_id:s.id,owner_node_id:member,owned_node_id:root,percentage:'100'}});
+    const reviewer:Actor={...owner,permissions:[...owner.permissions,'compliance.read']};
+    const chain=xml(await render(reviewer,pm.id,'CADENA'));
+    for(const v of ['TITULAR SINTÉTICA','100%','CÓNYUGE SINTÉTICO','SOLO-QA'])expect(chain).toContain(v);
+    expect(await new BeneficialControllerService(db).companies(reviewer,pf.id)).toEqual([{id:pm.id,nombre:'SOCIEDAD QA',cargo:'Accionista y Comisaria',participacion:'100'}]);
+  });
 
   it('conserva un solo vínculo bidireccional, limita identificación y archiva con auditoría', async () => {
     const [left, right, third, outsider] = await Promise.all([

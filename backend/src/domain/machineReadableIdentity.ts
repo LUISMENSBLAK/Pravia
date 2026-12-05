@@ -149,7 +149,7 @@ export function corroborateIneValidity(fronts: IneValidityFront[], reverses: Ine
   // Compare the independently read years with the documented ten-year model.
   // Never obtain the end year by adding ten to an otherwise unverified start.
   if (resolvedEnd - start !== 10) return;
-  return { front, reverse, issue: `${start}-01-01`, expiry: `${resolvedEnd}-12-31` };
+  return { front, reverse, expiry: `${resolvedEnd}-12-31` };
 }
 
 export function readInePrintedValidity(text: string) {
@@ -161,12 +161,31 @@ export function readInePrintedValidity(text: string) {
   return { year: valid[0][2], startYear: valid[0][1], fragmento: valid[0][0].replace(/\s+/g,' ') };
 }
 
+/** Read the labelled date, never DOB, MRZ or an inferred ten-year interval. */
+export function readPassportPrintedDates(text: string) {
+  const rows = text.normalize('NFD').replace(/\p{M}/gu,'').toUpperCase().split(/\r?\n/);
+  const found: Array<{ campo: 'fecha_expedicion_identificacion' | 'fecha_vencimiento_identificacion'; valor: string; fragmento: string }> = [];
+  for (const [campo, label] of [
+    ['fecha_expedicion_identificacion', /\b(?:DATE OF ISSUE|FECHA DE EXPEDICION|DATE DE DELIVRANCE)\b/],
+    ['fecha_vencimiento_identificacion', /\b(?:DATE OF EXPIR(?:ATION|Y)|FECHA DE (?:VENCIMIENTO|CADUCIDAD)|DATE D.EXPIRATION)\b/],
+  ] as const) {
+    for (const [i,row] of rows.entries()) {
+      const match = label.exec(row);
+      if (!match) continue;
+      const after = row.slice(match.index+match[0].length);
+      if (/\b(?:DATE OF|FECHA DE)\b/.test(after)) continue;
+      const line = /\d/.test(after) ? after : (rows[i+1] || '');
+      const date = line.match(/^\s*[:/-]?\s*(\d{1,2}\s+[A-Z]{3,10}\s+\d{4}|\d{4}-\d{2}-\d{2})\s*$/);
+      if (date) found.push({campo,valor:date[1],fragmento:match[0]+': '+date[1]});
+    }
+  }
+  return found;
+}
+
 export function readInePrintedIssue(text: string) {
   const plain = text.toUpperCase().normalize('NFD').replace(/\p{M}/gu, '');
   const rows = [...plain.matchAll(/\b(?:(?:ANO|FECHA)\s+DE\s+)?(?:EMISION|EXPEDICION)\s*[:.]?\s*((?:19|20)\d{2})(?!\d|\s*[-–—/]\s*\d)/g)];
   const years = new Set(rows.map(row => row[1]));
   if (years.size === 1) return { year: rows[0][1], fragmento: rows[0][0].replace(/\s+/g, ' ') };
-  if (rows.length || /\b(?:EMISION|EXPEDICION)\b/.test(plain)) return undefined;
-  const validity = readInePrintedValidity(plain);
-  return validity ? { year: validity.startYear, fragmento: `${validity.fragmento} · Inicio del intervalo de vigencia; fecha convencional PRAVIA, no día de expedición transcrito.` } : undefined;
+  return undefined;
 }

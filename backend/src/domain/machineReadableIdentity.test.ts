@@ -47,7 +47,7 @@ describe('Lectura mecánica de documentos sin corrección de caracteres', () => 
     const front = { documentId: 'front', filename: 'Frente QA.jpg', page: 1, startYear: '2026', holder, birth };
     const proof = readIneMrzExpiry(`${reverse}\n${checkedMiddle}\n${last}`)!;
     const back = { ...proof, documentId: 'back', filename: 'Reverso QA.jpg', page: 1 };
-    expect(corroborateIneValidity([front], [back])).toMatchObject({ issue: '2026-01-01', expiry: '2036-12-31', front: { documentId:'front' }, reverse: { documentId:'back' } });
+    expect(corroborateIneValidity([front], [back])).toMatchObject({ expiry: '2036-12-31', front: { documentId:'front' }, reverse: { documentId:'back' } });
     expect(corroborateIneValidity([front], [{ ...back, birth: '910101' }])).toBeUndefined();
     expect(corroborateIneValidity([front], [{ ...back, holder: 'PRUEBA LOCAL ELENA' }])).toBeUndefined();
     expect(corroborateIneValidity([front], [back, { ...back, cic: 'IDMEX987654321' }])).toBeUndefined();
@@ -68,7 +68,7 @@ describe('Lectura mecánica de documentos sin corrección de caracteres', () => 
   it('sólo propone año de expedición con rótulo explícito y no lo confunde con registro o vigencia', () => {
     expect(readInePrintedIssue('AÑO DE REGISTRO 1999\nAÑO DE EMISIÓN: 2026\nVIGENCIA 2026 - 2036')).toMatchObject({ year: '2026' });
     for (const text of ['AÑO DE REGISTRO 2026', 'EMISIÓN 2026\nEXPEDICIÓN 2025', 'FECHA DE EXPEDICIÓN 2026-03-10']) expect(readInePrintedIssue(text)).toBeUndefined();
-    expect(readInePrintedIssue('AÑO DE REGISTRO 1999\nVIGENCIA 2023 - 2033')).toMatchObject({ year: '2023' });
+    expect(readInePrintedIssue('AÑO DE REGISTRO 1999\nVIGENCIA 2023 - 2033')).toBeUndefined();
     expect(readInePrintedIssue('FECHA DE EXPEDICIÓN 2026-03-10\nVIGENCIA 2026-2036')).toBeUndefined();
     expect(readInePrintedValidity('VIGENCIA 2023-2033\nVIGENCIA 2024-2033')).toBeUndefined();
   });

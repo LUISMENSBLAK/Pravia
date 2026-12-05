@@ -16,7 +16,7 @@ export function isPraviaGeneratedPartyEvidence(document: DocumentOrigin) {
 }
 
 export async function independentPartyEvidence<T extends { buffer: Buffer; nombreOriginal: string; mimeType: string }>(
-  db: Pick<PrismaClient, 'documento'>, organizationId: string, inputs: T[],
+  db: Pick<PrismaClient, 'documento'|'auditLog'>, organizationId: string, inputs: T[],
 ) {
   const hashes = new Map<T, string[]>();
   const sha256 = (buffer: Buffer) => createHash('sha256').update(buffer).digest('hex');
@@ -37,6 +37,16 @@ export async function independentPartyEvidence<T extends { buffer: Buffer; nombr
     select: { tipo: true, datos_extraidos: true, checksum_sha256: true },
   });
   const generated = new Set(matching.filter(isPraviaGeneratedPartyEvidence).map(document => document.checksum_sha256));
+  // Standalone party forms are streamed, not added to an expediente. Match
+  // only tenant-scoped server audit digests, including renamed ZIP entries.
+  if(db.auditLog?.findMany){
+    const prior=await db.auditLog.findMany({where:{organization_id:organizationId,accion:'PARTY_FORM_GENERATED',entidad:'Compareciente',
+      OR:[...new Set([...hashes.values()].flat())].map(hash=>({valores_nuevos:{path:['checksum_salida'],equals:hash}}))},select:{valores_nuevos:true}});
+    for(const log of prior){
+      const digest=asObject(log.valores_nuevos)?.checksum_salida;
+      if(typeof digest==='string')generated.add(digest);
+    }
+  }
   const ignored = inputs.filter(input => hashes.get(input)?.some(hash => generated.has(hash)));
   return { accepted: inputs.filter(input => !ignored.includes(input)), ignored };
 }

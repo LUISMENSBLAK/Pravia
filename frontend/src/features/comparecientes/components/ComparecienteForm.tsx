@@ -1,5 +1,8 @@
 import { Building2, Contact, FileBadge, FileText, Home, Landmark, UserRound } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { apiRequest } from '../../../services/api/client';
+import { CatalogCombobox } from '../../prospects/components/CatalogCombobox';
 import type { NewComparecienteDraft, PersonType } from '../comparecientes.types';
 import styles from '../Comparecientes.module.css';
 
@@ -51,6 +54,31 @@ function SelectField({ draft, name, label, readOnly, onChange, onOpenSource, opt
 
 function Section({ icon: Icon, title, children }: { icon: LucideIcon; title: string; children: React.ReactNode }) {
   return <section className={styles.formSection}><header><span><Icon size={17} /></span><h2>{title}</h2></header><div className={styles.workspaceFormGrid}>{children}</div></section>;
+}
+
+type EconomicKey = 'actividad_economica' | 'giro';
+type EconomicOptions = Record<EconomicKey,{code:string;label:string}[]>;
+function EconomicFields(props:Props) {
+  const [catalog,setCatalog] = useState<EconomicOptions>();
+  const [failed,setFailed] = useState(false);
+  const [attempt,retry] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    setFailed(false);
+    apiRequest<{data:EconomicOptions}>('/comparecientes/catalogos/economicos',{signal:controller.signal})
+      .then(({data}) => { if (!Array.isArray(data?.giro) || !Array.isArray(data?.actividad_economica)) throw Error(); if (!controller.signal.aborted) setCatalog(data); })
+      .catch(() => { if (!controller.signal.aborted) setFailed(true); });
+    return () => controller.abort();
+  },[attempt]);
+  return <>{(['actividad_economica','giro'] as const).map(field => {
+    const label = field === 'giro' ? 'Giro' : 'Actividad económica';
+    const options = (catalog?.[field] || []).map(o => ({code:o.code+' — '+o.label,label:o.code+' — '+o.label}));
+    return <div key={field}><CatalogCombobox label={label} options={options} preserveWhileSearching maxResults={50}
+      value={props.draft[field] || ''} legacyValue={props.draft[field]} disabled={props.readOnly || !catalog}
+      placeholder="Buscar por clave o descripción" emptyLabel="Dejar pendiente"
+      onChange={value => props.onChange(field,value)} />
+      <FieldSource source={props.sources?.[field]} label={label} onOpenSource={props.onOpenSource}/></div>;
+  })}{failed && <div role="status">No se cargaron los catálogos. <button type="button" onClick={()=>retry(n=>n+1)}>Reintentar</button></div>}</>;
 }
 
 const addressFields = (prefix: string, title: string, props: Props) => <Section icon={Home} title={title}>
@@ -115,8 +143,7 @@ export function ComparecienteForm(props: Props) {
         <SelectField {...props} name="regimen_matrimonial" label="Régimen matrimonial" options={[["","Sin especificar"],["SOCIEDAD_CONYUGAL","Sociedad conyugal"],["SEPARACION_DE_BIENES","Separación de bienes"],["SOCIEDAD_LEGAL","Sociedad legal"],["OTRO","Otro"]]} source={sources.regimen_matrimonial} />
         <Field {...props} name="escolaridad" label="Escolaridad" source={sources.escolaridad} />
         <Field {...props} name="ocupacion" label="Ocupación o profesión" source={sources.ocupacion} />
-        <Field {...props} name="actividad_economica" label="Actividad económica" source={sources.actividad_economica} />
-        <Field {...props} name="giro" label="Giro" source={sources.giro} />
+        <EconomicFields {...props} />
       </Section>
     </> : <Section icon={Building2} title="Información de la persona moral">
       <Field {...props} name="razon_social" label="Razón social" required source={sources.razon_social} />
@@ -124,6 +151,8 @@ export function ComparecienteForm(props: Props) {
       <Field {...props} name="rfc" label="RFC" source={sources.rfc} />
       <Field {...props} name="nacionalidad" label="Nacionalidad" source={sources.nacionalidad} />
       <Field {...props} name="fecha_constitucion" label="Fecha de constitución" type="date" source={sources.fecha_constitucion} />
+      <SelectField {...props} name="admision_extranjeros" label="Admisión de extranjeros" options={[['','Pendiente'],['CON_ADMISION','Con admisión de extranjeros'],['SIN_ADMISION','Sin admisión de extranjeros']]} source={sources.admision_extranjeros}/>
+      <EconomicFields {...props}/>
     </Section>}
     <Section icon={Contact} title="Contacto"><Field {...props} name="telefono" label="Teléfono" type="tel" source={sources.telefono} /><Field {...props} name="correo" label="Correo electrónico" type="email" source={sources.correo} /></Section>
     {draft.tipo_persona === 'FISICA' ? addressFields('dom_particular','Domicilio particular',props) : addressFields('dom_social','Domicilio social',props)}

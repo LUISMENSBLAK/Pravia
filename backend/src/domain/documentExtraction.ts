@@ -54,9 +54,12 @@ export function canonicalExtractedValue(campo: string, literal: string) {
   }
   const key = normalize(literal).replace(/[\s-]+/g, '_');
   const aliases: Record<string, Record<string, string>> = {
-    nacionalidad: { MEX: 'MEXICANA', MEXICO: 'MEXICANA', MEXICANO: 'MEXICANA', MEXICANA: 'MEXICANA', MEXICAN: 'MEXICANA' },
-    pais_emisor: { MEX: 'México', MEXICO: 'México', ESTADOS_UNIDOS_MEXICANOS: 'México' },
-    estado_civil: { SOLTERA: 'SOLTERO', SOLTERO: 'SOLTERO', CASADA: 'CASADO', CASADO: 'CASADO', DIVORCIADA: 'DIVORCIADO', DIVORCIADO: 'DIVORCIADO', VIUDA: 'VIUDO', VIUDO: 'VIUDO', UNION_LIBRE: 'UNION_LIBRE' },
+    nacionalidad: { MEX: 'MEXICANA', MEXICO: 'MEXICANA', MEXICANO: 'MEXICANA', MEXICANA: 'MEXICANA', MEXICAN: 'MEXICANA',
+      USA: 'ESTADOUNIDENSE', US: 'ESTADOUNIDENSE', AMERICAN: 'ESTADOUNIDENSE', UNITED_STATES: 'ESTADOUNIDENSE', UNITED_STATES_OF_AMERICA: 'ESTADOUNIDENSE', ESTADOS_UNIDOS: 'ESTADOUNIDENSE' },
+    pais_nacimiento: { USA: 'ESTADOS UNIDOS', US: 'ESTADOS UNIDOS', UNITED_STATES: 'ESTADOS UNIDOS', UNITED_STATES_OF_AMERICA: 'ESTADOS UNIDOS' },
+    ocupacion: { ENGINEER: 'INGENIERO', LAWYER: 'ABOGADO', ACCOUNTANT: 'CONTADOR', FARMER: 'AGRICULTOR', TEACHER: 'DOCENTE' },
+    pais_emisor: { MEX: 'México', MEXICO: 'México', ESTADOS_UNIDOS_MEXICANOS: 'México', USA:'ESTADOS UNIDOS', UNITED_STATES:'ESTADOS UNIDOS', UNITED_STATES_OF_AMERICA:'ESTADOS UNIDOS' },
+    estado_civil: { SINGLE:'SOLTERO', MARRIED:'CASADO', DIVORCED:'DIVORCIADO', WIDOWED:'VIUDO', SOLTERA: 'SOLTERO', SOLTERO: 'SOLTERO', CASADA: 'CASADO', CASADO: 'CASADO', DIVORCIADA: 'DIVORCIADO', DIVORCIADO: 'DIVORCIADO', VIUDA: 'VIUDO', VIUDO: 'VIUDO', UNION_LIBRE: 'UNION_LIBRE' },
     regimen_matrimonial: { SEPARACION_DE_BIENES: 'SEPARACION_DE_BIENES', SOCIEDAD_CONYUGAL: 'SOCIEDAD_CONYUGAL', SOCIEDAD_LEGAL: 'SOCIEDAD_LEGAL' },
     sexo: { MASCULINO: 'MASCULINO', HOMBRE: 'MASCULINO', H: 'MASCULINO', FEMENINO: 'FEMENINO', MUJER: 'FEMENINO', F: 'FEMENINO' },
     tipo_identificacion: { INE: 'INE', PASAPORTE: 'PASAPORTE', PASAPORTE_MEXICANO: 'PASAPORTE', CEDULA_PROFESIONAL: 'CEDULA_PROFESIONAL', DOCUMENTO_MIGRATORIO: 'DOCUMENTO_MIGRATORIO' },
@@ -69,7 +72,8 @@ export function canonicalExtractedValue(campo: string, literal: string) {
     const numeric = normalize(literal).match(/^(\d{1,2})([/. -])(\d{1,2})\2(\d{4})$/);
     const months = ['ENERO', 'FEBRERO', 'MARZO', 'ABRIL', 'MAYO', 'JUNIO', 'JULIO', 'AGOSTO', 'SEPTIEMBRE', 'OCTUBRE', 'NOVIEMBRE', 'DICIEMBRE'];
     const written = normalize(literal).match(/^(\d{1,2}) (?:DE )?([A-Z]+) (?:DE )?(\d{4})$/);
-    const month = written ? months.indexOf(written[2]) + 1 : 0;
+    const english = ['JANUARY','FEBRUARY','MARCH','APRIL','MAY','JUNE','JULY','AUGUST','SEPTEMBER','OCTOBER','NOVEMBER','DECEMBER'];
+    const month = written ? Math.max(months.indexOf(written[2]), english.findIndex(m => m === written[2] || m.slice(0,3) === written[2])) + 1 : 0;
     const iso = numeric ? `${numeric[4]}-${numeric[3].padStart(2, '0')}-${numeric[1].padStart(2, '0')}`
       : written && month ? `${written[3]}-${String(month).padStart(2, '0')}-${written[1].padStart(2, '0')}` : literal;
     if (/^\d{4}-\d{2}-\d{2}$/.test(iso)) {

@@ -14,6 +14,7 @@ const release = [
   '20261201010000_document_review_routing_profile',
   '20261202010000_predio_drafts',
   '20261204010000_party_draft_classification',
+  '20261205010000_party_economic_profile',
 ] as const;
 const projectRef = 'mkiwijbampubccrpvgga';
 const serviceId = 'srv-d9ts149t0dsc73c0e540';

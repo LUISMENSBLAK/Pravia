@@ -24,6 +24,8 @@ import {
 } from "./components/ComparecienteDocuments";
 import { ComparecienteForm, historicalCompanyFields, type FieldEvidence } from "./components/ComparecienteForm";
 import { SpousePanel } from "./components/SpousePanel";
+import { PartyForms } from "./components/PartyForms";
+import { PartyCompanies } from "./components/PartyCompanies";
 import { ScreeningPanel } from "./components/ScreeningPanel";
 import { OwnershipStructureEditor, type MoralStructureSuggestion } from "./components/OwnershipStructureEditor";
 import styles from "./Comparecientes.module.css";
@@ -97,6 +99,7 @@ function detailToDraft(item: ComparecienteDetail): NewComparecienteDraft {
     razon_social: text(profile.razon_social),
     nombre_comercial: text(profile.nombre_comercial),
     tipo_societario: text(profile.tipo_societario),
+    admision_extranjeros: text(profile.admision_extranjeros),
     rfc: text(profile.rfc),
     curp: text(profile.curp),
     sexo: text(profile.sexo),
@@ -226,6 +229,7 @@ export function ComparecienteWorkspace() {
     createMode ? "ready" : "loading",
   );
   const [sessionId, setSessionId] = useState("");
+  const [handoff,setHandoff]=useState<{partyId:string;userId:string;orgId:string;suggestion:MoralStructureSuggestion}|null>(null);
   const [suggestions, setSuggestions] = useState<{ owner: string; categories: Record<string,string> }>({ owner: '', categories: {} });
   const [temporaryDocuments, setTemporaryDocuments] = useState<
     WorkspaceDocument[]
@@ -374,9 +378,13 @@ export function ComparecienteWorkspace() {
   };
   useEffect(() => {
     const controller = new AbortController();
+    setHandoff(current=>current?.partyId===id && current.userId===user?.id && current.orgId===user?.organization?.id?current:null);
+    setExtractionReview(null);
+    setExtractionConflicts([]);
+    setExtractionState('');
     void load(controller.signal);
     return () => controller.abort();
-  }, [id]);
+  }, [id,user?.id,user?.organization?.id]);
   useCanonicalRefresh('comparecientes', signal => {
     if (createMode) return;
     if (dirty || busy) {
@@ -760,9 +768,15 @@ export function ComparecienteWorkspace() {
           });
           return;
         }
-        navigate(`/comparecientes/${response.compareciente.id}`, {
-          replace: true,
-        });
+        const proposal=draft.tipo_persona==='MORAL'?extractionReview?.structure:null;
+        const mapping=response.documentos_integrados || {};
+        const remapped=proposal?Object.fromEntries(['accionistas','administracion','beneficiarios_controladores','cortes'].map(key=>[
+          key,(proposal[key]||[]).flatMap((row:{documento_id?:string})=>row.documento_id && mapping[row.documento_id]?[{...row,documento_id:mapping[row.documento_id]}]:[]),
+        ])):null;
+        const hasFacts=remapped && Object.values(remapped).some(list=>list.length>0);
+        if(hasFacts && user?.id && user.organization?.id)setHandoff({partyId:response.compareciente.id,userId:user.id,orgId:user.organization.id,
+          suggestion:{...remapped,cadena_incompleta:true,faltantes:proposal?.faltantes}});
+        navigate(`/comparecientes/${response.compareciente.id}`+(hasFacts?'#ownership':''),{replace:true});
         return;
       }
       const editable = { ...draft };
@@ -945,6 +959,8 @@ export function ComparecienteWorkspace() {
               onChange={change}
             />
             {draft.tipo_persona === 'FISICA' && (createMode || item?.estatus === 'ACTIVO') && <SpousePanel key={item?.id || 'new'} id={createMode ? undefined : item?.id} canWrite={canWrite} regime={item?.personaFisica?.regimen_matrimonial} />}
+            {!createMode && item?.estatus==='ACTIVO' && item.capabilities.canReadDocuments && <PartyForms key={item.id} id={item.id} physical={draft.tipo_persona==='FISICA'} chain={!!user?.permissions?.includes('compliance.read')} />}
+            {!createMode && item?.estatus==='ACTIVO' && user?.permissions?.includes('compliance.read') && <PartyCompanies key={'companies-'+item.id} id={item.id}/>}
           </main>
           <aside>
             <ComparecienteDocuments
@@ -1001,7 +1017,9 @@ export function ComparecienteWorkspace() {
                   { replace: true, state: null },
                 )
               }
-              extractedSuggestion={(extractionReview?.structure as MoralStructureSuggestion | null | undefined) || null}
+              onSuggestionConsumed={()=>{setHandoff(null);setExtractionReview(r=>r?{...r,structure:null}:r);}}
+              extractedSuggestion={(extractionReview?.structure as MoralStructureSuggestion | null | undefined) ||
+                (handoff?.partyId===item.id && handoff.userId===user.id && handoff.orgId===user.organization?.id ? handoff.suggestion : null)}
             />
           )}
         {!createMode && item && canReadScreening && (

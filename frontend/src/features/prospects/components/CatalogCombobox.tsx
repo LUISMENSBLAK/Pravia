@@ -21,6 +21,8 @@ export function CatalogCombobox({
   disabled,
   remoteOptions = false,
   maxLength,
+  preserveWhileSearching = false,
+  maxResults,
   onChange,
 }: {
   label: string;
@@ -37,6 +39,8 @@ export function CatalogCombobox({
   disabled?: boolean;
   remoteOptions?: boolean;
   maxLength?: number;
+  preserveWhileSearching?: boolean;
+  maxResults?: number;
   onChange: (value: string) => void;
 }) {
   const inputId = useId();
@@ -50,8 +54,9 @@ export function CatalogCombobox({
   const [activeIndex, setActiveIndex] = useState(-1);
   const filtered = useMemo(() => {
     const term = searchable(query);
-    return term && !remoteOptions ? options.filter((option) => searchable(option.label).includes(term)) : options;
-  }, [options, query, remoteOptions]);
+    const matches = term && !remoteOptions ? options.filter((option) => searchable(option.label).includes(term)) : options;
+    return maxResults ? matches.slice(0,maxResults) : matches;
+  }, [options, query, remoteOptions, maxResults]);
   useEffect(() => { if (!open) setQuery(committed); }, [open, committed]);
   useEffect(() => { setActiveIndex(-1); }, [query]);
 
@@ -81,7 +86,7 @@ export function CatalogCombobox({
         maxLength={maxLength}
         placeholder={placeholder}
         value={query}
-        onChange={(event) => { const next = event.target.value; setQuery(next); onChange(''); freeText?.onChange(next); onQueryChange?.(next); setOpen(true); }}
+        onChange={(event) => { const next = event.target.value; setQuery(next); if (!preserveWhileSearching) onChange(''); freeText?.onChange(next); onQueryChange?.(next); setOpen(true); }}
         onFocus={(event) => { window.clearTimeout(blurTimer.current); event.currentTarget.select(); setOpen(true); }}
         onBlur={() => { blurTimer.current = window.setTimeout(() => setOpen(false), 120); }}
         onKeyDown={(event) => {

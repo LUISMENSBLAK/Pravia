@@ -1,12 +1,13 @@
 import type { DocumentExtractionResult, DocumentoParaExtraccion } from './openaiDocument.service';
+import { currentClause,reconcileCorporateTimeline } from '../domain/corporateTimeline';
 
-export const EXTRACTION_CHECKPOINT_KEY = '_ia_checkpoint_v1';
+export const EXTRACTION_CHECKPOINT_KEY = '_ia_checkpoint_v2';
 type Profile = 'FISICA' | 'MORAL';
 type Source = { id: string; sha256?: string | null; tipo_documento: string };
 type Checkpoint = { profile: Profile; sources: Array<Source & { complete: boolean }>; result: DocumentExtractionResult };
 
 export function privateCheckpoint(draft: unknown) {
-  const { [EXTRACTION_CHECKPOINT_KEY]: _checkpoint, ...visible } =
+  const { [EXTRACTION_CHECKPOINT_KEY]: _checkpoint, _ia_checkpoint_v1: _obsolete, ...visible } =
     (draft && typeof draft === 'object' && !Array.isArray(draft) ? draft : {}) as Record<string, unknown>;
   return visible;
 }
@@ -31,9 +32,10 @@ export function combinePartyCheckpoint(prior: DocumentExtractionResult | undefin
   const previousIne = prior.identificadores_ine, currentIne = next.identificadores_ine;
   const conflictingIne = previousIne && currentIne && (['cic','ocr'] as const).some(key => previousIne[key] && currentIne[key] && previousIne[key] !== currentIne[key]);
   const a = prior.estructura_persona_moral, b = next.estructura_persona_moral;
+  const structure=reconcileCorporateTimeline([a,b]);
   return {
     ...next,
-    campos: unique(prior.campos, next.campos),
+    campos: currentClause(unique(prior.campos, next.campos),structure),
     lecturas_descartadas: unique(prior.lecturas_descartadas, next.lecturas_descartadas),
     tipos_documentales: unique(prior.tipos_documentales, next.tipos_documentales),
     domicilios_detectados: unique(prior.domicilios_detectados, next.domicilios_detectados),
@@ -44,14 +46,7 @@ export function combinePartyCheckpoint(prior: DocumentExtractionResult | undefin
     documentos_csf: unique(prior.documentos_csf, next.documentos_csf),
     curp_cotejo_sources: unique(prior.curp_cotejo_sources, next.curp_cotejo_sources),
     identificadores_ine: conflictingIne ? undefined : currentIne?.cic && currentIne?.ocr ? currentIne : previousIne || currentIne,
-    estructura_persona_moral: a && b ? {
-      accionistas: unique(a.accionistas, b.accionistas),
-      administracion: unique(a.administracion, b.administracion),
-      beneficiarios_controladores: unique(a.beneficiarios_controladores, b.beneficiarios_controladores),
-      personas_por_identificar: unique(a.personas_por_identificar, b.personas_por_identificar),
-      faltantes: unique(a.faltantes, b.faltantes),
-      cadena_incompleta: a.cadena_incompleta || b.cadena_incompleta,
-    } : a || b,
+    estructura_persona_moral: structure,
   };
 }
 

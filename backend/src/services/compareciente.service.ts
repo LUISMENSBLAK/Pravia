@@ -1,3 +1,4 @@
+import {holdCorporateState} from '../domain/corporatePageReview';
 import { Prisma, PrismaClient, TipoPersona, TipoDocumentoCompareciente } from '@prisma/client';
 import type { Request } from 'express';
 import * as crypto from 'crypto';
@@ -114,6 +115,7 @@ function validationFingerprint(record: any): string {
       regimen_matrimonial: record.personaFisica.regimen_matrimonial,
       ocupacion: record.personaFisica.ocupacion,
       actividad_economica: record.personaFisica.actividad_economica,
+      giro: record.personaFisica.giro,
       pep_estado: record.personaFisica.pep_estado,
       relacion_pep: record.personaFisica.relacion_pep,
     } : null,
@@ -121,6 +123,9 @@ function validationFingerprint(record: any): string {
       razon_social: record.personaMoral.razon_social,
       nombre_comercial: record.personaMoral.nombre_comercial,
       tipo_societario: record.personaMoral.tipo_societario,
+      actividad_economica: record.personaMoral.actividad_economica,
+      giro: record.personaMoral.giro,
+      admision_extranjeros: record.personaMoral.admision_extranjeros,
       rfc: record.personaMoral.rfc,
       nacionalidad: record.personaMoral.nacionalidad,
       fecha_constitucion: record.personaMoral.fecha_constitucion,
@@ -594,8 +599,8 @@ export class ComparecienteService {
           regimen_matrimonial: dto.regimen_matrimonial,
           ocupacion: optionalOperationalText(dto.ocupacion, 240),
           escolaridad: optionalOperationalText(dto.escolaridad, 240),
-          actividad_economica: optionalOperationalText(dto.actividad_economica, 500),
-          giro: optionalOperationalText(dto.giro, 500),
+          actividad_economica: selectedPartyOption('actividad_economica',dto.actividad_economica),
+          giro: selectedPartyOption('giro',dto.giro),
           pep: dto.pep_estado === 'SI',
           pep_estado: dto.pep_estado || 'PENDIENTE',
           relacion_pep: dto.pep_estado === 'SI' ? optionalOperationalText(dto.relacion_pep, 500) : null,
@@ -698,6 +703,9 @@ export class ComparecienteService {
    */
   public async crearPersonaMoral(dto: {
     razon_social: string;
+    actividad_economica?: string;
+    giro?: string;
+    admision_extranjeros?: string;
     nombre_comercial?: string;
     tipo_societario?: string;
     nacionalidad?: string;
@@ -758,6 +766,9 @@ export class ComparecienteService {
         data: {
           compareciente_id: compareciente.id,
           razon_social: cleanLegalName,
+          actividad_economica: selectedPartyOption('actividad_economica',dto.actividad_economica),
+          giro: selectedPartyOption('giro',dto.giro),
+          admision_extranjeros: admissionClause(dto.admision_extranjeros),
           nombre_comercial: this.uppercase(dto.nombre_comercial),
           tipo_societario: optionalOperationalText(dto.tipo_societario, 240),
           nacionalidad: normalizeOperationalText(dto.nacionalidad || 'Mexicana', 120),
@@ -871,8 +882,8 @@ export class ComparecienteService {
           regimen_matrimonial: dto.regimen_matrimonial === undefined ? current.personaFisica.regimen_matrimonial : dto.regimen_matrimonial || null,
           ocupacion: dto.ocupacion === undefined ? current.personaFisica.ocupacion : optionalOperationalText(dto.ocupacion, 240),
           escolaridad: dto.escolaridad === undefined ? current.personaFisica.escolaridad : optionalOperationalText(dto.escolaridad, 240),
-          actividad_economica: dto.actividad_economica === undefined ? current.personaFisica.actividad_economica : optionalOperationalText(dto.actividad_economica, 500),
-          giro: dto.giro === undefined ? current.personaFisica.giro : optionalOperationalText(dto.giro, 500),
+          actividad_economica: selectedPartyOption('actividad_economica',dto.actividad_economica,current.personaFisica.actividad_economica),
+          giro: selectedPartyOption('giro',dto.giro,current.personaFisica.giro),
           pep_estado: dto.pep_estado === undefined ? current.personaFisica.pep_estado : dto.pep_estado,
           pep: dto.pep_estado === undefined ? current.personaFisica.pep : dto.pep_estado === 'SI',
           relacion_pep: dto.relacion_pep === undefined ? current.personaFisica.relacion_pep : dto.pep_estado === 'SI' ? optionalOperationalText(dto.relacion_pep, 500) : null,
@@ -884,6 +895,9 @@ export class ComparecienteService {
         nombreBusqueda = this.normalizeSearchString(razonSocial);
         await tx.personaMoral.update({ where: { compareciente_id: id }, data: {
           razon_social: razonSocial,
+          actividad_economica: selectedPartyOption('actividad_economica',dto.actividad_economica,current.personaMoral.actividad_economica),
+          giro: selectedPartyOption('giro',dto.giro,current.personaMoral.giro),
+          admision_extranjeros: dto.admision_extranjeros === undefined ? current.personaMoral.admision_extranjeros : admissionClause(dto.admision_extranjeros),
           nombre_comercial: dto.nombre_comercial === undefined ? current.personaMoral.nombre_comercial : this.uppercase(dto.nombre_comercial),
           tipo_societario: dto.tipo_societario === undefined ? current.personaMoral.tipo_societario : optionalOperationalText(dto.tipo_societario, 240),
           rfc: dto.rfc === undefined ? current.personaMoral.rfc : validateRfc(dto.rfc, 'MORAL'),
@@ -1391,11 +1405,12 @@ export class ComparecienteService {
     try {
       const operationId = `compareciente-extraction:${actorOrganizationId}:${comparecienteId}:${requestKey}`;
       const correlationId = extractionCorrelationId(operationId);
-      const extraction = await extraerMultiplesDocumentos(evidence.accepted, {
+      const read = await extraerMultiplesDocumentos(evidence.accepted, {
         actor: { userId: actor.id, organizationId: actor.organizationId, membershipId: actor.membershipId,
           role: actor.rol, permissions: actor.permissions, scope: actor.scope, sessionId: actor.sessionId },
-        idempotencyKey: operationId, traceId: operationId, fullProfile: true,
+        idempotencyKey: operationId, traceId: operationId, fullProfile: true, corporateProfile:compareciente.tipo_persona==='MORAL',
       });
+      const extraction=compareciente.tipo_persona==='MORAL'?holdCorporateState(read,[...sourceErrors,...(read.errores||[])]):read;
       const ineIdentifiers = {
         cic: extraction.identificadores_ine?.cic
           ? (extraction.identificadores_ine.cic.toUpperCase().startsWith('IDMEX') ? extraction.identificadores_ine.cic.toUpperCase() : `IDMEX${extraction.identificadores_ine.cic.toUpperCase()}`)
@@ -1559,3 +1574,4 @@ export class ComparecienteService {
     } catch (error) { throw error; }
   }
 }
+import { selectedPartyOption, admissionClause } from '../domain/partyEconomicCatalog';

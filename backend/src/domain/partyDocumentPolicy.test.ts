@@ -13,6 +13,15 @@ const f = (documento_id: string, campo: string, valor: string, fragmento?: strin
 const name = (id: string, given: string, last: string, maternal?: string) => [f(id, 'nombre', given), f(id, 'apellido_paterno', last), ...(maternal ? [f(id, 'apellido_materno', maternal)] : [])];
 
 describe('Comparecientes: reglas documentales', () => {
+  it('no atribuye estatutos a una CSF ni acepta un sentido contrario al de la cláusula',()=>{
+    const src=partyDocumentSources([...documents,{documentoId:'esc',nombreOriginal:'Acta constitutiva.pdf'}]);
+    const field='admision_extranjeros';
+    const clause='CLÁUSULA DE EXCLUSIÓN DE EXTRANJEROS';
+    expect(consolidatePartyDocuments([f('esc',field,'SIN_ADMISION',clause)],src,'MORAL').values[field]).toBe('SIN_ADMISION');
+    for(const x of [f('esc',field,'CON_ADMISION',clause),f('csf',field,'SIN_ADMISION',clause),f('esc',field,'CON_ADMISION')]){
+      const result=consolidatePartyDocuments([x],src,'MORAL');expect(result.values[field]).toBeUndefined();expect(result.reviewWarnings.length).toBeGreaterThan(0);
+    }
+  });
   it('una lectura inequívoca prevalece sobre un archivo mal nombrado, sin confundir detección con selección manual', () => {
     const original = {documentoId:'x',nombreOriginal:'CSF.pdf',tipoDocumento:'OTROS'};
     const detected = {documento_id:'x',tipo_documental:'COMPROBANTE DE DOMICILIO'};
@@ -179,7 +188,7 @@ describe('Comparecientes: reglas documentales', () => {
   });
   it('aplica las prioridades de los demás campos y no infiere estado civil ni régimen', () => {
     const result = consolidatePartyDocuments([f('ine','rfc','QAFA010101QA1'),f('csf','rfc','QAFA010101QA2'),f('ine','fecha_nacimiento','10/5/1992'),f('birth','fecha_nacimiento','1992-05-11'),f('birth','lugar_nacimiento','Tepic'),f('general','lugar_nacimiento','Xalisco'),f('general','escolaridad','Licenciatura'),f('general','email','qa@pravia.test'),f('csf','giro','Comercio'),f('marriage','estado_civil','CASADA'),f('general','regimen_matrimonial','Separación de bienes')],sources);
-    expect(result.values).toMatchObject({ rfc:'QAFA010101QA2', fecha_nacimiento:'1992-05-11', lugar_nacimiento:'Tepic', escolaridad:'Licenciatura', correo:'qa@pravia.test', giro:'Comercio', estado_civil:'CASADO' });
+    expect(result.values).toMatchObject({ rfc:'QAFA010101QA2', fecha_nacimiento:'1992-05-11', lugar_nacimiento:'Tepic', escolaridad:'Licenciatura', correo:'qa@pravia.test', estado_civil:'CASADO' });
     expect(result.values).not.toHaveProperty('regimen_matrimonial');
   });
   it('no bloquea el nombre ni los datos cotejados por una CURP secundaria dudosa', () => {
@@ -226,9 +235,9 @@ describe('Comparecientes: reglas documentales', () => {
   });
   it('aplica la convención sólo con evidencia rotulada de INE y conserva fechas completas de pasaporte', () => {
     const data = consolidatePartyDocuments([f('ine','fecha_expedicion_identificacion','2026','EMISIÓN 2026'),f('ine','fecha_vencimiento_identificacion','2036','VIGENCIA 2036')],sources);
-    expect(data.values).toMatchObject({ fecha_expedicion_identificacion:'2026-01-01', fecha_vencimiento_identificacion:'2036-12-31' });
-    expect(data.proposals.fecha_expedicion_identificacion.fragmento).toContain('Convención PRAVIA');
-    expect(consolidatePartyDocuments([f('ine','fecha_expedicion_identificacion','2023','VIGENCIA 2023-2033'),f('ine','fecha_vencimiento_identificacion','2033','VIGENCIA 2023-2033')],sources).values).toMatchObject({ fecha_expedicion_identificacion:'2023-01-01', fecha_vencimiento_identificacion:'2033-12-31' });
+    expect(data.values).toMatchObject({ fecha_vencimiento_identificacion:'2036-12-31' });
+    expect(data.proposals.fecha_expedicion_identificacion).toBeUndefined();
+    expect(consolidatePartyDocuments([f('ine','fecha_expedicion_identificacion','2023','VIGENCIA 2023-2033'),f('ine','fecha_vencimiento_identificacion','2033','VIGENCIA 2023-2033')],sources).values).toMatchObject({ fecha_vencimiento_identificacion:'2033-12-31' });
     expect(consolidatePartyDocuments([f('ine','fecha_expedicion_identificacion','2026','AÑO DE REGISTRO 2026')],sources).values).toEqual({});
     expect(consolidatePartyDocuments([f('pass','fecha_vencimiento_identificacion','15/10/2036')],sources).values).toEqual({ fecha_vencimiento_identificacion:'2036-10-15' });
     expect(consolidatePartyDocuments([f('pass','fecha_vencimiento_identificacion','2036','VIGENCIA 2036')],sources).values).toEqual({});
@@ -251,8 +260,8 @@ describe('Comparecientes: reglas documentales', () => {
   });
   it('propone las fechas de INE desde un rango rotulado sin campos fecha y no completa rangos contradictorios', () => {
     const validity = f('ine','vigencia_ine','2023-2033','VIGENCIA 2023-2033');
-    expect(consolidatePartyDocuments([validity],sources).values).toMatchObject({ fecha_expedicion_identificacion:'2023-01-01', fecha_vencimiento_identificacion:'2033-12-31' });
-    expect(consolidatePartyDocuments([validity, f('ine','fecha_expedicion_identificacion','1999','AÑO DE REGISTRO 1999')],sources).values.fecha_expedicion_identificacion).toBe('2023-01-01');
+    expect(consolidatePartyDocuments([validity],sources).values).toMatchObject({ fecha_vencimiento_identificacion:'2033-12-31' });
+    expect(consolidatePartyDocuments([validity, f('ine','fecha_expedicion_identificacion','1999','AÑO DE REGISTRO 1999')],sources).values.fecha_expedicion_identificacion).toBeUndefined();
     expect(consolidatePartyDocuments([validity, f('ine','vigencia_ine','2021-2031','VIGENCIA 2021-2031')],sources).values.fecha_expedicion_identificacion).toBeUndefined();
     expect(consolidatePartyDocuments([{...validity,documento_id:'pass'}],sources).values.fecha_expedicion_identificacion).toBeUndefined();
   });

@@ -1,4 +1,6 @@
+import {holdCorporateState} from '../domain/corporatePageReview';
 import crypto from 'crypto';
+import { selectedPartyOption, admissionClause } from '../domain/partyEconomicCatalog';
 import path from 'path';
 import { Prisma, TipoDocumentoCompareciente } from '@prisma/client';
 import { prisma } from '../config/prisma';
@@ -432,9 +434,10 @@ export class ComparecienteAltaSessionService {
     // Si falla, el error se propaga sin fallback
     const operationId = `compareciente-alta-extraction:${actor.organizationId}:${sesion.id}:${requestKey}`;
     const newResult: DocumentExtractionResult | undefined = documentosParaIA.length ? await extraerMultiplesDocumentos(documentosParaIA, {
-      actor, idempotencyKey: operationId, traceId: operationId, fullProfile: true,
+      actor, idempotencyKey: operationId, traceId: operationId, fullProfile: true, corporateProfile:profile==='MORAL',
     }) : undefined;
-    const resultadoIA = combinePartyCheckpoint(checkpoint?.result, newResult);
+    const combined = combinePartyCheckpoint(checkpoint?.result, newResult);
+    const resultadoIA = profile==='MORAL'?holdCorporateState(combined,[...erroresCarga,...(combined.errores||[])]):combined;
 
     // ── 3. CONSOLIDAR CAMPOS CON TRAZABILIDAD ─────────────────────────────────
     const personType = (selectedType || sesion.tipo_persona || resultadoIA.tipo_persona_detectado || 'FISICA') as 'FISICA' | 'MORAL';
@@ -524,7 +527,7 @@ export class ComparecienteAltaSessionService {
         availableSources, new Set([...reusedIds, ...documentosProcesados.map(doc => doc.documentoId)]), resultadoIA);
       await tx.comparecienteAltaSession.update({
         where: { id: sessionId, estatus: 'EN_EXTRACCION', ultima_actividad_at: lease },
-        data: { estatus: 'PENDIENTE_CONFIRMACION', borrador_json: JSON.parse(JSON.stringify({ ...borradorMejorado, [EXTRACTION_CHECKPOINT_KEY]: savedCheckpoint })) as Prisma.InputJsonValue,
+        data: { estatus: 'PENDIENTE_CONFIRMACION', borrador_json: JSON.parse(JSON.stringify({ ...borradorMejorado, [EXTRACTION_CHECKPOINT_KEY]: profile==='MORAL' && erroresExtraccion.length ? undefined : savedCheckpoint })) as Prisma.InputJsonValue,
           tipo_persona: personType }
       });
       for (const doc of documentosProcesados) {
@@ -650,6 +653,7 @@ export class ComparecienteAltaSessionService {
       razon_social,
       nombre_comercial,
       tipo_societario,
+      admision_extranjeros,
       nacionalidad_moral,
       pais_constitucion,
       fecha_constitucion,
@@ -694,7 +698,7 @@ export class ComparecienteAltaSessionService {
       if (currentSession.estatus === 'COMPLETADO' && currentDraft._resultado_compareciente_id) {
         const existing = await tx.compareciente.findFirst({ where: { id: String(currentDraft._resultado_compareciente_id), organization_id: organizationId, archived_at: null } });
         if (!existing) throw new Error('La confirmación previa no conserva un Compareciente resoluble.');
-        return { compareciente: existing, docs_integrados_count: Number(currentDraft._resultado_docs_integrados_count || 0) };
+        return { compareciente: existing, docs_integrados_count: Number(currentDraft._resultado_docs_integrados_count || 0),documentos_integrados:currentDraft._resultado_documentos_integrados || {} };
       }
       const identityKey = cleanCurp || cleanRfc || nombreCompleto.toUpperCase();
       await tx.$executeRaw(Prisma.sql`SELECT pg_advisory_xact_lock(hashtext(${`pravia:compareciente:${identityKey}`}))`);
@@ -752,8 +756,8 @@ export class ComparecienteAltaSessionService {
             regimen_matrimonial: estado_civil === 'CASADO' ? regimen_matrimonial : null,
             escolaridad: escolaridad || null,
             ocupacion: ocupacion || null,
-            actividad_economica: actividad_economica || null,
-            giro: giro || null,
+            actividad_economica: selectedPartyOption('actividad_economica',actividad_economica),
+            giro: selectedPartyOption('giro',giro),
             pep: pep_estado === 'SI',
             pep_estado: pep_estado || 'PENDIENTE',
             relacion_pep: pep_estado === 'SI' ? relacion_pep : null
@@ -767,6 +771,9 @@ export class ComparecienteAltaSessionService {
             razon_social: razonSocialNormalizada,
             nombre_comercial: upper(nombre_comercial) || null,
             tipo_societario: tipo_societario || null,
+            actividad_economica: selectedPartyOption('actividad_economica',actividad_economica),
+            giro: selectedPartyOption('giro',giro),
+            admision_extranjeros: admissionClause(admision_extranjeros),
             rfc: cleanRfc,
             nacionalidad: nacionalidad_moral || 'Mexicana',
             fecha_constitucion: incorporationDate,
@@ -1078,7 +1085,7 @@ export class ComparecienteAltaSessionService {
         data: {
           estatus: 'COMPLETADO',
           confirmado_at: new Date(),
-          borrador_json: { ...privateCheckpoint(currentDraft), _resultado_compareciente_id: compareciente.id, _resultado_docs_integrados_count: docsIntegradosCount } as Prisma.InputJsonValue
+          borrador_json: { ...privateCheckpoint(currentDraft), _resultado_compareciente_id: compareciente.id, _resultado_docs_integrados_count: docsIntegradosCount, _resultado_documentos_integrados:Object.fromEntries(documentosDefinitivos) } as Prisma.InputJsonValue
         }
       });
       await tx.auditLog.create({ data: {
@@ -1095,7 +1102,8 @@ export class ComparecienteAltaSessionService {
 
       return {
         compareciente,
-        docs_integrados_count: docsIntegradosCount
+        docs_integrados_count: docsIntegradosCount,
+        documentos_integrados:Object.fromEntries(documentosDefinitivos)
       };
     });
   }

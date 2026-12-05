@@ -1,5 +1,5 @@
 import { CheckCircle2, Download, ExternalLink, Eye, FileCheck2, FileWarning, LoaderCircle, RefreshCw, Save, Send, ShieldCheck } from 'lucide-react';
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { complianceService, type H6NoticeWorkspace as Workspace } from '../../../compliance/compliance.service';
 import { humanComplianceLabel } from '../../../compliance/complianceLabels';
 import { dateTime } from '../../expedienteFormatters';
@@ -93,7 +93,8 @@ function NoticeCard({ obligation, documents, canWrite, busy, perform }: {
   const [externalFolio, setExternalFolio] = useState('');
   const [presentationEvidence, setPresentationEvidence] = useState('');
   const [externalDate, setExternalDate] = useState('');
-  useEffect(() => setLocalValues(fiche?.local_values || {}), [fiche?.id, fiche?.version]);
+  // The newly loaded revision must be installed before its inputs are interactive.
+  useLayoutEffect(() => setLocalValues(fiche?.local_values || {}), [fiche?.id, fiche?.version]);
   const title = obligation.projectedRequirements[0]?.label || 'Aviso o declaración';
   const files = obligation.officialProducts.filter((item) => item.documento && previewable.has(item.documento.mime_type));
   return <article className={styles.h6NoticeCard}>

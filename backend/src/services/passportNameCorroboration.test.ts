@@ -19,9 +19,9 @@ const OCR = (values: string) => [{ page: 1, text: `Acta de nacimiento\nDatos de 
 
 afterEach(() => { vi.unstubAllEnvs(); vi.resetAllMocks(); });
 
-async function extract(documents = [pass, birth]) {
+async function extract(documents = [pass, birth],passport={given:'ELISA',family:'DE LA TORRE PRUEBA',issuer:'MEX',page:1}) {
   vi.stubEnv('AI_IDENTITY_LOCAL_ONLY', 'true');
-  mock.passport.mockResolvedValue({ recognized: true, fields: [], identificadores_ine: {}, passport_name: { given: 'ELISA', family: 'DE LA TORRE PRUEBA', issuer: 'MEX', page: 1 } });
+  mock.passport.mockResolvedValue({ recognized: true, fields: [], identificadores_ine: {}, passport_name:passport });
   const execute = vi.fn();
   const result = await extraerMultiplesDocumentos(documents, {
     actor: { userId: 'qa', organizationId: 'qa', membershipId: 'qa', role: 'DIRECCION', permissions: [], sessionId: 'qa', scope: 'GLOBAL' },
@@ -32,6 +32,10 @@ async function extract(documents = [pass, birth]) {
 }
 
 describe('Cotejo local de los apellidos del pasaporte', () => {
+  it('un pasaporte estadounidense basta para separar JOHN de SMITH sin inventar segundo apellido',async()=>{
+    const result=await extract([pass],{given:'JOHN',family:'SMITH',issuer:'USA',page:1});
+    expect(result.values).toMatchObject({nombre:'JOHN',apellido_paterno:'SMITH'});expect(result.values.apellido_materno).toBeUndefined();
+  });
   it('conserva un apellido compuesto y la procedencia de pasaporte y acta', async () => {
     mock.scanned.mockResolvedValue(OCR('ELISA      DE LA TORRE      PRUEBA'));
     const result = await extract();

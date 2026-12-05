@@ -17,6 +17,7 @@ const operation = (run: (req: Request & { user: NonNullable<Request['user']> }) 
   };
 
 export class BeneficialControllerController {
+  static companies = operation(req=>service.companies(req.user,req.params.id));
   static previewLinks = operation(req => service.previewLinks(req.user, req.params.id, req.body));
   static reconcile = operation(req => service.decideReconciliation(req.user, req.params.id, req.params.proposalId, req.body));
   static previewReconciliation = operation(req => service.previewReconciliation(req.user, req.params.id, req.params.proposalId));

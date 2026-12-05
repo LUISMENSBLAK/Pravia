@@ -12,6 +12,7 @@ import { generateOperationalArtifactWithOpenAI } from './openaiDocument.service'
 import { ComparecienteService } from './compareciente.service';
 import { selectEffectiveRuleRevisions } from '../domain/complianceLegalEngine';
 import { PlatformDomainError } from '../platform/platform.errors';
+import { bcDecimal } from '../domain/beneficialController';
 
 type Actor = NonNullable<Request['user']>;
 type Db = PrismaClient | Prisma.TransactionClient;
@@ -115,6 +116,27 @@ export class BeneficialControllerService {
     const graph = await this.graph(this.db, actor, structure);
     const expanded = await this.expand(this.db, actor, structure);
     return { configured: true, ...graph, expanded, expanded_fingerprint: bcGraphFingerprint(expanded) };
+  }
+
+  /** Current direct appointments and holdings only; a scoped party never grants
+   * implicit access to the societies in which it participates. */
+  async companies(actor:Actor,id:string){
+    need(actor,'comparecientes.read');need(actor,'compliance.read');
+    const scoped={...comparecienteObjectWhere(actor),organization_id:actor.organizationId,archived_at:null};
+    const nodes=await this.db.personaMoralOwnershipNode.findMany({where:{organization_id:actor.organizationId,
+      linked_compareciente_id:id,linkedCompareciente:{is:scoped},structure:{personaMoral:{archived_at:null,compareciente:{is:scoped}}}},
+      select:{id:true,metadata:true,ownershipOutgoing:{select:{owned_node_id:true,percentage:true}},structure:{select:{
+        root_node_id:true,personaMoral:{select:{compareciente_id:true,razon_social:true}}}}}});
+    return nodes.flatMap(n=>{
+      if(n.id===n.structure.root_node_id)return [];
+      const edges=n.ownershipOutgoing.filter(e=>e.owned_node_id===n.structure.root_node_id);
+      const meta=n.metadata as Record<string,unknown>|null;
+      const role=typeof meta?.administration_role==='string'?meta.administration_role.trim():'';
+      if(!edges.length && !role && meta?.shareholder!==true)return [];
+      const capital=edges.length && edges.every(e=>e.percentage!=null)?edges.reduce((s,e)=>s.plus(String(e.percentage)),bcDecimal(0)):null;
+      return [{id:n.structure.personaMoral.compareciente_id,nombre:n.structure.personaMoral.razon_social,
+        cargo:[edges.length||meta?.shareholder?'Accionista':'',role].filter(Boolean).join(' y '),participacion:capital?.toString()||null}];
+    });
   }
 
   /** Read a canonical PM recursively; only a derived projection, never a second current graph. */

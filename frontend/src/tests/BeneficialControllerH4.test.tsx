@@ -10,6 +10,33 @@ const structure={configured:true,root_node_id:'root',revision:2,fingerprint:'a'.
 const renderEditor=(props:Partial<React.ComponentProps<typeof OwnershipStructureEditor>>={})=>render(<OwnershipStructureEditor comparecienteId="party-1" name="Sociedad sintética" canWrite documents={[]} {...props}/>);
 
 describe('H4 CUM-BC-001 frontend',()=>{
+  it('muestra la página del acuerdo separada de su inscripción y no atribuye dirección al comisario',async()=>{
+    const user=userEvent.setup();
+    renderEditor({documents:[{id:'doc',name:'Asamblea.pdf'}],extractedSuggestion:{administracion:[{nombre:'Persona de Vigilancia',tema:'vigilancia',cargo:'Comisaria',organo:'Vigilancia',documento_id:'doc',pagina_corte:16,pagina:25}]}});
+    expect(await screen.findByText(/acuerdo en página 16 · referencia en página 25/)).toBeVisible();
+    await user.click(screen.getByRole('button',{name:'Revisar propuesta'}));
+    const panel=await screen.findByRole('region',{name:'Revisión de estructura extraída'});
+    expect(within(panel).getAllByText(/Comisaria/).length).toBeGreaterThan(0);
+    expect(within(panel).queryByText(/Dirección/)).toBeNull();
+    expect(api.saveOwnershipStructure).not.toHaveBeenCalled();
+  });
+  it('permite cotejar un acuerdo por documento y página sin guardar el grafo',async()=>{
+    const user=userEvent.setup();
+    renderEditor({documents:[{id:'doc-qa',name:'Instrumento de prueba.pdf'}],extractedSuggestion:{acuerdos_documentales:[{documento_id:'doc-qa',pagina:14,rotulo:'SEGUNDA',fragmento:'Se aprueba el capital resultante.'}]}});
+    await user.click(await screen.findByText('Ver acuerdos y páginas de respaldo'));
+    expect(screen.getByText('SEGUNDA · página 14')).toBeVisible();
+    expect(screen.getByText(/Se aprueba el capital resultante/)).toBeVisible();
+    expect(api.saveOwnershipStructure).not.toHaveBeenCalled();
+  });
+  it('agrega en una acción al socio y su participación directa sin inventar el porcentaje',async()=>{
+    const user=userEvent.setup();renderEditor();
+    await user.click(await screen.findByRole('button',{name:'Agregar accionista'}));
+    const percentages=screen.getAllByRole('spinbutton',{name:'Porcentaje de propiedad'});
+    expect(percentages).toHaveLength(2);expect(percentages[1]).toHaveValue(null);
+    await user.type(percentages[1],'12.5');
+    expect(within(screen.getByRole('table',{name:'Accionistas y participaciones'})).getAllByText('12.5%').length).toBeGreaterThan(0);
+    expect(api.saveOwnershipStructure).not.toHaveBeenCalled();
+  });
   beforeEach(()=>{vi.clearAllMocks();api.ownershipStructure.mockResolvedValue(structure);api.previewOwnershipLinks.mockResolvedValue([]);api.saveOwnershipStructure.mockResolvedValue({...structure,revision:3});api.searchMaster.mockResolvedValue([]);api.decideOwnershipReconciliation.mockResolvedValue({});api.decideOwnershipAi.mockResolvedValue({})});
 
   it('presents current facts, unknown percentage and human review state without a false legal conclusion',async()=>{renderEditor();expect(await screen.findByRole('heading',{name:'Estructura de propiedad y control'})).toBeInTheDocument();expect(screen.getByText('Estructura incompleta')).toBeInTheDocument();expect(screen.getByRole('spinbutton',{name:'Porcentaje de propiedad'})).toHaveValue(null);expect(screen.queryByText(/es beneficiario controlador/i)).not.toBeInTheDocument();expect(screen.getByText('Vista derivada de la estructura')).toBeInTheDocument()});

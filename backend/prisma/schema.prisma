@@ -3010,7 +3010,7 @@ model PersonaFisica {
   regimen_matrimonial           RegimenMatrimonial?
   ocupacion                     String?                     @db.VarChar(150)
   calidad_migratoria            String?                     @db.VarChar(100)
-  actividad_economica           String?                     @db.VarChar(200)
+  actividad_economica           String?
   requiere_interprete           Boolean?                    @default(false)
   idioma                        String?                     @default("Español") @db.VarChar(50)
   pep                           Boolean?                    @default(false)
@@ -3061,6 +3061,9 @@ model PersonaMoral {
   razon_social                String                                @db.VarChar(255)
   nombre_comercial            String?                               @db.VarChar(255)
   tipo_societario             String?                               @db.VarChar(100)
+  actividad_economica           String?
+  giro                          String?
+  admision_extranjeros          String?                             @db.VarChar(20)
   nacionalidad                String?                               @default("Mexicana") @db.VarChar(100)
   rfc                         String?                               @db.VarChar(13)
   fecha_constitucion          DateTime?                             @db.Date
@@ -7554,6 +7557,10 @@ enum CatalogoArtefactoTipo {
 /// Agregar una función nueva requiere una migración explícita; los usuarios no
 /// pueden inventar destinos que ningún módulo sepa resolver.
 enum CatalogoDestinoFuncional {
+  COMPARECIENTE_GENERALES_PF
+  COMPARECIENTE_GENERALES_VISITANTE
+  COMPARECIENTE_GENERALES_PM
+  COMPARECIENTE_CADENA
   COTIZACION_SERVICIOS
   EXPEDIENTE_PRESUPUESTO
   CALCULO_ISR_MEMORIA

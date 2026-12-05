@@ -1,12 +1,14 @@
 import { canonicalExtractedValue, consolidateExtractedFields, isAbsentDocumentValue, type ExtractionField } from './documentExtraction';
 import { hasValidIdentifierStructure } from './mexicanIdentity';
+import { resolvePartyOption } from './partyEconomicCatalog';
 import { mrzCheckDigit, readInePrintedValidity } from './machineReadableIdentity';
 
-export type PartySource = 'INE' | 'PASSPORT' | 'CURP' | 'CSF' | 'BIRTH' | 'MARRIAGE' | 'ADDRESS' | 'GENERAL';
+export type PartySource = 'INE' | 'PASSPORT' | 'CURP' | 'CSF' | 'BIRTH' | 'MARRIAGE' | 'ADDRESS' | 'GENERAL' | 'CORPORATE_DEED';
 type SourceDocument = { documentoId: string; tipoDocumento?: string; nombreOriginal: string; clasificacionAutomatica?: boolean };
 export const normalizeDocumentText = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
 export function partySource(label: string): PartySource | undefined {
   const text = normalizeDocumentText(label);
+  if (/\b(ACTA CONSTITUTIVA|CONSTITUTIVA|CONSTITUCION DE SOCIEDAD|REFORMA(?: DE)? ESTATUTOS|REFORMA ESTATUTARIA|PROTOCOLIZACION|ESCRITURA CONSTITUTIVA)\b/.test(text)) return 'CORPORATE_DEED';
   if (/\b(PASAPORTE|PASSPORT)\b/.test(text)) return 'PASSPORT';
   if (/\b(INE|IFE|CREDENCIAL (?:PARA VOTAR|DE ELECTOR))\b/.test(text)) return 'INE';
   if (/\b(CSF|CONSTANCIA (?:FISCAL|(?:DE )?SITUACION FISCAL)|CEDULA DE IDENTIFICACION FISCAL)\b/.test(text)) return 'CSF';
@@ -116,6 +118,20 @@ export function consolidatePartyDocuments(fields: ExtractionField[], sources: So
   const byId = (field: ExtractionField) => sources.get(field.documento_id || '')?.kind;
   const excludedDocumentIds: string[] = [];
   const reviewWarnings: string[] = [];
+  input = input.flatMap(field => {
+    if(field.campo==='admision_extranjeros'){
+      const citation=normalizeDocumentText(field.fragmento||'');
+      const negative=/\b(EXCLUSION DE EXTRANJEROS|NO (?:SE )?ADMIT(?:E|EN|IRA|IRAN) EXTRANJEROS|SIN ADMISION DE EXTRANJEROS)\b/.test(citation);
+      const positive=!negative && /\b(ADMISION DE EXTRANJEROS|(?:SE )?ADMIT(?:E|EN|IRA|IRAN) EXTRANJEROS)\b/.test(citation);
+      if(personType==='MORAL' && byId(field)==='CORPORATE_DEED' && (field.pagina||0)>0 && ((negative && field.valor==='SIN_ADMISION') || (positive && field.valor==='CON_ADMISION')))return [field];
+      reviewWarnings.push('Admisión de extranjeros pendiente: revisa la cláusula literal y su página en los estatutos vigentes.');return [];
+    }
+    if (field.campo !== 'actividad_economica' && field.campo !== 'giro') return [field];
+    const option = resolvePartyOption(field.campo,field.valor);
+    if (option) return [{...field,valor:option,fragmento:field.fragmento || field.valor}];
+    reviewWarnings.push(`${field.fuente || 'Documento'}: «${field.valor}» no identifica una opción única de ${field.campo === 'giro' ? 'giro' : 'actividad económica'}. Selecciona la clave correspondiente.`);
+    return [];
+  });
   const ambiguousPassport = input.filter(field => field.campo === 'folio_identificacion' && field.verificacion_local === 'MRZ_TD3_AMBIGUO');
   input = input.filter(field => field.verificacion_local !== 'MRZ_TD3_AMBIGUO');
   if (personType === 'MORAL') {
@@ -135,13 +151,10 @@ export function consolidatePartyDocuments(fields: ExtractionField[], sources: So
       if (field.valor.trim().toUpperCase() === 'M') return { ...field, valor: 'FEMENINO' };
       if (field.valor.trim().toUpperCase() === 'H') return { ...field, valor: 'MASCULINO' };
     }
-    const isIssue = field.campo === 'fecha_expedicion_identificacion';
-    const label = isIssue ? /\b(?:EMISION|EXPEDICION)\b/ : /\b(?:VIGENCIA|VENCIMIENTO)\b/;
-    const validityStart = isIssue && readInePrintedValidity(field.fragmento || '')?.startYear === field.valor.trim();
-    if (byId(field) !== 'INE' || (!isIssue && field.campo !== 'fecha_vencimiento_identificacion') || !/^(?:19|20)\d{2}$/.test(field.valor.trim()) || (!label.test(normalizeDocumentText(field.fragmento || '')) && !validityStart) || !field.fragmento?.includes(field.valor.trim())) return field;
+    if (byId(field) !== 'INE' || field.campo !== 'fecha_vencimiento_identificacion' || !/^(?:19|20)\d{2}$/.test(field.valor.trim()) || !/\b(?:VIGENCIA|VENCIMIENTO)\b/.test(normalizeDocumentText(field.fragmento || '')) || !field.fragmento?.includes(field.valor.trim())) return field;
     const year = field.valor.trim(); // The extractor emits a bare year only for the labelled field.
-    const fragmento = `${field.fragmento || year} · Convención PRAVIA: ${isIssue ? '1 de enero del año de expedición' : '31 de diciembre del año de vencimiento'}.`;
-    return { ...field, valor: `${year}-${isIssue ? '01-01' : '12-31'}`, fragmento };
+    const fragmento = `${field.fragmento || year} · Convención PRAVIA: 31 de diciembre del año de vencimiento.`;
+    return { ...field, valor: `${year}-12-31`, fragmento };
   });
   // A visual reader may return only the validity range. Complete the user's
   // explicit INE date convention from that labelled evidence, not from the
@@ -160,7 +173,6 @@ export function consolidatePartyDocuments(fields: ExtractionField[], sources: So
     if (intervals.size !== 1) continue;
     const evidence = labelled[0];
     const conventionalDates = [
-      ['fecha_expedicion_identificacion', `${evidence.validity!.startYear}-01-01`],
       ['fecha_vencimiento_identificacion', `${evidence.validity!.year}-12-31`],
     ];
     const fullDate = (field: ExtractionField) => {
@@ -173,7 +185,10 @@ export function consolidatePartyDocuments(fields: ExtractionField[], sources: So
       const date = field.campo === campo ? fullDate(field) : undefined;
       return date && date.slice(0, 4) !== valor.slice(0, 4);
     }));
-    if (mismatchedYear) {
+    const inconsistentIssue = own.some(field => field.campo === 'fecha_expedicion_identificacion'
+      && /\b(?:EMISION|EXPEDICION)\b/.test(normalizeDocumentText(field.fragmento || ''))
+      && /^(?:19|20)\d{2}(?:$|-)/.test(field.valor) && field.valor.slice(0, 4) !== evidence.validity!.startYear);
+    if (mismatchedYear || inconsistentIssue) {
       input = input.filter(field => field.documento_id !== id || !dateKeys.includes(field.campo));
       reviewWarnings.push(`${source.name}: una fecha no coincide con los años de vigencia. Verifica las fechas de la INE en el original.`);
       continue;
@@ -182,9 +197,16 @@ export function consolidatePartyDocuments(fields: ExtractionField[], sources: So
       if (own.some(field => field.campo === campo && fullDate(field))) continue;
       input = input.filter(field => field.documento_id !== id || field.campo !== campo);
       input.push({ ...evidence.field, campo, valor,
-        fragmento: `${evidence.validity!.fragmento} · Convención PRAVIA: ${campo.includes('expedicion') ? '1 de enero del año inicial' : '31 de diciembre del año final'}.` });
+        fragmento: `${evidence.validity!.fragmento} · Convención PRAVIA: 31 de diciembre del año final.` });
     }
   }
+  // Discard both bare years and previously cached/provider-inferred Jan 1 dates.
+  // A full issue date must be present in the cited evidence, not just its year.
+  input = input.filter(field => {
+    if (byId(field) !== 'INE' || field.campo !== 'fecha_expedicion_identificacion') return true;
+    const dates = field.fragmento?.match(/\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}[./-]\d{1,2}[./-]\d{4}|\d{1,2} (?:de )?\p{L}+ (?:de )?\d{4})\b/giu) || [];
+    return dates.some(date => canonicalExtractedValue(field.campo,date) === canonicalExtractedValue(field.campo,field.valor));
+  });
   const candidates = [...sources.keys()].flatMap(id => {
     const own = input.filter(field => field.documento_id === id && nameKeys.includes(field.campo));
     if (!own.some(field => field.campo === 'nombre')) return [];

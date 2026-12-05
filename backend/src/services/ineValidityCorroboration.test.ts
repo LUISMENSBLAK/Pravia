@@ -36,7 +36,8 @@ async function extract(rear = reverse) {
 it('propone la vigencia en perfiles completos y no expone las lecturas internas', async () => {
   const result = await extract();
   const { values, proposals } = consolidatePartyDocuments(result.campos, partyDocumentSources(images, result.tipos_documentales));
-  expect(values).toMatchObject({ fecha_expedicion_identificacion: '2021-01-01', fecha_vencimiento_identificacion: '2031-12-31' });
+  expect(values.fecha_expedicion_identificacion).toBeUndefined();
+  expect(values).toMatchObject({ fecha_vencimiento_identificacion: '2031-12-31' });
   expect(proposals.fecha_vencimiento_identificacion).toMatchObject({ documento_id: 'frente', pagina: 1,
     confianza: 'LECTURA_DUDOSA', fragmento: expect.stringContaining('reverso QA.jpg · p. 1') });
   expect(result.documentos_ine).toHaveLength(2);

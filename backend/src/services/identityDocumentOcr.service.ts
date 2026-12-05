@@ -5,7 +5,7 @@ import { createCanvas, loadImage } from '@napi-rs/canvas';
 import { createWorker, PSM, type Worker } from 'tesseract.js';
 import { validateCurp } from '../domain/mexicanIdentity';
 import { ineCurpDigest, type IneCurpBinding } from '../domain/ineCurpCotejo';
-import { readIneMrz, readIneMrzExpiry, readInePrintedIssue, readInePrintedValidity, readIneVisibleHolder, readPassportMrz, readPassportMrzCandidate, readPassportMrzName } from '../domain/machineReadableIdentity';
+import { readIneMrz, readIneMrzExpiry, readInePrintedValidity, readIneVisibleHolder, readPassportMrz, readPassportMrzCandidate, readPassportMrzName, readPassportPrintedDates } from '../domain/machineReadableIdentity';
 
 const normalize = (value: string) => value.normalize('NFC').replace(/\r/g, '').replace(/[ \t]+/g, ' ').trim();
 
@@ -318,15 +318,13 @@ function extractIdentityFields(buffer: Buffer, documentId: string, kind: Identit
   const ocr = ineMrz && labelOcr && labelOcr !== ineMrz.ocr ? undefined : ineMrz?.ocr || labelOcr;
   const curpPage = curp ? pages.find((page) => page.text.toUpperCase().includes(curp))?.page : undefined;
   const validity = recognized && kind === 'INE' ? readInePrintedValidity(combined) : undefined;
-  const issue = recognized && kind === 'INE' ? readInePrintedIssue(combined) : undefined;
   const fields: OcrIdentityDocumentResult['fields'] = [];
   if (passportMrz) fields.push({ campo: 'folio_identificacion', valor: passportMrz.uncertainPrefix ? passportMrz.folio.slice(1) : passportMrz.folio,
     page: pages.find(p => readPassportMrzCandidate(p.text)?.folio === passportMrz.folio)?.page || 1, fragmento: passportMrz.fragmento,
     verificacion_local: passportMrz.uncertainPrefix ? 'MRZ_TD3_AMBIGUO' : 'MRZ_TD3', ...(passportMrz.uncertainPrefix ? {mrz_control:passportMrz.control} : {}) });
   else if (curp && curpPage) fields.push({ campo: 'curp', valor: curp, page: curpPage, fragmento: curp });
   if (validity) fields.push({ campo: 'fecha_vencimiento_identificacion', valor: validity.year, page: pages.find(p => readInePrintedValidity(p.text)?.year === validity.year)?.page || 1, fragmento: validity.fragmento });
-  if (issue && (!validity || Number(issue.year) < Number(validity.year))) fields.push({ campo: 'fecha_expedicion_identificacion', valor: issue.year,
-    page: pages.find(p => readInePrintedIssue(p.text)?.year === issue.year)?.page || 1, fragmento: issue.fragmento });
+  if (passportNamePage) fields.push(...readPassportPrintedDates(passportNamePage.text).map(field => ({...field,page:passportNamePage.page})));
   return {
     document_id: documentId,
     sha256: sourceSha,

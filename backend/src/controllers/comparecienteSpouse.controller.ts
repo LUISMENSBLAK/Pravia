@@ -31,7 +31,7 @@ const activeRelations = (actor: Actor, ids: string[]): Prisma.RelacionConyugalWh
   OR: [{ persona_1_id: { in: ids } }, { persona_2_id: { in: ids } }],
 });
 
-async function readRelationship(db: Db, actor: Actor, physicalId: string) {
+export async function readRelationship(db: Db, actor: Actor, physicalId: string) {
   const links = await db.relacionConyugal.findMany({ where: activeRelations(actor, [physicalId]), take: 2 });
   if (links.length > 1) return { state: 'REQUIERE_REVISION', spouse: null, relation_id: null };
   const link = links[0];

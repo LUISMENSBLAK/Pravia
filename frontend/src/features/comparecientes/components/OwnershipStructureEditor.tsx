@@ -27,6 +27,7 @@ import {
   type OwnershipStructure,
 } from "../comparecientes.service";
 import styles from "./OwnershipStructureEditor.module.css";
+import { ownershipParticipation } from "../ownershipParticipation";
 
 const uuid = () =>
   globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
@@ -82,8 +83,9 @@ const controlLabels: Record<ControlFact["kind"], string> = {
   OTHER: "Otro",
 };
 export type MoralStructureSuggestion = {
+  acuerdos_documentales?:Array<{documento_id:string;pagina:number;rotulo:string;fragmento:string}>;
   accionistas?: Array<{ nombre?: string; tipo_persona?: "FISICA" | "MORAL" | "NO_DETERMINADO"; acciones_partes?: string; porcentaje?: string; clase_serie?: string; tipo_relacion?: string; fuente?: string; documento_id?: string; pagina?: number }>;
-  administracion?: Array<{ nombre?: string; cargo?: string; organo?: string; fuente?: string; documento_id?: string; pagina?: number }>;
+  administracion?: Array<{ tema?: 'administracion'|'poderes'|'vigilancia'; nombre?: string; cargo?: string; organo?: string; fuente?: string; documento_id?: string; pagina?: number; pagina_corte?:number }>;
   beneficiarios_controladores?: Array<{ nombre?: string; criterio?: string; porcentaje?: string; fuente?: string; documento_id?: string; pagina?: number }>;
   personas_por_identificar?: string[];
   cadena_incompleta?: boolean;
@@ -332,6 +334,7 @@ export function OwnershipStructureEditor({
   documents,
   ownershipReturn = null,
   onOwnershipReturnConsumed,
+  onSuggestionConsumed,
   extractedSuggestion = null,
 }: {
   comparecienteId: string;
@@ -344,10 +347,12 @@ export function OwnershipStructureEditor({
     ownershipNodeId?: string;
   } | null;
   onOwnershipReturnConsumed?: () => void;
+  onSuggestionConsumed?: () => void;
   extractedSuggestion?: MoralStructureSuggestion | null;
 }) {
   const consumedReturn = useRef("");
   const [value, setValue] = useState<OwnershipStructure | null>(null);
+  const savedGraph=useRef<OwnershipStructure|null>(null);
   const [status, setStatus] = useState<"loading" | "ready" | "error">(
     "loading",
   );
@@ -370,7 +375,9 @@ export function OwnershipStructureEditor({
           comparecienteId,
           signal,
         );
-        setValue(result.configured ? result : empty(comparecienteId, name));
+        if(signal?.aborted)return;
+        savedGraph.current=result.configured ? result : empty(comparecienteId, name);
+        setValue(savedGraph.current);
         setStatus("ready");
       } catch (error) {
         if (!(error instanceof DOMException && error.name === "AbortError"))
@@ -449,11 +456,18 @@ export function OwnershipStructureEditor({
     if (!value || !extractedSuggestion) return;
     const next: OwnershipGraph = structuredClone(graphOf(value));
     const normalizedName = (name?: string) => String(name || "").trim().toLocaleUpperCase("es-MX");
-    const locate = (name?: string) => next.nodes.find((node, index) => normalizedName(nodeName(node, index)) === normalizedName(name));
+    const locate = (name?: string) => next.nodes.filter((node, index) => node.id!==next.root_node_id && normalizedName(nodeName(node, index)) === normalizedName(name));
+    let ambiguous=false;
     const ensureNode = (name: string | undefined, kind: "PF" | "PM", metadata: Record<string, unknown>) => {
       if (!normalizedName(name)) return null;
-      const existing = locate(name);
+      const matches=locate(name);
+      if(matches.length>1 || (matches.length===1 && matches[0].party_kind!==kind)){ambiguous=true;return null;}
+      const existing = matches[0];
       if (existing) {
+        const oldRole=metaText(existing,'administration_role');
+        if(oldRole && typeof metadata.administration_role==='string'){
+          metadata.administration_role=[...new Set([...oldRole.split('; '),metadata.administration_role].filter(Boolean))].join('; ');
+        }
         existing.metadata = { ...(existing.metadata || {}), ...metadata };
         if (existing.identity_mode === "STRUCTURED_ONLY") existing.display_name = normalizedName(name);
         return existing;
@@ -463,9 +477,13 @@ export function OwnershipStructureEditor({
       return created;
     };
     for (const shareholder of extractedSuggestion.accionistas || []) {
+      if (shareholder.tipo_persona!=='MORAL' && shareholder.tipo_persona!=='FISICA') {
+        setMessage('La propuesta contiene un accionista sin tipo de persona acreditado. Revisa el instrumento y registra su tipo antes de incorporarlo.');
+        return;
+      }
       const node = ensureNode(shareholder.nombre, shareholder.tipo_persona === "MORAL" ? "PM" : "PF", {
         shareholder: true,
-        shares_or_parts: shareholder.acciones_partes || "",
+        share_count: shareholder.acciones_partes || "",
         share_class: shareholder.clase_serie || "",
         relationship_type: shareholder.tipo_relacion || "",
         source_label: shareholder.fuente || "",
@@ -473,7 +491,8 @@ export function OwnershipStructureEditor({
       });
       if (!node) continue;
       const existing = next.edges.find((edge) => edge.owner_node_id === node.id && edge.owned_node_id === next.root_node_id);
-      const evidence = { percentage: shareholder.porcentaje || null, evidence_document_id: shareholder.documento_id || null };
+      const rawShare=shareholder.porcentaje?.trim().replace(/\s*%$/,'').replace(',','.');
+      const evidence = { percentage: rawShare && /^\d{1,3}(?:\.\d{1,6})?$/.test(rawShare) && Number(rawShare)<=100 ?rawShare:null, evidence_document_id: shareholder.documento_id || null };
       if (existing) Object.assign(existing, evidence);
       else next.edges.push({ id: uuid(), owner_node_id: node.id, owned_node_id: next.root_node_id, ...evidence });
     }
@@ -481,7 +500,8 @@ export function OwnershipStructureEditor({
       const node = ensureNode(administrator.nombre, "PF", { administration_role: administrator.cargo || "", administration_body: administrator.organo || "", requires_identification: true, source_label: administrator.fuente || "" });
       if (!node) continue;
       const description = [administrator.cargo, administrator.organo].filter(Boolean).join(" · ");
-      if (!next.controls.some((fact) => fact.subject_node_id === node.id && fact.kind === "MANAGEMENT" && fact.description === description)) next.controls.push({ id: uuid(), subject_node_id: node.id, kind: "MANAGEMENT", description, evidence_document_id: administrator.documento_id || null, human_confirmed: false });
+      const kind = administrator.tema === 'vigilancia' || administrator.tema === 'poderes' ? 'OTHER' : 'MANAGEMENT';
+      if (!next.controls.some((fact) => fact.subject_node_id === node.id && fact.kind === kind && fact.description === description)) next.controls.push({ id: uuid(), subject_node_id: node.id, kind, description, evidence_document_id: administrator.documento_id || null, human_confirmed: false });
     }
     for (const candidate of extractedSuggestion.beneficiarios_controladores || []) {
       const node = ensureNode(candidate.nombre, "PF", { beneficial_controller_candidate: true, beneficial_controller_criterion: candidate.criterio || "", beneficial_controller_percentage: candidate.porcentaje || "", requires_identification: true, source_label: candidate.fuente || "" });
@@ -492,9 +512,10 @@ export function OwnershipStructureEditor({
     for (const person of extractedSuggestion.personas_por_identificar || []) ensureNode(person, "PF", { requires_identification: true });
     next.incomplete_markers = [...new Set([...(next.incomplete_markers || []), ...(extractedSuggestion.cadena_incompleta ? ["DOCUMENT_CHAIN_INCOMPLETE"] : []), ...((extractedSuggestion.faltantes || []).map((field) => `MISSING:${field}`))])];
     const root = next.nodes.find((node) => node.id === next.root_node_id);
-    const governance = (extractedSuggestion.administracion || []).map((item) => normalizedName(item.organo)).join(" ");
+    const governance = (extractedSuggestion.administracion || []).filter(item=>!item.tema||item.tema==='administracion').map((item) => normalizedName(item.organo)).join(" ");
     if (root && governance.includes("CONSEJO")) root.metadata = { ...(root.metadata || {}), governance_type: "BOARD" };
     else if (root && governance.includes("ADMINISTRADOR ÚNICO")) root.metadata = { ...(root.metadata || {}), governance_type: "SOLE_ADMINISTRATOR" };
+    if(ambiguous){setMessage('Se encontraron homónimos o tipos de persona incompatibles. Revisa los vínculos antes de incorporar la propuesta.');return;}
     setExtractedPreview(next);
   };
   useEffect(() => {
@@ -551,7 +572,11 @@ export function OwnershipStructureEditor({
           identity_confirmations: identityConfirmations,
         },
       );
-      setValue({ ...result, configured: true });
+      savedGraph.current={ ...result, configured: true };
+      setValue(savedGraph.current);
+      if(!result.expanded && result.nodes.some(n=>n.party_kind==='PM' && n.id!==result.root_node_id && n.linked_compareciente_id)){
+        await load();
+      }
       setPreviews([]);
       setMessage(
         "Estructura guardada. Las conclusiones jurídicas requieren una evaluación explícita.",
@@ -735,6 +760,11 @@ export function OwnershipStructureEditor({
       </section>
     );
   const root = value.nodes.find((node) => node.id === value.root_node_id);
+  const edited=value!==savedGraph.current;
+  const chain = ownershipParticipation(!edited && value.expanded || value);
+  const directEdges=value.edges.filter(e=>e.owned_node_id===value.root_node_id);
+  const directTotal=directEdges.reduce((total,e)=>total+Math.round(Number(e.percentage||0)*1_000_000),0)/1_000_000;
+  const percent = (n:number|null) => n === null ? 'Porcentaje pendiente' : n.toLocaleString('es-MX',{maximumFractionDigits:6})+'%';
   const pendingReconciliations = value.reconciliations.filter(
     (item) => item.status === "PENDING",
   );
@@ -801,10 +831,20 @@ export function OwnershipStructureEditor({
       {canWrite && extractedSuggestion && !extractedPreview && (
         <div className={styles.notice}>
           <Sparkles />
-          <span>
+          <div>
             <strong>Propuesta societaria disponible desde la extracción documental</strong>
-            <small>Incluye únicamente hechos sustentados. Revísala antes de incorporarla al editor; no se guardará automáticamente.</small>
-          </span>
+            {extractedSuggestion.administracion?.map((r,i)=><p key={i}>
+              <strong>{r.nombre} · {r.cargo}</strong> · {r.organo} · {documents.find(d=>d.id===r.documento_id)?.name || r.documento_id}
+              {r.pagina_corte ? ' · acuerdo en página '+r.pagina_corte : ''}
+              {r.pagina && r.pagina!==r.pagina_corte ? ' · referencia en página '+r.pagina : ''}
+            </p>)}
+            {extractedSuggestion.faltantes?.map((note,i)=><small key={i}>{note}</small>)}
+            {!!extractedSuggestion.acuerdos_documentales?.length && <details><summary>Ver acuerdos y páginas de respaldo</summary>
+              <p>Lecturas del original, incluidos antecedentes. Una mención no confirma por sí sola la vigencia.</p>
+              {extractedSuggestion.acuerdos_documentales.map((a,i)=><p key={i}><strong>{a.rotulo} · página {a.pagina}</strong> · {documents.find(d=>d.id===a.documento_id)?.name || a.documento_id}<br/>{a.fragmento}</p>)}
+            </details>}
+            <small>La propuesta no elimina accionistas o cargos previos. Compara el acuerdo vigente y retira del editor las participaciones o cargos que hayan terminado antes de guardar.</small>
+          </div>
           <button type="button" onClick={prepareExtractedStructure}>Revisar propuesta</button>
         </div>
       )}
@@ -812,8 +852,8 @@ export function OwnershipStructureEditor({
         <section className={styles.confirmPanel} aria-label="Revisión de estructura extraída">
           <GraphReview graph={extractedPreview} before={graphOf(value)} title="Cambios propuestos por la extracción documental" documents={documents} />
           <div>
-            <button type="button" onClick={() => setExtractedPreview(null)}><X />Conservar estructura actual</button>
-            <button type="button" onClick={() => { setValue((current) => current ? { ...current, ...extractedPreview } : current); setExtractedPreview(null); setMessage("Propuesta cargada en el editor. Revisa y guarda para confirmar los cambios."); }}><Check />Usar propuesta en el editor</button>
+            <button type="button" onClick={() => {setExtractedPreview(null);onSuggestionConsumed?.();}}><X />Conservar estructura actual</button>
+            <button type="button" onClick={() => { setValue((current) => current ? { ...current, ...extractedPreview } : current); setExtractedPreview(null);onSuggestionConsumed?.(); setMessage("Propuesta cargada en el editor. Revisa y guarda para confirmar los cambios."); }}><Check />Usar propuesta en el editor</button>
           </div>
         </section>
       )}
@@ -1176,6 +1216,20 @@ export function OwnershipStructureEditor({
             <small>señalamiento humano; sin cálculo automático</small>
           </article>
         </div>
+        {canWrite && root && <button type="button" onClick={()=>{
+          const id=uuid(),relationId=uuid();
+          setValue(current=>current?{...current,
+            nodes:[...current.nodes,{id,party_kind:'PF',identity_mode:'STRUCTURED_ONLY',display_name:'',incomplete:true,metadata:{shareholder:true}}],
+            edges:[...current.edges,{id:relationId,owner_node_id:id,owned_node_id:current.root_node_id,percentage:null}]}:current);
+        }}><Plus/>Agregar accionista</button>}
+        {!!shareholders.length && <div style={{overflowX:'auto'}}><table aria-label="Accionistas y participaciones" style={{width:'100%'}}>
+          <thead><tr><th>Accionista</th><th>Participación directa</th><th>Compareciente</th></tr></thead>
+          <tbody>{shareholders.map((n,i)=>{
+            const edges=directEdges.filter(e=>e.owner_node_id===n.id);
+            return <tr key={n.id}><td>{nodeName(n,i)}</td><td>{edges.length && edges.every(e=>e.percentage!=null && e.percentage!=='')?percent(edges.reduce((s,e)=>s+Number(e.percentage),0)):'Pendiente'}</td><td>{n.linked_compareciente_id?'Vinculado':'Por vincular'}</td></tr>;
+          })}</tbody><tfoot><tr><th>Total conocido</th><td>{percent(directTotal)}</td><td>{directTotal>100?'Excede el 100 %':directTotal!==100 || directEdges.some(e=>!e.percentage) || shareholders.some(n=>!directEdges.some(e=>e.owner_node_id===n.id))?'Integración pendiente':'Capital distribuido'}</td></tr></tfoot></table></div>}
+        {!!administrators.length && <table aria-label="Cargos vigentes" style={{width:'100%'}}><thead><tr><th>Nombre</th><th>Cargo</th><th>Compareciente</th></tr></thead>
+          <tbody>{administrators.map((n,i)=><tr key={n.id}><td>{nodeName(n,i)}</td><td>{metaText(n,'administration_role')}</td><td>{n.linked_compareciente_id?'Vinculado':'Por vincular'}</td></tr>)}</tbody></table>}
       </div>
       <div className={styles.block}>
         <div className={styles.blockTitle}>
@@ -1649,6 +1703,19 @@ export function OwnershipStructureEditor({
           )}
         </section>
       )}
+      <section aria-label="Cadena de titularidad">
+        <h3>Cadena de titularidad</h3>
+        {edited && <p>Vista previa de los cambios locales. Guarda para recalcular las ramas de sociedades vinculadas.</p>}
+        <strong>{root?.canonical_label || root?.display_name || 'Sociedad consultada'}</strong>
+        {!chain.rows.length && <p>Sin accionistas registrados.</p>}
+        <ul>{chain.rows.map((r,i)=><li key={i} style={{marginInlineStart:Math.min(r.depth-1,5)+'rem'}}>
+          {r.name} · {percent(r.share)} {r.depth===1?'directo':`en ${r.parentName} · ${percent(r.effective)} indirecto en la principal`}{r.note && ' · '+r.note}
+        </li>)}</ul>
+        {chain.totals.length>0 && <><h4>Participación final por persona física</h4>
+          <ul>{chain.totals.map((t,i)=><li key={i}>{t.name}: {percent(t.direct+t.indirect)} ({percent(t.direct)} directo, {percent(t.indirect)} indirecto)</li>)}</ul></>}
+        {chain.incomplete && <p>Integración pendiente: los porcentajes mostrados no acreditan por sí solos el control.</p>}
+        {chain.limited && <p>La estructura excede el límite de visualización. Totales parciales.</p>}
+      </section>
       <details className={styles.diagram}>
         <summary>
           <span>

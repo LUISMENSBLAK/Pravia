@@ -12,6 +12,10 @@ type ParsedDestination = {
 };
 
 export const FUNCTIONAL_DESTINATIONS = [
+  { value: CatalogoDestinoFuncional.COMPARECIENTE_GENERALES_PF, label: 'Compareciente: generales de persona física', artifactTypes: ['PLANTILLA','FORMATO'] },
+  { value: CatalogoDestinoFuncional.COMPARECIENTE_GENERALES_VISITANTE, label: 'Compareciente: generales de visitante extranjera', artifactTypes: ['PLANTILLA','FORMATO'] },
+  { value: CatalogoDestinoFuncional.COMPARECIENTE_GENERALES_PM, label: 'Compareciente: generales de persona moral', artifactTypes: ['PLANTILLA','FORMATO'] },
+  { value: CatalogoDestinoFuncional.COMPARECIENTE_CADENA, label: 'Compareciente: cadena de titularidad', artifactTypes: ['PLANTILLA','FORMATO'] },
   { value: CatalogoDestinoFuncional.COTIZACION_SERVICIOS, label: 'Cotización de servicios', artifactTypes: ['PLANTILLA', 'FORMATO'] },
   { value: CatalogoDestinoFuncional.EXPEDIENTE_PRESUPUESTO, label: 'Presupuesto del expediente', artifactTypes: ['PLANTILLA', 'FORMATO'] },
   { value: CatalogoDestinoFuncional.CALCULO_ISR_MEMORIA, label: 'Memoria de cálculo ISR', artifactTypes: ['PLANTILLA', 'FORMATO'] },

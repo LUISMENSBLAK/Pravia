@@ -25,7 +25,7 @@ export function partyDocumentSingleSlot(category: string) {
   return ['INE', 'PASAPORTE', 'TARJETA_RESIDENTE', 'CURP', 'RFC', 'CONSTANCIA_FISCAL', 'COMPROBANTE_DOMICILIO', 'ACTA_NACIMIENTO', 'ACTA_MATRIMONIO', 'REGIMEN_MATRIMONIAL', 'ACTA_CONSTITUTIVA', 'GENERALES'].includes(category);
 }
 
-const categories: Record<PartySource, string> = {
+const categories: Partial<Record<PartySource, string>> = {
   INE: 'INE', PASSPORT: 'PASAPORTE', CSF: 'CONSTANCIA_FISCAL', CURP: 'CURP',
   BIRTH: 'ACTA_NACIMIENTO', MARRIAGE: 'ACTA_MATRIMONIO', ADDRESS: 'COMPROBANTE_DOMICILIO', GENERAL: 'GENERALES',
 };
@@ -42,7 +42,8 @@ export function partyClassificationPlan(
     const kinds = new Set(readings.filter(r => r.documento_id === doc.id).flatMap(r => { const kind = partySource(r.tipo_documental); return kind ? [kind] : []; }));
     const [kind] = kinds;
     if (!kind || kinds.size !== 1 || (doc.category === 'IDENTIFICACION' && !['INE', 'PASSPORT'].includes(kind))) return [];
-    return [{ id: doc.id, category: categories[kind] }];
+    const category=categories[kind];
+    return category?[{ id: doc.id, category }]:[];
   });
   return candidates.map(item => ({ ...item, occupied: documents.some(doc => doc.category === item.category) ||
     candidates.some(other => other.id !== item.id && other.category === item.category) }));
